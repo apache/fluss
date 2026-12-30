@@ -32,18 +32,13 @@ import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.server.kv.KvLogReader;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogTablet;
-import org.apache.fluss.server.log.LogTestUtils;
-import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.types.DataTypes;
-import org.apache.fluss.utils.clock.SystemClock;
-import org.apache.fluss.utils.concurrent.FlussScheduler;
 import org.apache.fluss.utils.function.ThrowingConsumer;
 
 import java.io.Closeable;
 import java.io.File;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
@@ -51,6 +46,7 @@ import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.createLogTablet;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
 
 /** The log of an Iceberg table's bucket. The table's encoded keys are the UTF-8 bytes of a key. */
@@ -77,26 +73,9 @@ final class TestingKvLog implements Closeable {
     private final LogTablet log;
 
     TestingKvLog(File dir) throws Exception {
-        PhysicalTablePath path = PhysicalTablePath.of(TABLE_INFO.getTablePath());
-        this.log =
-                LogTablet.create(
-                        dir,
-                        path,
-                        LogTestUtils.makeRandomLogTabletDir(
-                                dir,
-                                path.getDatabaseName(),
-                                TABLE_INFO.getTableId(),
-                                path.getTableName()),
-                        new Configuration(),
-                        new AtomicBoolean(false),
-                        TestingMetricGroups.TABLET_SERVER_METRICS,
-                        0,
-                        new FlussScheduler(1),
-                        LogFormat.ARROW,
-                        1,
-                        true,
-                        SystemClock.getInstance(),
-                        true);
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.LOG_RETENTION_ROLL_ACTIVE_SEGMENT_ENABLED, false);
+        this.log = createLogTablet(dir, conf, PhysicalTablePath.of(TABLE_INFO.getTablePath()));
     }
 
     /** Appends a batch with one change for each of {@code keys}. */

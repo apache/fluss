@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
-import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.utils.BytesUtils;
 
 import org.roaringbitmap.longlong.Roaring64Bitmap;
@@ -63,12 +62,6 @@ final class DeletionVectorsTestUtils {
                 Arrays.stream(keys)
                         .map(key -> key.getBytes(StandardCharsets.UTF_8))
                         .collect(Collectors.toList()));
-    }
-
-    static Roaring64Bitmap deserialize(byte[] bytes) throws IOException {
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, bytes);
-        return bitmap;
     }
 
     /** Returns {@code key@offset supersedes supersededVersionOffset}. */

@@ -18,12 +18,10 @@
 package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 
 import org.junit.jupiter.api.Test;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -74,18 +72,18 @@ class DeletionVectorManagerRandomizedTest extends DeletionVectorManagerTestBase 
                     long tiered = highWatermark - readableOffset;
                     tier(readableOffset + random.nextInt((int) tiered + 1));
                 }
-                GetDeletionVectorsResponse previous = read();
+                BucketDeletionVectors previous = read();
                 loadLatestSnapshot();
                 if (manager.appliedEndOffset() < previous.getLogEndOffset()) {
                     assertOnlyLiveVersionsAreVisible(
-                            previous.getReadableSnapshotId(), previous.getLogEndOffset());
+                            previous.getLakeSnapshotId(), previous.getLogEndOffset());
                 }
                 runNextAndAssertCaughtUp();
                 assertOnlyLiveVersionsAreVisible();
             }
             if (random.nextInt(100) == 0) {
                 checkpointScheduler.runNext();
-                droppedSnapshots += bucketDeltas.dropSnapshotsBeforeTheLatestCheckpoint();
+                droppedSnapshots += lakeIndex.dropSnapshotsBeforeTheLatestCheckpoint();
             }
             if (random.nextInt(400) == 0) {
                 changeLeader();
@@ -101,8 +99,9 @@ class DeletionVectorManagerRandomizedTest extends DeletionVectorManagerTestBase 
         runNextAndAssertCaughtUp();
         assertOnlyLiveVersionsAreVisible();
         // the test covered both kinds of deletion vectors
-        assertThat(lakeDeletionVectors()).isNotEmpty();
-        assertThat(logDeletionVector()).isNotEmpty();
+        BucketDeletionVectors deletionVectors = read();
+        assertThat(deletionVectors.getLakeDeletionVectors()).isNotEmpty();
+        assertThat(deletionVectors.getLogDeletionVector().toArray()).isNotEmpty();
         assertThat(droppedSnapshots).isPositive();
     }
 
@@ -146,22 +145,22 @@ class DeletionVectorManagerRandomizedTest extends DeletionVectorManagerTestBase 
         readableOffsets.put(lakeSnapshotId, readableOffset);
     }
 
-    private void assertOnlyLiveVersionsAreVisible() throws IOException {
+    private void assertOnlyLiveVersionsAreVisible() {
         assertOnlyLiveVersionsAreVisible(lakeSnapshotId, manager.appliedEndOffset());
     }
 
-    private void assertOnlyLiveVersionsAreVisible(long snapshotId, long endOffset)
-            throws IOException {
-        GetDeletionVectorsResponse response = read();
-        assertThat(response.getReadableSnapshotId()).isEqualTo(snapshotId);
-        assertThat(response.getLogEndOffset()).isEqualTo(endOffset);
+    private void assertOnlyLiveVersionsAreVisible(long snapshotId, long endOffset) {
+        BucketDeletionVectors deletionVectors = read();
+        assertThat(deletionVectors.getLakeSnapshotId()).isEqualTo(snapshotId);
+        assertThat(deletionVectors.getLogEndOffset()).isEqualTo(endOffset);
         long readableOffset = readableOffsets.getOrDefault(snapshotId, 0L);
-        assertThat(response.getLogStartOffset()).isEqualTo(readableOffset);
+        assertThat(deletionVectors.getLogStartOffset()).isEqualTo(readableOffset);
         TreeSet<Long> visible = new TreeSet<>();
-        Map<String, Roaring64Bitmap> lakeDeletionVectors = lakeDeletionVectors();
         for (Map.Entry<String, List<Version>> file : lakeRows.entrySet()) {
             Roaring64Bitmap deleted =
-                    lakeDeletionVectors.getOrDefault(file.getKey(), new Roaring64Bitmap());
+                    deletionVectors
+                            .getLakeDeletionVectors()
+                            .getOrDefault(file.getKey(), new Roaring64Bitmap());
             for (int row = 0; row < file.getValue().size(); row++) {
                 Version version = file.getValue().get(row);
                 if (version.isLiveAt(readableOffset) && !deleted.contains(row)) {
@@ -170,7 +169,7 @@ class DeletionVectorManagerRandomizedTest extends DeletionVectorManagerTestBase 
             }
         }
         visible.addAll(versions.subMap(readableOffset, endOffset).keySet());
-        for (long offset : logDeletionVector()) {
+        for (long offset : deletionVectors.getLogDeletionVector().toArray()) {
             assertThat(visible.remove(offset)).isTrue();
         }
 

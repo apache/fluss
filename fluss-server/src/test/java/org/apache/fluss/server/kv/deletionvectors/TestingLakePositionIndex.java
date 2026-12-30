@@ -45,8 +45,8 @@ import java.util.SortedMap;
 
 import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
 
-/** Registers lake snapshots with index deltas of one bucket, and downloads the deltas. */
-final class TestingLocalBucketDeltas {
+/** The position index of one bucket in the lake: its registered snapshots and checkpoints. */
+final class TestingLakePositionIndex {
 
     private final TableBucket bucket;
     private final File dir;
@@ -54,7 +54,7 @@ final class TestingLocalBucketDeltas {
     private final TestingRegisteredIndexDeltas registeredDeltas;
     private final List<LakeSnapshotMetadata> registeredSnapshots = new ArrayList<>();
 
-    TestingLocalBucketDeltas(TableBucket bucket, File dir) {
+    TestingLakePositionIndex(TableBucket bucket, File dir) {
         this.bucket = bucket;
         this.dir = dir;
         this.store = new FlussPositionIndexStore(new FsPath(new File(dir, "lake").toURI()), dir);

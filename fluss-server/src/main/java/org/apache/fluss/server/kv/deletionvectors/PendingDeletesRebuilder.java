@@ -128,7 +128,7 @@ public final class PendingDeletesRebuilder implements Closeable {
     }
 
     private long writePendingDeletes(
-            RocksDBInstance changes, PendingDeletesStore store, long startOffset)
+            RocksDBInstance changes, PendingDeletesStore store, long lakeSnapshotEndOffset)
             throws IOException {
         long count = 0;
         List<PendingDelete> batch = new ArrayList<>();
@@ -143,11 +143,14 @@ public final class PendingDeletesRebuilder implements Closeable {
                 changeKey.get(primaryKey);
                 long offset = changeKey.getLong();
                 if (ChangeType.fromByteValue(it.value()[0]) != ChangeType.INSERT) {
-                    // any offset before startOffset means that the version is in the lake
+                    // Changes are grouped by primary key and ordered by offset within each key.
+                    // If the first change for a key in the replay range is an update or delete,
+                    // it supersedes a version in the lake. We only need an offset below the
+                    // replay range to trigger a position index lookup by key.
                     long supersededVersionOffset =
                             Arrays.equals(primaryKey, previousKey)
                                     ? previousOffset
-                                    : startOffset - 1;
+                                    : lakeSnapshotEndOffset - 1;
                     batch.add(new PendingDelete(offset, supersededVersionOffset, primaryKey));
                     count++;
                 }

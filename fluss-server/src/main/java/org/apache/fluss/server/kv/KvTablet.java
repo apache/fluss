@@ -52,9 +52,6 @@ import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
-import org.apache.fluss.server.kv.deletionvectors.DeletionVectorScheduler;
-import org.apache.fluss.server.kv.deletionvectors.PendingDeletesRebuilder;
-import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.historical.HistoricalValueLookup;
 import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
@@ -390,8 +387,6 @@ public final class KvTablet {
                 null,
                 null,
                 null,
-                null,
-                null,
                 autoIncrementManager,
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
@@ -419,9 +414,7 @@ public final class KvTablet {
             RocksDBStatisticsRegistry statisticsRegistry,
             @Nullable RocksDBMemoryManager managedMemory,
             KvFlushScheduler kvFlushScheduler,
-            DeletionVectorScheduler deletionVectorScheduler,
-            @Nullable PositionIndexLoader positionIndexLoader,
-            @Nullable PendingDeletesRebuilder pendingDeletesRebuilder,
+            @Nullable DeletionVectorManager.Factory deletionVectorManagerFactory,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
@@ -463,9 +456,7 @@ public final class KvTablet {
                         : null,
                 kvFlushScheduler,
                 false,
-                deletionVectorScheduler,
-                positionIndexLoader,
-                pendingDeletesRebuilder,
+                deletionVectorManagerFactory,
                 managedMemory,
                 flushCompleteListener,
                 autoIncrementManager,
@@ -521,8 +512,6 @@ public final class KvTablet {
                 false,
                 null,
                 null,
-                null,
-                null,
                 flushCompleteListener,
                 autoIncrementManager,
                 clock,
@@ -552,9 +541,7 @@ public final class KvTablet {
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             KvFlushScheduler kvFlushScheduler,
             boolean closeFlushScheduler,
-            @Nullable DeletionVectorScheduler deletionVectorScheduler,
-            @Nullable PositionIndexLoader positionIndexLoader,
-            @Nullable PendingDeletesRebuilder pendingDeletesRebuilder,
+            @Nullable DeletionVectorManager.Factory deletionVectorManagerFactory,
             @Nullable RocksDBMemoryManager managedMemory,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
@@ -594,8 +581,7 @@ public final class KvTablet {
         checkArgument(
                 valueTagSpec == null || (!historicalPartition && !rowTtl.isPresent()),
                 "A value tag specification cannot be combined with historical offsets or row TTL");
-        boolean deletionVectors = tableConfig.isDeletionVectorsEnabled();
-        if (deletionVectors) {
+        if (deletionVectorManagerFactory != null) {
             checkState(
                     !historicalPartition,
                     "Table %s has deletion vectors, which its historical partition cannot keep.",
@@ -664,19 +650,11 @@ public final class KvTablet {
                         prefixLayout);
 
         DeletionVectorManager deletionVectorManager = null;
-        if (deletionVectors) {
+        if (deletionVectorManagerFactory != null) {
             try {
-                // shares the KV's block cache and write buffer manager
                 deletionVectorManager =
-                        DeletionVectorManager.open(
-                                tableBucket,
-                                kvTabletDir,
-                                kv.getBlockCache(),
-                                kv.getWriteBufferManager(),
-                                logTablet::getHighWatermark,
-                                deletionVectorScheduler,
-                                positionIndexLoader,
-                                pendingDeletesRebuilder);
+                        deletionVectorManagerFactory.create(
+                                kv.getBlockCache(), kv.getWriteBufferManager());
             } catch (Throwable t) {
                 // the tablet wasn't created, so its RocksDB must not keep the directory locked
                 IOUtils.closeQuietly(kv);
@@ -753,6 +731,7 @@ public final class KvTablet {
             SchemaGetter schemaGetter,
             ChangelogImage changelogImage,
             RateLimiter sharedRateLimiter,
+            @Nullable DeletionVectorManager.Factory deletionVectorManagerFactory,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
             TableConfig tableConfig)
@@ -778,9 +757,7 @@ public final class KvTablet {
                 null,
                 new KvFlushScheduler(serverConf),
                 true,
-                null,
-                null,
-                null,
+                deletionVectorManagerFactory,
                 null,
                 null,
                 autoIncrementManager,

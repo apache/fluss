@@ -20,8 +20,6 @@ package org.apache.fluss.server.kv.deletionvectors;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.ChangeType;
-import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
-import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
@@ -30,7 +28,6 @@ import org.apache.fluss.utils.concurrent.Scheduler;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import java.io.File;
 import java.io.IOException;
@@ -45,8 +42,6 @@ import java.util.Optional;
 import java.util.SortedMap;
 import java.util.concurrent.ScheduledFuture;
 
-import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorsTestUtils.deserialize;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetDeletionVectorsResponse;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -68,7 +63,7 @@ abstract class DeletionVectorManagerTestBase {
             new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS);
 
     protected @TempDir File tempDir;
-    protected TestingLocalBucketDeltas bucketDeltas;
+    protected TestingLakePositionIndex lakeIndex;
     protected DeletionVectorManager manager;
     protected long logEndOffset;
     protected long highWatermark;
@@ -80,7 +75,7 @@ abstract class DeletionVectorManagerTestBase {
 
     @BeforeEach
     void beforeEach() throws Exception {
-        bucketDeltas = new TestingLocalBucketDeltas(BUCKET, tempDir);
+        lakeIndex = new TestingLakePositionIndex(BUCKET, tempDir);
         log = new TestingKvLog(new File(tempDir, "log"));
         manager = openManager();
     }
@@ -100,8 +95,7 @@ abstract class DeletionVectorManagerTestBase {
                 () -> highWatermark,
                 new DeletionVectorScheduler(
                         scheduler, loadScheduler, rebuildScheduler, checkpointScheduler),
-                new PositionIndexLoader(
-                        BUCKET, bucketDeltas.store(), this::readRegisteredSnapshots),
+                new PositionIndexLoader(BUCKET, lakeIndex.store(), this::readRegisteredSnapshots),
                 new PendingDeletesRebuilder(
                         log.newReader(this::runDuringNextRebuild), TestingKvLog.TABLE_INFO));
     }
@@ -122,7 +116,7 @@ abstract class DeletionVectorManagerTestBase {
     }
 
     private Optional<LakeTable> readRegisteredSnapshots() {
-        Optional<LakeTable> lakeTable = bucketDeltas.lakeTable();
+        Optional<LakeTable> lakeTable = lakeIndex.lakeTable();
         Runnable callback = duringNextLoad;
         duringNextLoad = () -> {};
         callback.run();
@@ -176,7 +170,7 @@ abstract class DeletionVectorManagerTestBase {
     protected long registerSnapshot(
             String dataFile, long readableOffset, SortedMap<String, FilePos> rows) {
         try {
-            return bucketDeltas
+            return lakeIndex
                     .register(
                             rows,
                             Collections.singletonList(dataFile),
@@ -193,24 +187,8 @@ abstract class DeletionVectorManagerTestBase {
         loadScheduler.runNext();
     }
 
-    protected GetDeletionVectorsResponse read() throws IOException {
-        return makeGetDeletionVectorsResponse(manager.getDeletionVectors(null));
-    }
-
-    protected long[] logDeletionVector() throws IOException {
-        GetDeletionVectorsResponse response = read();
-        return response.hasLogDvBitmap()
-                ? deserialize(response.getLogDvBitmap()).toArray()
-                : new long[0];
-    }
-
-    protected Map<String, Roaring64Bitmap> lakeDeletionVectors() throws IOException {
-        Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
-        for (PbLakeDvEntry entry : read().getLakeDvEntriesList()) {
-            lakeDeletionVectors.put(
-                    entry.getFilePath(), deserialize(entry.getDeletedPositionsBitmap()));
-        }
-        return lakeDeletionVectors;
+    protected BucketDeletionVectors read() {
+        return manager.getDeletionVectors(null);
     }
 
     private static KvPreWriteBuffer.Key bufferKey(String key) {

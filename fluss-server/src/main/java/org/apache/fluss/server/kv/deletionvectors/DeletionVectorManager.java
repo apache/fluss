@@ -289,17 +289,18 @@ public final class DeletionVectorManager implements Closeable {
             return;
         }
         validateSnapshot(snapshot);
-        if (snapshot.checkpoint == null) {
-            positionIndex.ingest(snapshot.deltas);
+        if (snapshot.initial) {
+            positionIndex.initialize(snapshot.checkpoint, snapshot.deltas);
         } else {
-            positionIndex.restore(snapshot.checkpoint, snapshot.deltas);
+            positionIndex.ingest(snapshot.deltas);
         }
         currentSnapshot = snapshot.metadata;
         workingState =
                 new DeletionVectorState(
-                        currentSnapshot.registeredDelta.getSnapshotId(), snapshot.readableOffset);
+                        currentSnapshot.registeredDelta.getSnapshotId(),
+                        snapshot.lakeSnapshotEndOffset);
         maybePublishWorkingState();
-        pendingDeletes.cleanupBefore(snapshot.readableOffset);
+        pendingDeletes.cleanupBefore(snapshot.lakeSnapshotEndOffset);
         requestApplyCommittedDeletes();
         maybeScheduleCheckpoint();
     }
@@ -308,10 +309,10 @@ public final class DeletionVectorManager implements Closeable {
     @GuardedBy("this")
     private void validateSnapshot(LoadedSnapshot snapshot) {
         checkState(
-                snapshot.readableOffset >= workingState.readableOffset,
+                snapshot.lakeSnapshotEndOffset >= workingState.readableOffset,
                 "Lake snapshot %s ends at offset %s, before the current one at %s.",
                 snapshot.metadata.registeredDelta.getSnapshotId(),
-                snapshot.readableOffset,
+                snapshot.lakeSnapshotEndOffset,
                 workingState.readableOffset);
     }
 
@@ -488,9 +489,7 @@ public final class DeletionVectorManager implements Closeable {
         if (requestedSnapshotId == publishedState.lakeSnapshotId) {
             return;
         }
-        if (requestedSnapshotId == EMPTY_LAKE
-                || (currentSnapshot != null
-                        && currentSnapshot.olderSnapshotIds.contains(requestedSnapshotId))) {
+        if (currentSnapshot != null && currentSnapshot.isKnownOlderSnapshot(requestedSnapshotId)) {
             throw new StaleSnapshotException(
                     String.format(
                             "The leader of bucket %s is on lake snapshot %s, which is newer than the"
@@ -538,6 +537,16 @@ public final class DeletionVectorManager implements Closeable {
         IOUtils.closeQuietly(pendingDeletesRebuilder);
         pendingDeletesStore.close();
         positionIndex.close();
+    }
+
+    /** Opens the deletion vectors of a bucket while its KV tablet is created. */
+    @FunctionalInterface
+    public interface Factory {
+
+        /** See {@link DeletionVectorManager#open}. */
+        DeletionVectorManager create(
+                @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
+                throws IOException;
     }
 
     /** The deletion vectors on one lake snapshot. */

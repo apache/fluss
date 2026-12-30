@@ -55,6 +55,7 @@ import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
@@ -64,6 +65,7 @@ import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import javax.annotation.Nullable;
 
@@ -82,7 +84,6 @@ import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
-import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorsTestUtils.deserialize;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertLookupResponse;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newLookupRequest;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequest;
@@ -469,6 +470,12 @@ class DeletionVectorTableITCase {
         assertThat(response.getLakeDvEntriesList()).isEmpty();
         assertThat(deserialize(response.getLogDvBitmap()).toArray())
                 .containsExactly(logDeletionVector);
+    }
+
+    private static Roaring64Bitmap deserialize(byte[] bytes) throws IOException {
+        Roaring64Bitmap bitmap = new Roaring64Bitmap();
+        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, bytes);
+        return bitmap;
     }
 
     private static GetDeletionVectorsResponse waitForDeletionVectors(

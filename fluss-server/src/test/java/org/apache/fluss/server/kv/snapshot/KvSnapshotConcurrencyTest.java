@@ -238,6 +238,7 @@ class KvSnapshotConcurrencyTest {
                             schemaGetter,
                             tableConf.getChangelogImage(),
                             KvManager.getDefaultRateLimiter(),
+                            null,
                             new AutoIncrementManager(
                                     schemaGetter,
                                     tablePath.getTablePath(),

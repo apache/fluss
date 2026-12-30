@@ -82,22 +82,26 @@ final class PositionIndex implements Closeable {
     }
 
     /**
-     * Loads {@code checkpoint} and the deltas after it into this index. It must be empty, as a
-     * checkpoint doesn't tell which keys were deleted before it. A failure changes nothing.
+     * Loads {@code checkpoint}, if there is one, and the deltas after it into this index. It must
+     * be empty, as keys deleted before the checkpoint would stay in it. A failure changes nothing.
      */
-    void restore(LocalBucketCheckpoint checkpoint, List<LocalBucketDelta> deltas)
+    void initialize(@Nullable LocalBucketCheckpoint checkpoint, List<LocalBucketDelta> deltas)
             throws IOException {
-        checkState(isEmpty(), "A checkpoint can't be restored into a position index with rows.");
-        List<String> checkpointSstPaths = checkpoint.getLocalSstPaths();
+        checkState(isEmpty(), "A position index with rows can't be initialized.");
+        List<String> checkpointSstPaths =
+                checkpoint == null ? Collections.emptyList() : checkpoint.getLocalSstPaths();
         List<String> deltaSstPaths = localSstPathsOf(deltas);
-        long restoredBytes = sizeOf(checkpointSstPaths);
+        long loadedCheckpointBytes = sizeOf(checkpointSstPaths);
         long deltaBytes = sizeOf(deltaSstPaths);
         List<String> localSstPaths = new ArrayList<>(checkpointSstPaths);
         localSstPaths.addAll(deltaSstPaths);
         ingestSsts(localSstPaths);
-        dataFileNamesById.putAll(checkpoint.getDataFileNamesById());
+        dataFileNamesById.clear();
+        if (checkpoint != null) {
+            dataFileNamesById.putAll(checkpoint.getDataFileNamesById());
+        }
         updateDataFileNames(deltas);
-        checkpointBytes = restoredBytes;
+        checkpointBytes = loadedCheckpointBytes;
         deltasSinceCheckpoint = deltas.size();
         deltaBytesSinceCheckpoint = deltaBytes;
     }

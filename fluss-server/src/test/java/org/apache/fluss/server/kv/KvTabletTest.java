@@ -127,6 +127,7 @@ import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.createDeletionVectorManagerFactory;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.NO_SUPERSEDED_VERSION;
 import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
@@ -334,6 +335,7 @@ class KvTabletTest {
                     schemaGetter,
                     tableConf.getChangelogImage(),
                     KvManager.getDefaultRateLimiter(),
+                    createDeletionVectorManagerFactory(tableConf, logTablet, tmpKvDir),
                     autoIncrementManager,
                     clock,
                     tableConf);

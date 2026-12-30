@@ -55,8 +55,6 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 /** The helper to handle {@link LakeTable}. */
 public class LakeTableHelper {
 
-    private static final LakeTable EMPTY_TABLE = new LakeTable(Collections.emptyList());
-
     private final ZooKeeperClient zkClient;
     private final PositionIndexRetentionManager positionIndexRetentionManager;
 
@@ -187,7 +185,7 @@ public class LakeTableHelper {
             throws Exception {
         long snapshotId = snapshot.getSnapshotId();
         Optional<VersionedData<LakeTable>> read = zkClient.getLakeTableWithVersion(tableId);
-        LakeTable table = read.map(VersionedData::data).orElse(EMPTY_TABLE);
+        LakeTable table = read.map(VersionedData::data).orElse(LakeTable.EMPTY);
         Integer zkVersion = read.map(VersionedData::zkVersion).orElse(null);
         if (deltaManifest != null) {
             if (alreadyRegistered(tableId, table, snapshotId, deltaManifest)) {

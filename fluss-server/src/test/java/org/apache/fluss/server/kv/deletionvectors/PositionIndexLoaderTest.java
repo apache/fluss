@@ -41,14 +41,14 @@ class PositionIndexLoaderTest {
 
     private @TempDir File tempDir;
     private File localDir;
-    private TestingLocalBucketDeltas bucketDeltas;
+    private TestingLakePositionIndex lakeIndex;
     private PositionIndexLoader loader;
 
     @BeforeEach
     void beforeEach() {
         localDir = new File(tempDir, "local");
-        bucketDeltas = new TestingLocalBucketDeltas(BUCKET, tempDir);
-        loader = new PositionIndexLoader(BUCKET, bucketDeltas.store(), bucketDeltas::lakeTable);
+        lakeIndex = new TestingLakePositionIndex(BUCKET, tempDir);
+        loader = new PositionIndexLoader(BUCKET, lakeIndex.store(), lakeIndex::lakeTable);
     }
 
     @Test
@@ -64,7 +64,8 @@ class PositionIndexLoaderTest {
 
         LoadedSnapshot loaded = loader.loadLatestSnapshot(current.getSnapshotId(), localDir);
         assertThat(loaded.metadata.registeredDelta).isEqualTo(latest);
-        assertThat(loaded.readableOffset).isEqualTo(40);
+        assertThat(loaded.lakeSnapshotEndOffset).isEqualTo(40);
+        assertThat(loaded.initial).isFalse();
         assertThat(loaded.checkpoint).isNull();
         assertThat(loaded.deltas)
                 .flatExtracting(delta -> delta.getAddedFiles().values())
@@ -82,7 +83,8 @@ class PositionIndexLoaderTest {
 
         LoadedSnapshot loaded = loader.loadLatestSnapshot(EMPTY_LAKE, localDir);
         assertThat(loaded.metadata.registeredDelta).isEqualTo(latest);
-        assertThat(loaded.readableOffset).isEqualTo(40);
+        assertThat(loaded.lakeSnapshotEndOffset).isEqualTo(40);
+        assertThat(loaded.initial).isTrue();
         assertThat(loaded.checkpoint).isNotNull();
         assertThat(loaded.checkpoint.getDataFileNamesById().values()).containsExactly("file2");
         assertThat(loaded.deltas)
@@ -94,13 +96,14 @@ class PositionIndexLoaderTest {
     @Test
     void testLoadAllDeltasWithoutCheckpoint() throws Exception {
         // the bucket is not in the lake yet
-        bucketDeltas.register(new TreeMap<>(), Collections.emptyList(), Collections.emptyList(), 0);
+        lakeIndex.register(new TreeMap<>(), Collections.emptyList(), Collections.emptyList(), 0);
         register("file1", 10);
         register("file2", 20);
-        bucketDeltas.dropOldestSnapshot();
+        lakeIndex.dropOldestSnapshot();
 
         LoadedSnapshot loaded = loader.loadLatestSnapshot(EMPTY_LAKE, localDir);
-        assertThat(loaded.readableOffset).isEqualTo(20);
+        assertThat(loaded.lakeSnapshotEndOffset).isEqualTo(20);
+        assertThat(loaded.initial).isTrue();
         assertThat(loaded.checkpoint).isNull();
         assertThat(loaded.deltas)
                 .flatExtracting(delta -> delta.getAddedFiles().values())
@@ -111,11 +114,11 @@ class PositionIndexLoaderTest {
     private RegisteredIndexDelta register(String dataFile, long readableOffset) throws IOException {
         TreeMap<String, FilePos> rows = new TreeMap<>();
         rows.put("a", new FilePos(0, 0));
-        return bucketDeltas.register(
+        return lakeIndex.register(
                 rows, Collections.singletonList(dataFile), Collections.emptyList(), readableOffset);
     }
 
     private void writeCheckpoint(RegisteredIndexDelta delta, String dataFile) throws IOException {
-        bucketDeltas.writeCheckpoint(delta, null, Collections.singletonMap(0L, dataFile));
+        lakeIndex.writeCheckpoint(delta, null, Collections.singletonMap(0L, dataFile));
     }
 }

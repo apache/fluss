@@ -89,6 +89,7 @@ import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESS
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.createDeletionVectorManagerFactory;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -648,6 +649,7 @@ class KvTabletDeletionVectorsTest {
                         schemaGetter,
                         tableConfig.getChangelogImage(),
                         KvManager.getDefaultRateLimiter(),
+                        createDeletionVectorManagerFactory(tableConfig, log, kvDir),
                         new AutoIncrementManager(
                                 schemaGetter,
                                 path.getTablePath(),

@@ -38,6 +38,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
+
 /** Downloads what moves a bucket's {@link PositionIndex} to the latest registered lake snapshot. */
 @Internal
 public final class PositionIndexLoader {
@@ -61,40 +63,59 @@ public final class PositionIndexLoader {
      */
     @Nullable
     LoadedSnapshot loadLatestSnapshot(long currentSnapshotId, File localDir) throws Exception {
-        LakeTable lakeTable = lakeTableSupplier.get().orElse(null);
-        LakeSnapshotMetadata latest =
-                lakeTable == null ? null : lakeTable.getLatestLakeSnapshotMetadata();
+        LakeTable lakeTable = lakeTableSupplier.get().orElse(LakeTable.EMPTY);
+        LakeSnapshotMetadata latest = lakeTable.getLatestLakeSnapshotMetadata();
         if (latest == null || latest.getSnapshotId() == currentSnapshotId) {
             return null;
         }
-        long readableOffset =
+        // A bucket that has never been tiered has no registered offset, so all its changes are
+        // still in the log.
+        long lakeSnapshotEndOffset =
                 lakeTable.getOrReadLatestTableSnapshot().getLogEndOffset(tableBucket).orElse(0L);
-        List<RegisteredIndexDelta> registeredDeltas =
-                lakeTable.getLakeSnapshotMetadatas().stream()
-                        .map(LakeSnapshotMetadata::toRegisteredIndexDelta)
-                        .collect(Collectors.toList());
-        List<RegisteredIndexDelta> deltasToLoad =
+        List<RegisteredIndexDelta> registeredDeltas = lakeTable.getRegisteredIndexDeltas();
+        List<RegisteredIndexDelta> incrementalDeltas =
                 findIncrementalDeltas(registeredDeltas, currentSnapshotId);
-        LocalBucketCheckpoint checkpoint = null;
-        // a new leader is on the empty lake, which is never registered
-        if (deltasToLoad == null) {
-            // without a checkpoint, none of the bucket's deltas is dropped
-            deltasToLoad = registeredDeltas;
-            for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
-                IndexCheckpoint candidate =
-                        store.getCheckpoint(tableBucket, registeredDeltas.get(i));
-                if (candidate != null) {
-                    checkpoint = store.readCheckpoint(candidate, localDir);
-                    deltasToLoad = registeredDeltas.subList(i + 1, registeredDeltas.size());
-                    break;
-                }
+        if (incrementalDeltas != null) {
+            return new LoadedSnapshot(
+                    new SnapshotMetadata(registeredDeltas),
+                    lakeSnapshotEndOffset,
+                    false,
+                    null,
+                    downloadDeltas(incrementalDeltas, localDir));
+        }
+        // The history always has the current snapshot of a bucket that is in the lake. The leader
+        // of a bucket that isn't can fall behind it, but its index is still empty, so it can
+        // start over. PositionIndex#initialize checks this.
+        return loadInitialSnapshot(registeredDeltas, lakeSnapshotEndOffset, localDir);
+    }
+
+    /**
+     * Loads the latest checkpoint and the deltas after it. Without a checkpoint, the history still
+     * has all deltas of the bucket.
+     */
+    private LoadedSnapshot loadInitialSnapshot(
+            List<RegisteredIndexDelta> registeredDeltas, long lakeSnapshotEndOffset, File localDir)
+            throws IOException {
+        SnapshotMetadata metadata = new SnapshotMetadata(registeredDeltas);
+        for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
+            IndexCheckpoint checkpoint = store.getCheckpoint(tableBucket, registeredDeltas.get(i));
+            if (checkpoint != null) {
+                return new LoadedSnapshot(
+                        metadata,
+                        lakeSnapshotEndOffset,
+                        true,
+                        store.readCheckpoint(checkpoint, localDir),
+                        downloadDeltas(
+                                registeredDeltas.subList(i + 1, registeredDeltas.size()),
+                                localDir));
             }
         }
         return new LoadedSnapshot(
-                new SnapshotMetadata(registeredDeltas),
-                readableOffset,
-                checkpoint,
-                downloadDeltas(deltasToLoad, localDir));
+                metadata,
+                lakeSnapshotEndOffset,
+                true,
+                null,
+                downloadDeltas(registeredDeltas, localDir));
     }
 
     PositionIndexStore store() {
@@ -105,6 +126,10 @@ public final class PositionIndexLoader {
     @Nullable
     private static List<RegisteredIndexDelta> findIncrementalDeltas(
             List<RegisteredIndexDelta> registeredDeltas, long currentSnapshotId) {
+        // a new leader is on the empty lake, which is never registered
+        if (currentSnapshotId == EMPTY_LAKE) {
+            return null;
+        }
         for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
             if (registeredDeltas.get(i).getSnapshotId() == currentSnapshotId) {
                 return registeredDeltas.subList(i + 1, registeredDeltas.size());
@@ -126,7 +151,7 @@ public final class PositionIndexLoader {
     static final class SnapshotMetadata {
         final RegisteredIndexDelta registeredDelta;
         // of the snapshots registered before it
-        final Set<Long> olderSnapshotIds;
+        private final Set<Long> olderSnapshotIds;
 
         private SnapshotMetadata(List<RegisteredIndexDelta> registeredDeltas) {
             int latest = registeredDeltas.size() - 1;
@@ -136,23 +161,31 @@ public final class PositionIndexLoader {
                             .map(RegisteredIndexDelta::getSnapshotId)
                             .collect(Collectors.toSet());
         }
+
+        boolean isKnownOlderSnapshot(long snapshotId) {
+            return snapshotId == EMPTY_LAKE || olderSnapshotIds.contains(snapshotId);
+        }
     }
 
     /** A lake snapshot, with the downloaded parts of the index that lead to it. */
     static final class LoadedSnapshot {
         final SnapshotMetadata metadata;
-        final long readableOffset;
-        // null if the deltas apply to the current index
+        final long lakeSnapshotEndOffset;
+        // whether it initializes the index, instead of moving it on from the current snapshot
+        final boolean initial;
+        // null if there is none, or if it isn't an initial snapshot
         @Nullable final LocalBucketCheckpoint checkpoint;
         final List<LocalBucketDelta> deltas;
 
         private LoadedSnapshot(
                 SnapshotMetadata metadata,
-                long readableOffset,
+                long lakeSnapshotEndOffset,
+                boolean initial,
                 @Nullable LocalBucketCheckpoint checkpoint,
                 List<LocalBucketDelta> deltas) {
             this.metadata = metadata;
-            this.readableOffset = readableOffset;
+            this.lakeSnapshotEndOffset = lakeSnapshotEndOffset;
+            this.initial = initial;
             this.checkpoint = checkpoint;
             this.deltas = deltas;
         }

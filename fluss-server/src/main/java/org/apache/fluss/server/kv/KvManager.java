@@ -36,6 +36,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.ZkSequenceGeneratorFactory;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
 import org.apache.fluss.server.kv.deletionvectors.DeletionVectorScheduler;
 import org.apache.fluss.server.kv.deletionvectors.PendingDeletesRebuilder;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader;
@@ -629,9 +630,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                     statisticsRegistry,
                                     managedMemory,
                                     kvFlushScheduler,
-                                    deletionVectorScheduler,
-                                    createPositionIndexLoader(tableInfo, tableBucket),
-                                    createPendingDeletesRebuilder(tableInfo, kvLogReader),
+                                    createDeletionVectorManagerFactory(
+                                            tableInfo, tabletDir, logTablet, kvLogReader),
                                     flushCompleteListener,
                                     autoIncrementManager,
                                     clock,
@@ -823,9 +823,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         statisticsRegistry,
                         managedMemory,
                         kvFlushScheduler,
-                        deletionVectorScheduler,
-                        createPositionIndexLoader(tableInfo, tableBucket),
-                        createPendingDeletesRebuilder(tableInfo, kvLogReader),
+                        createDeletionVectorManagerFactory(
+                                tableInfo, tabletDir, logTablet, kvLogReader),
                         flushCompleteListener,
                         autoIncrementManager,
                         clock,
@@ -838,24 +837,29 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
 
     /** Returns null for tables without deletion vectors. */
     @Nullable
-    private PositionIndexLoader createPositionIndexLoader(
-            TableInfo tableInfo, TableBucket tableBucket) {
+    private DeletionVectorManager.Factory createDeletionVectorManagerFactory(
+            TableInfo tableInfo,
+            File tabletDir,
+            LogTablet logTablet,
+            @Nullable KvLogReader kvLogReader) {
         if (!tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
             return null;
         }
-        return new PositionIndexLoader(
-                tableBucket,
-                new FlussPositionIndexStore(FlussPaths.remoteLakeTableSnapshotDir(tableInfo, conf)),
-                () -> zkClient.getLakeTable(tableBucket.getTableId()));
-    }
-
-    /** Returns null for tables without deletion vectors. */
-    @Nullable
-    private static PendingDeletesRebuilder createPendingDeletesRebuilder(
-            TableInfo tableInfo, @Nullable KvLogReader kvLogReader) {
-        return tableInfo.getTableConfig().isDeletionVectorsEnabled()
-                ? new PendingDeletesRebuilder(kvLogReader, tableInfo)
-                : null;
+        TableBucket tableBucket = logTablet.getTableBucket();
+        return (blockCache, writeBufferManager) ->
+                DeletionVectorManager.open(
+                        tableBucket,
+                        tabletDir,
+                        blockCache,
+                        writeBufferManager,
+                        logTablet::getHighWatermark,
+                        deletionVectorScheduler,
+                        new PositionIndexLoader(
+                                tableBucket,
+                                new FlussPositionIndexStore(
+                                        FlussPaths.remoteLakeTableSnapshotDir(tableInfo, conf)),
+                                () -> zkClient.getLakeTable(tableBucket.getTableId())),
+                        new PendingDeletesRebuilder(kvLogReader, tableInfo));
     }
 
     /** Applies the latest table contribution once per metadata update. */

@@ -62,11 +62,13 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         // the first pending delete is at offset 1
         scheduler.runNext();
         assertThat(manager.appliedEndOffset()).isEqualTo(BATCH_SIZE + 1);
-        assertThat(logDeletionVector()).isEqualTo(LongStream.range(0, BATCH_SIZE).toArray());
+        assertThat(read().getLogDeletionVector().toArray())
+                .isEqualTo(LongStream.range(0, BATCH_SIZE).toArray());
         assertThat(scheduler.delays).containsExactly(0L);
 
         runNextAndAssertCaughtUp();
-        assertThat(logDeletionVector()).isEqualTo(LongStream.range(0, BATCH_SIZE + 10).toArray());
+        assertThat(read().getLogDeletionVector().toArray())
+                .isEqualTo(LongStream.range(0, BATCH_SIZE + 10).toArray());
         assertThat(scheduler.delays).isEmpty();
     }
 
@@ -82,22 +84,24 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         upsert("a");
         commit(logEndOffset);
         runNextAndAssertCaughtUp();
-        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1");
+        assertThat(read().getLakeDeletionVectors()).containsOnlyKeys("file1");
 
         upsert("a");
         upsert("b");
         commit(logEndOffset);
         scheduler.runNext();
         assertThat(manager.appliedEndOffset()).isEqualTo(3);
-        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1");
-        assertThat(logDeletionVector()).isEmpty();
+        BucketDeletionVectors afterFailure = read();
+        assertThat(afterFailure.getLakeDeletionVectors()).containsOnlyKeys("file1");
+        assertThat(afterFailure.getLogDeletionVector().toArray()).isEmpty();
 
         registerSnapshot("file2", 2, "b");
         loadLatestSnapshot();
         assertThat(scheduler.delays).containsExactly(APPLY_RETRY_DELAY_MS);
         runNextAndAssertCaughtUp();
-        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
-        assertThat(logDeletionVector()).containsExactly(2L);
+        BucketDeletionVectors afterRetry = read();
+        assertThat(afterRetry.getLakeDeletionVectors()).containsOnlyKeys("file1", "file2");
+        assertThat(afterRetry.getLogDeletionVector().toArray()).containsExactly(2L);
     }
 
     /** A retry continues with the failed batch, and keeps the results of the batches before it. */
@@ -118,20 +122,23 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         scheduler.runNext();
         long failedOffset = manager.appliedEndOffset();
         assertThat(failedOffset).isEqualTo(highWatermark - 1);
-        long[] logDeletionVector = logDeletionVector();
+        long[] logDeletionVector = read().getLogDeletionVector().toArray();
         scheduler.runNext();
         assertThat(scheduler.delays).containsExactly(APPLY_RETRY_DELAY_MS);
         assertThat(manager.appliedEndOffset()).isEqualTo(failedOffset);
 
         // the lookup succeeds now, on the same snapshot
         try (LocalBucketDelta delta =
-                bucketDeltas.next(
+                lakeIndex.next(
                         rowsOf("b"), Collections.singletonList("file2"), Collections.emptyList())) {
             manager.positionIndex().ingest(Collections.singletonList(delta));
         }
         runNextAndAssertCaughtUp();
-        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
-        assertThat(logDeletionVector()).hasSize(BATCH_SIZE - 1).containsExactly(logDeletionVector);
+        BucketDeletionVectors afterRetry = read();
+        assertThat(afterRetry.getLakeDeletionVectors()).containsOnlyKeys("file1", "file2");
+        assertThat(afterRetry.getLogDeletionVector().toArray())
+                .hasSize(BATCH_SIZE - 1)
+                .containsExactly(logDeletionVector);
     }
 
     /** Reads get the previous deletion vectors until the new ones have caught up with them. */
@@ -190,16 +197,17 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         long latestSnapshotId = registerSnapshot("file2", 2, "k");
         loadLatestSnapshot();
 
-        BucketDeletionVectors previous = manager.getDeletionVectors(null);
+        BucketDeletionVectors previous = read();
         assertThat(previous.getLakeSnapshotId()).isEqualTo(-1);
         assertThat(previous.getLogEndOffset()).isEqualTo(4);
         assertThat(previous.getLogDeletionVector().toArray()).containsExactly(0, 1, 2);
         assertThatThrownBy(() -> manager.getDeletionVectors(replacedSnapshotId))
                 .isInstanceOf(StaleSnapshotException.class);
         runNextAndAssertCaughtUp();
-        assertThat(read().getReadableSnapshotId()).isEqualTo(latestSnapshotId);
-        assertThat(lakeDeletionVectors()).containsOnly(entry("file2", bitmapOf(0)));
-        assertThat(logDeletionVector()).containsExactly(2);
+        BucketDeletionVectors current = read();
+        assertThat(current.getLakeSnapshotId()).isEqualTo(latestSnapshotId);
+        assertThat(current.getLakeDeletionVectors()).containsOnly(entry("file2", bitmapOf(0)));
+        assertThat(current.getLogDeletionVector().toArray()).containsExactly(2);
     }
 
     @Test
@@ -213,15 +221,16 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         upsert("a");
         commit(logEndOffset);
         runNextAndAssertCaughtUp();
-        BucketDeletionVectors read = manager.getDeletionVectors(null);
+        BucketDeletionVectors deletionVectors = read();
 
         // one more superseded row in the same data file, and one more in the log
         upsert("b");
         upsert("a");
         commit(logEndOffset);
         runNextAndAssertCaughtUp();
-        assertThat(read.getLakeDeletionVectors()).containsOnly(entry("file1", bitmapOf(0)));
-        assertThat(read.getLogDeletionVector().toArray()).containsExactly(2);
+        assertThat(deletionVectors.getLakeDeletionVectors())
+                .containsOnly(entry("file1", bitmapOf(0)));
+        assertThat(deletionVectors.getLogDeletionVector().toArray()).containsExactly(2);
     }
 
     /** Every read covers the acknowledged writes, also after a snapshot switch. */
@@ -242,13 +251,15 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         loadLatestSnapshot();
         upsert("k");
         commit(logEndOffset);
-        assertThat(manager.getDeletionVectors(null).getLogEndOffset()).isEqualTo(3);
+        assertThat(read().getLogEndOffset()).isEqualTo(3);
         assertThat(manager.canAcknowledge(3)).isTrue();
         assertThat(manager.canAcknowledge(4)).isFalse();
         runNextAndAssertCaughtUp();
         assertThat(manager.canAcknowledge(4)).isTrue();
-        assertThat(lakeDeletionVectors()).containsOnly(entry("file1", bitmapOf(0)));
-        assertThat(logDeletionVector()).containsExactly(1, 2);
+        BucketDeletionVectors deletionVectors = read();
+        assertThat(deletionVectors.getLakeDeletionVectors())
+                .containsOnly(entry("file1", bitmapOf(0)));
+        assertThat(deletionVectors.getLogDeletionVector().toArray()).containsExactly(1, 2);
     }
 
     @Test
@@ -300,11 +311,10 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         assertThat(loadScheduler.delays).containsExactly(0L);
         loadScheduler.runNext();
         runNextAndAssertCaughtUp();
-        assertThat(manager.getDeletionVectors(null).getLakeSnapshotId()).isEqualTo(firstSnapshotId);
+        assertThat(read().getLakeSnapshotId()).isEqualTo(firstSnapshotId);
         assertThat(loadScheduler.delays).containsExactly(0L);
         loadScheduler.runNext();
-        assertThat(manager.getDeletionVectors(null).getLakeSnapshotId())
-                .isEqualTo(bucketDeltas.latestDelta().getSnapshotId());
+        assertThat(read().getLakeSnapshotId()).isEqualTo(lakeIndex.latestDelta().getSnapshotId());
         assertThat(loadScheduler.delays).isEmpty();
     }
 
@@ -339,13 +349,48 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         registerSnapshot("file1", 1, "a");
         long latestSnapshotId = registerSnapshot("file2", 2, "a");
         loadLatestSnapshot();
-        bucketDeltas.hideLatestSnapshot();
+        lakeIndex.hideLatestSnapshot();
 
         assertThatThrownBy(manager::loadLatestSnapshot)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("ends at offset 1, before the current one at 2");
-        assertThat(manager.getDeletionVectors(null).getLakeSnapshotId())
-                .isEqualTo(latestSnapshotId);
+        assertThat(read().getLakeSnapshotId()).isEqualTo(latestSnapshotId);
+    }
+
+    /** An external compaction adds no changes, so its snapshot ends at the same offset. */
+    @Test
+    void testLoadOfEarlierSnapshotAtSameOffset() throws Exception {
+        upsert("a");
+        commit(logEndOffset);
+        registerSnapshot("file1", 1, "a");
+        long latestSnapshotId = registerSnapshot("compacted", 1, "a");
+        loadLatestSnapshot();
+        lakeIndex.hideLatestSnapshot();
+
+        assertThatThrownBy(manager::loadLatestSnapshot)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("index with rows");
+        assertThat(read().getLakeSnapshotId()).isEqualTo(latestSnapshotId);
+    }
+
+    /** A bucket that isn't in the lake doesn't keep the coordinator from dropping old deltas. */
+    @Test
+    void testCurrentSnapshotDropped() throws Exception {
+        registerSnapshot("file1", 0);
+        loadLatestSnapshot();
+        registerSnapshot("file2", 0);
+        lakeIndex.dropOldestSnapshot();
+        upsert("a");
+        upsert("a");
+        commit(logEndOffset);
+        long latestSnapshotId = registerSnapshot("file3", 1, "a");
+
+        loadLatestSnapshot();
+        runNextAndAssertCaughtUp();
+        BucketDeletionVectors deletionVectors = read();
+        assertThat(deletionVectors.getLakeSnapshotId()).isEqualTo(latestSnapshotId);
+        assertThat(deletionVectors.getLakeDeletionVectors())
+                .containsOnly(entry("file3", bitmapOf(0)));
     }
 
     /** A load that still runs after the KV tablet is dropped leaves no files. */
@@ -380,7 +425,7 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         assertThat(checkpointScheduler.delays).containsExactly(0L);
 
         checkpointScheduler.runNext();
-        assertThat(bucketDeltas.hasCheckpoint(bucketDeltas.latestDelta())).isTrue();
+        assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isTrue();
         assertThat(tempDir.list()).noneMatch(name -> name.startsWith("kv."));
         // too small for another one
         registerSnapshot("file3", 2);
@@ -396,7 +441,7 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         registerSnapshot("file1", 1, "a");
         loadLatestSnapshot();
         // a file where the store creates the directory of the checkpoints
-        FsPath deltaDir = new FsPath(bucketDeltas.latestDelta().getManifest()).getParent();
+        FsPath deltaDir = new FsPath(lakeIndex.latestDelta().getManifest()).getParent();
         Files.createFile(new File(deltaDir.toUri().getPath(), "checkpoints").toPath());
 
         checkpointScheduler.runNext();
@@ -406,7 +451,7 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         loadLatestSnapshot();
         assertThat(checkpointScheduler.delays).containsExactly(0L);
         checkpointScheduler.runNext();
-        assertThat(bucketDeltas.hasCheckpoint(bucketDeltas.latestDelta())).isTrue();
+        assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isTrue();
     }
 
     /** A new leader applies nothing, and serves no reads, until its pending deletes are rebuilt. */
@@ -432,7 +477,7 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         rebuildScheduler.runNext();
         runNextAndAssertCaughtUp();
         assertThat(manager.canAcknowledge(logEndOffset)).isTrue();
-        assertThat(logDeletionVector()).containsExactly(0, 1);
+        assertThat(read().getLogDeletionVector().toArray()).containsExactly(0, 1);
     }
 
     @Test
@@ -445,9 +490,10 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
 
         loadLatestSnapshot();
         assertThat(rebuildScheduler.delays).isEmpty();
-        assertThat(read().getLogEndOffset()).isEqualTo(2);
-        assertThat(lakeDeletionVectors()).isEmpty();
-        assertThat(logDeletionVector()).isEmpty();
+        BucketDeletionVectors deletionVectors = read();
+        assertThat(deletionVectors.getLogEndOffset()).isEqualTo(2);
+        assertThat(deletionVectors.getLakeDeletionVectors()).isEmpty();
+        assertThat(deletionVectors.getLogDeletionVector().toArray()).isEmpty();
     }
 
     /** Another snapshot can come during a rebuild, which then writes more than is needed. */
@@ -472,8 +518,10 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         assertThat(rebuildScheduler.delays).isEmpty();
         runNextAndAssertCaughtUp();
         // the last change of each key supersedes its row in the lake
-        assertThat(lakeDeletionVectors()).containsOnly(entry("file2", bitmapOf(0, 1)));
-        assertThat(logDeletionVector()).isEmpty();
+        BucketDeletionVectors deletionVectors = read();
+        assertThat(deletionVectors.getLakeDeletionVectors())
+                .containsOnly(entry("file2", bitmapOf(0, 1)));
+        assertThat(deletionVectors.getLogDeletionVector().toArray()).isEmpty();
     }
 
     @Test
@@ -496,7 +544,7 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
 
         rebuildScheduler.runNext();
         runNextAndAssertCaughtUp();
-        assertThat(logDeletionVector()).containsExactly(0);
+        assertThat(read().getLogDeletionVector().toArray()).containsExactly(0);
         assertThat(rebuildScheduler.delays).isEmpty();
     }
 
