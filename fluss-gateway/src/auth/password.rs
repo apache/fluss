@@ -273,7 +273,8 @@ mod tests {
             "alice:bcrypt:{hash},bob:bcrypt:{hash}"
         )));
         config.request_limits.write_max_concurrent_requests = 8;
-        let ResolvedAuthentication::Password(auth) = config.validate_with(false).unwrap() else {
+        let modes = config.validate_with(|_| false).unwrap();
+        let [ResolvedAuthentication::Password(auth)] = modes.as_slice() else {
             panic!("expected password authentication");
         };
         let check = |name: &str, password: &str| {

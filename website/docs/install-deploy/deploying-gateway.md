@@ -93,7 +93,7 @@ The most relevant deployment options:
 | `gateway.rest.write.max-concurrent-requests` | `64` | Concurrent writes per instance, including uploads |
 | `gateway.rest.metadata.max-concurrent-requests` | `16` | Concurrent metadata reads and DDL per instance, including uploads |
 | `gateway.rest.write.rate-limit.*` | disabled | Optional per-instance write rate limiting |
-| `gateway.security.authentication` | `trust` | `trust`, `password`, or a registered authenticator name |
+| `gateway.security.authentication` | `trust` | `trust` alone, or a comma-separated list of `password` and registered authenticator names |
 | `gateway.security.users` | — | Comma-separated credentials for the built-in `password` mode |
 | `gateway.clusters` | `default` | Comma-separated logical cluster IDs |
 | `gateway.cluster.<id>.bootstrap.servers` | `127.0.0.1:9123` | Fluss client bootstrap servers |
@@ -235,8 +235,8 @@ Remove the previously reserved `gateway.security.tokens` and
 rejects these keys at startup. If you selected `token` or `trusted-header`,
 configure a [supported authenticator](../gateway/index.md#security) instead.
 
-Remove `gateway.security.users` in `trust` mode or when using a custom
-authenticator. In `password` mode, remove empty entries and trailing commas.
+Remove `gateway.security.users` unless `password` is enabled.
+When using `password`, remove empty entries and trailing commas.
 Place the `:` separator immediately after each username. The Gateway rejects
 invalid entries at startup.
 

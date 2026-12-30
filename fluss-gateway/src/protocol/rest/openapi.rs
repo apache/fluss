@@ -50,7 +50,7 @@ pub fn routes() -> OpenApiRouter<RestState> {
 pub(super) fn finalize(
     mut api: utoipa::openapi::OpenApi,
     open: utoipa::openapi::OpenApi,
-    auth: &HttpAuthState,
+    auth: &[HttpAuthState],
 ) -> Value {
     let open_paths: Vec<_> = open.paths.paths.keys().cloned().collect();
     api.merge(open);
@@ -75,21 +75,25 @@ pub(super) fn finalize(
             .build()]))
         .build();
     let mut document = serde_json::to_value(api).expect("generated OpenAPI is serializable");
-    let trust = auth.is_trust();
-    let scheme = auth.scheme.as_str();
-    let name = if scheme == "basic" {
-        "basicAuth"
-    } else {
-        "httpAuth"
-    };
-    document["components"]["securitySchemes"][name] = json!({"type": "http", "scheme": scheme});
-    document["security"] = if trust {
-        document["components"]["securitySchemes"]["basicAuth"]["description"] =
+    let trust = matches!(auth, [only] if only.is_trust());
+    let mut security = Vec::new();
+    let schemes = &mut document["components"]["securitySchemes"];
+    for entry in auth {
+        let scheme = entry.scheme.as_str();
+        let name = match scheme {
+            "basic" => "basicAuth".to_owned(),
+            _ if auth.len() == 1 => "httpAuth".to_owned(),
+            _ => format!("httpAuth_{}", entry.authenticator_name),
+        };
+        schemes[&name] = json!({"type": "http", "scheme": scheme});
+        security.push(json!({(name): []}));
+    }
+    if trust {
+        security.insert(0, json!({}));
+        schemes["basicAuth"]["description"] =
             json!("Optional username in trust mode. Passwords are ignored.");
-        json!([{}, {"basicAuth": []}])
-    } else {
-        json!([{(name): []}])
-    };
+    }
+    document["security"] = Value::Array(security);
     let body =
         json!({"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}});
     document["components"]["responses"]["AuthenticationFailed"] = json!({

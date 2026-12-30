@@ -747,40 +747,60 @@ pub(crate) const PASSWORD_MODE: &str = "password";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SecurityConfig {
-    /// Name of a built-in or registered authenticator.
+    /// Comma-separated authenticator names, or `trust` on its own.
     pub authentication: String,
     /// Comma-separated credentials for the built-in password authenticator.
     pub users: Option<Secret>,
 }
 
-pub(crate) enum ResolvedAuthentication {
+pub(crate) enum ResolvedAuthentication<'a> {
     Trust,
     Password(PasswordAuthenticator),
-    Registered,
+    Registered(&'a str),
 }
 
 impl SecurityConfig {
+    fn is_trust(&self) -> bool {
+        self.authentication.trim() == TRUST_MODE
+    }
+
     fn resolve(
         &self,
-        registered: bool,
+        registered: impl Fn(&str) -> bool,
         bcrypt_queue_capacity: u32,
-    ) -> Result<ResolvedAuthentication, String> {
-        match self.authentication.as_str() {
-            PASSWORD_MODE => PasswordAuthenticator::parse_with_queue_capacity(
-                self.users.as_ref().map_or("", Secret::expose),
-                bcrypt_queue_capacity,
-            )
-            .map(ResolvedAuthentication::Password)
-            .map_err(|error| format!("{SECURITY_USERS_KEY}: {error}")),
-            _ if self.users.is_some() => Err(format!(
-                "{SECURITY_USERS_KEY} requires {SECURITY_AUTHENTICATION_KEY}: {PASSWORD_MODE}"
-            )),
-            TRUST_MODE => Ok(ResolvedAuthentication::Trust),
-            _ if registered => Ok(ResolvedAuthentication::Registered),
-            name => Err(format!(
-                "{SECURITY_AUTHENTICATION_KEY} {name:?} is not registered"
-            )),
+    ) -> Result<Vec<ResolvedAuthentication<'_>>, String> {
+        let key = SECURITY_AUTHENTICATION_KEY;
+        let mut names = std::collections::BTreeSet::new();
+        let mut modes = Vec::new();
+        for name in self.authentication.split(',').map(str::trim) {
+            if name.is_empty() {
+                return Err(format!("{key}: empty authenticator name"));
+            }
+            if !names.insert(name) {
+                return Err(format!("{key}: duplicate authenticator {name:?}"));
+            }
+            modes.push(match name {
+                TRUST_MODE if !self.is_trust() => {
+                    return Err(format!("{key}: trust must be used alone"));
+                }
+                TRUST_MODE => ResolvedAuthentication::Trust,
+                PASSWORD_MODE => ResolvedAuthentication::Password(
+                    PasswordAuthenticator::parse_with_queue_capacity(
+                        self.users.as_ref().map_or("", Secret::expose),
+                        bcrypt_queue_capacity,
+                    )
+                    .map_err(|error| format!("{SECURITY_USERS_KEY}: {error}"))?,
+                ),
+                _ if registered(name) => ResolvedAuthentication::Registered(name),
+                _ => return Err(format!("{key} {name:?} is not registered")),
+            });
         }
+        if self.users.is_some() && !names.contains(PASSWORD_MODE) {
+            return Err(format!(
+                "{SECURITY_USERS_KEY} requires {PASSWORD_MODE} in {key}"
+            ));
+        }
+        Ok(modes)
     }
 }
 
@@ -931,14 +951,14 @@ impl Default for GatewayConfig {
 impl GatewayConfig {
     /// Checks configuration against the built-in authentication modes.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.validate_with(false).map(drop)
+        self.validate_with(|_| false).map(drop)
     }
 
-    /// Validates configuration and resolves the authentication mode without running a factory.
+    /// Resolves enabled authenticators in configuration order without running any factories.
     pub(crate) fn validate_with(
         &self,
-        registered: bool,
-    ) -> Result<ResolvedAuthentication, ConfigError> {
+        registered: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ResolvedAuthentication<'_>>, ConfigError> {
         let mut problems = Vec::new();
         self.server.rest.validate(&mut problems);
         self.shutdown.validate(&mut problems);
@@ -950,7 +970,7 @@ impl GatewayConfig {
             registered,
             self.request_limits.write_max_concurrent_requests,
         ) {
-            Ok(mode) if problems.is_empty() => return Ok(mode),
+            Ok(modes) if problems.is_empty() => return Ok(modes),
             Ok(_) => {}
             Err(problem) => problems.push(problem),
         }
@@ -1050,7 +1070,7 @@ impl GatewayConfig {
 
         if cluster.identity_mode == IdentityMode::User
             && (cluster.security_protocol != ConnectionSecurityProtocol::Sasl
-                || self.security.authentication == TRUST_MODE)
+                || self.security.is_trust())
         {
             problems.push(format!(
                 "{} user requires SASL/PLAIN and verified caller authentication",
@@ -1108,7 +1128,7 @@ impl GatewayConfig {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if !self.server.rest.bind_address.ip().is_loopback() {
-            let risk = if self.security.authentication == TRUST_MODE {
+            let risk = if self.security.is_trust() {
                 "accepts unauthenticated requests and has no TLS"
             } else {
                 "has no TLS"

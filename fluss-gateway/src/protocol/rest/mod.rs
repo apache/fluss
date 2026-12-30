@@ -77,7 +77,7 @@ pub struct RestState {
     /// The gateway's single backend dependency: it answers cluster discovery, validates the cluster a
     /// request names, and serves every cluster-scoped operation.
     pub backend: Arc<dyn FlussBackend>,
-    authentication: Arc<HttpAuthState>,
+    authentication: Arc<[HttpAuthState]>,
     pub readiness: Arc<Readiness>,
     pub bind_address: SocketAddr,
     pub started_at: Instant,
@@ -97,14 +97,14 @@ pub struct RestState {
 impl RestState {
     fn new(
         backend: Arc<dyn FlussBackend>,
-        authentication: HttpAuthState,
+        authentication: Vec<HttpAuthState>,
         readiness: Arc<Readiness>,
         bind_address: SocketAddr,
         options: &RestOptions,
     ) -> Self {
         Self {
             backend,
-            authentication: Arc::new(authentication),
+            authentication: authentication.into(),
             readiness,
             bind_address,
             started_at: Instant::now(),
@@ -312,7 +312,7 @@ fn resolve_cluster(
 pub(crate) fn build(
     rest_config: &RestServerConfig,
     request_limits: &RequestLimitsConfig,
-    authentication: HttpAuthState,
+    authentication: Vec<HttpAuthState>,
     backend: Arc<dyn FlussBackend>,
     readiness: &Arc<Readiness>,
     local_addr: SocketAddr,
@@ -739,7 +739,7 @@ pub mod test_support {
     ) -> RestState {
         RestState::new(
             backend,
-            HttpAuthState::trust().unwrap(),
+            vec![HttpAuthState::trust().unwrap()],
             Arc::new(Readiness::new()),
             "127.0.0.1:0".parse().expect("valid"),
             options,
@@ -971,7 +971,7 @@ mod tests {
     fn authenticated_router() -> (axum::Router, Arc<FakeFlussBackend>) {
         let backend = Arc::new(FakeFlussBackend::new().with_table(users_table_info(1)));
         let mut state = test_support::state_with_backend(backend.clone());
-        state.authentication = Arc::new(http_auth::bearer().bind(Tokens).unwrap());
+        state.authentication = Arc::from([http_auth::bearer().bind(Tokens).unwrap()]);
         state.readiness.set_serving();
         let mut options = test_support::test_options();
         options.write_max_concurrent_requests = 1;
@@ -1059,7 +1059,7 @@ mod tests {
     #[tokio::test]
     async fn handlers_receive_the_mapped_principal_without_the_authorization_header() {
         let state = test_support::test_state();
-        let auth = Arc::new(http_auth::bearer().bind(Tokens).unwrap());
+        let auth = Arc::from([http_auth::bearer().bind(Tokens).unwrap()]);
         let layer = middleware::from_fn_with_state(auth, http_auth::authenticate);
         let handler = move |request: Request| async move {
             assert!(!request.headers().contains_key(header::AUTHORIZATION));
