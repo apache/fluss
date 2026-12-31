@@ -21,12 +21,13 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.TableBucket;
 
 import org.roaringbitmap.longlong.LongIterator;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import javax.annotation.Nullable;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
 
@@ -67,15 +68,16 @@ public final class DeletionVectorUtils {
      * @param dataFileName the data file of a lake deletion vector, or null for the log deletion
      *     vector
      */
-    static Roaring64Bitmap deserialize(
+    static Roaring64NavigableMap deserialize(
             TableBucket tableBucket,
             @Nullable String dataFileName,
             @Nullable byte[] serializedDeletionVector)
             throws DeletionVectorsMismatchException {
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
+        Roaring64NavigableMap bitmap = new Roaring64NavigableMap();
         if (serializedDeletionVector != null) {
             try {
-                bitmap.deserialize(ByteBuffer.wrap(serializedDeletionVector));
+                bitmap.deserializePortable(
+                        new DataInputStream(new ByteArrayInputStream(serializedDeletionVector)));
             } catch (IOException | RuntimeException e) {
                 throw new DeletionVectorsMismatchException(
                         String.format(

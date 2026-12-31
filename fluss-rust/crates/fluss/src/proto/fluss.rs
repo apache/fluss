@@ -1484,7 +1484,7 @@ pub struct GetDeletionVectorsRequest {
 pub struct GetDeletionVectorsResponse {
     #[prost(message, repeated, tag = "1")]
     pub lake_dv_entries: ::prost::alloc::vec::Vec<PbLakeDvEntry>,
-    /// Serialized Roaring64Bitmap of the masked log offsets; unset if none.
+    /// 64-bit Roaring bitmap of the masked log offsets, in the portable format; unset if none.
     #[prost(bytes = "vec", optional, tag = "2")]
     pub log_dv_bitmap: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     /// Exclusive end offset of the masked log range.
@@ -2741,7 +2741,7 @@ pub struct PbUnionReadLogRange {
 pub struct PbLakeDvEntry {
     #[prost(string, required, tag = "1")]
     pub file_path: ::prost::alloc::string::String,
-    /// Serialized Roaring64Bitmap of the masked row positions.
+    /// 64-bit Roaring bitmap of the masked row positions, in the portable format.
     #[prost(bytes = "vec", required, tag = "2")]
     pub deleted_positions_bitmap: ::prost::alloc::vec::Vec<u8>,
 }

@@ -17,7 +17,7 @@
 
 package org.apache.fluss.flink.tiering.source;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -31,7 +31,7 @@ public class DeletionVectorTestUtils {
     /** Returns a serialized bitmap of the values. */
     public static byte[] bitmap(long... values) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Roaring64Bitmap.bitmapOf(values).serialize(new DataOutputStream(out));
+        Roaring64NavigableMap.bitmapOf(values).serializePortable(new DataOutputStream(out));
         return out.toByteArray();
     }
 }

@@ -34,7 +34,7 @@ import org.apache.fluss.utils.IOUtils;
 
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -231,7 +231,7 @@ public final class DeletionVectorManager implements Closeable {
                         highWatermark.getAsLong(),
                         workingState.readableOffset);
         // the lookup can fail, so it comes before any change
-        Map<String, Roaring64Bitmap> rowsInLake = positionIndex.lookup(batch.keysInLake);
+        Map<String, Roaring64NavigableMap> rowsInLake = positionIndex.lookup(batch.keysInLake);
         workingState.apply(batch, rowsInLake);
         maybePublishWorkingState();
     }
@@ -555,9 +555,9 @@ public final class DeletionVectorManager implements Closeable {
         // the lake snapshot holds the changes before it
         private final long readableOffset;
         // the superseded rows of the lake snapshot, by data file
-        private final Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
+        private final Map<String, Roaring64NavigableMap> lakeDeletionVectors = new HashMap<>();
         // the log offsets of the superseded versions at or after the readable offset
-        private final Roaring64Bitmap logDeletionVector = new Roaring64Bitmap();
+        private final Roaring64NavigableMap logDeletionVector = new Roaring64NavigableMap();
         // the pending deletes before it are applied
         private long endOffset;
 
@@ -567,26 +567,33 @@ public final class DeletionVectorManager implements Closeable {
             this.endOffset = readableOffset;
         }
 
-        private void apply(PendingDeletes.Batch batch, Map<String, Roaring64Bitmap> rowsInLake) {
+        private void apply(
+                PendingDeletes.Batch batch, Map<String, Roaring64NavigableMap> rowsInLake) {
             rowsInLake.forEach(
                     (dataFile, rows) ->
                             lakeDeletionVectors
-                                    .computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
+                                    .computeIfAbsent(dataFile, file -> new Roaring64NavigableMap())
                                     .or(rows));
             logDeletionVector.or(batch.offsetsInLog);
             endOffset = batch.endOffset;
         }
 
         private BucketDeletionVectors copy() {
-            Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
+            Map<String, Roaring64NavigableMap> copiedLakeDeletionVectors = new HashMap<>();
             lakeDeletionVectors.forEach(
-                    (dataFile, rows) -> copiedLakeDeletionVectors.put(dataFile, rows.clone()));
+                    (dataFile, rows) -> copiedLakeDeletionVectors.put(dataFile, copyOf(rows)));
             return new BucketDeletionVectors(
                     lakeSnapshotId,
                     readableOffset,
                     endOffset,
-                    logDeletionVector.clone(),
+                    copyOf(logDeletionVector),
                     copiedLakeDeletionVectors);
+        }
+
+        private static Roaring64NavigableMap copyOf(Roaring64NavigableMap bitmap) {
+            Roaring64NavigableMap copy = new Roaring64NavigableMap();
+            copy.or(bitmap);
+            return copy;
         }
     }
 }

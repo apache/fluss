@@ -38,7 +38,9 @@ import java.util.Map;
  *       whose keys changed in that range.
  * </ul>
  *
- * <p>Each vector is a serialized 64-bit Roaring bitmap.
+ * <p>Each vector is a serialized 64-bit Roaring bitmap in the <a
+ * href="https://github.com/RoaringBitmap/RoaringFormatSpec#extension-for-64-bit-implementations">portable
+ * format</a>.
  *
  * @since 1.1
  */

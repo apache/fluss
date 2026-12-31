@@ -29,7 +29,7 @@ import org.apache.fluss.utils.AbstractIterator;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.IOUtils;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import javax.annotation.Nullable;
 
@@ -46,7 +46,7 @@ import java.util.Map;
 public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
 
     // shared by all data files without deletes, so it must not be modified
-    private static final Roaring64Bitmap EMPTY_BITMAP = new Roaring64Bitmap();
+    private static final Roaring64NavigableMap EMPTY_BITMAP = new Roaring64NavigableMap();
 
     private final LakeSource<LakeSplit> lakeSource;
     private final DeletionVectorAwareLakeSplit split;
@@ -64,7 +64,7 @@ public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
     @Override
     public CloseableIterator<InternalRow> pollBatch(Duration timeout) throws IOException {
         if (rows == null) {
-            Map<String, Roaring64Bitmap> deletedPositions = new HashMap<>();
+            Map<String, Roaring64NavigableMap> deletedPositions = new HashMap<>();
             for (String fileName : split.getLakeSplit().fileNames()) {
                 byte[] deletionVector = split.getDeletionVectors().get(fileName);
                 deletedPositions.put(
@@ -102,11 +102,11 @@ public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
 
         private final CloseableIterator<RowWithPosResult> rowsWithPos;
         // by data file name, with EMPTY_BITMAP for a file without deletes
-        private final Map<String, Roaring64Bitmap> deletedPositions;
+        private final Map<String, Roaring64NavigableMap> deletedPositions;
 
         private LiveRowIterator(
                 CloseableIterator<RowWithPosResult> rowsWithPos,
-                Map<String, Roaring64Bitmap> deletedPositions) {
+                Map<String, Roaring64NavigableMap> deletedPositions) {
             this.rowsWithPos = rowsWithPos;
             this.deletedPositions = deletedPositions;
         }
@@ -115,7 +115,7 @@ public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
         protected InternalRow makeNext() {
             while (rowsWithPos.hasNext()) {
                 RowWithPosResult rowWithPos = rowsWithPos.next();
-                Roaring64Bitmap deletedPositionsOfFile =
+                Roaring64NavigableMap deletedPositionsOfFile =
                         deletedPositions.get(rowWithPos.getFileName());
                 if (deletedPositionsOfFile == null) {
                     throw new IllegalStateException(

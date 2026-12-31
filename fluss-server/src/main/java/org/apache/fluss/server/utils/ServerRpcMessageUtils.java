@@ -253,7 +253,7 @@ import org.apache.fluss.utils.json.DataTypeJsonSerde;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -283,7 +283,7 @@ import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProdu
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toByteBuffer;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclInfo;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.NON_PARTITIONED_PARTITION_ID;
-import static org.apache.fluss.server.utils.RoaringBitmapUtils.serializeRoaringBitmap64;
+import static org.apache.fluss.server.utils.RoaringBitmapUtils.serializePortableRoaringBitmap64;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -2893,13 +2893,14 @@ public class ServerRpcMessageUtils {
         try {
             if (!deletionVectors.getLogDeletionVector().isEmpty()) {
                 response.setLogDvBitmap(
-                        serializeRoaringBitmap64(deletionVectors.getLogDeletionVector()));
+                        serializePortableRoaringBitmap64(deletionVectors.getLogDeletionVector()));
             }
-            for (Map.Entry<String, Roaring64Bitmap> entry :
+            for (Map.Entry<String, Roaring64NavigableMap> entry :
                     deletionVectors.getLakeDeletionVectors().entrySet()) {
                 response.addLakeDvEntry()
                         .setFilePath(entry.getKey())
-                        .setDeletedPositionsBitmap(serializeRoaringBitmap64(entry.getValue()));
+                        .setDeletedPositionsBitmap(
+                                serializePortableRoaringBitmap64(entry.getValue()));
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);

@@ -21,7 +21,7 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
 import org.apache.fluss.utils.BytesUtils;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -65,7 +65,7 @@ final class PendingDeletes {
      * in the lake.
      */
     static final class Batch {
-        final Roaring64Bitmap offsetsInLog = new Roaring64Bitmap();
+        final Roaring64NavigableMap offsetsInLog = new Roaring64NavigableMap();
         final List<byte[]> keysInLake = new ArrayList<>();
         long endOffset;
     }

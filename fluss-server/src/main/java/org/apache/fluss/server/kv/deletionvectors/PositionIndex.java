@@ -31,7 +31,7 @@ import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.SstFileWriter;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -182,7 +182,7 @@ final class PositionIndex implements Closeable {
      * Returns the rows of {@code keys}, by data file. It throws if a key has none, as its outdated
      * row would stay visible in the lake.
      */
-    Map<String, Roaring64Bitmap> lookup(List<byte[]> keys) throws IOException {
+    Map<String, Roaring64NavigableMap> lookup(List<byte[]> keys) throws IOException {
         if (keys.isEmpty()) {
             return Collections.emptyMap();
         }
@@ -192,7 +192,7 @@ final class PositionIndex implements Closeable {
         } catch (RocksDBException e) {
             throw new IOException("Failed to look up row positions", e);
         }
-        Map<String, Roaring64Bitmap> rows = new HashMap<>();
+        Map<String, Roaring64NavigableMap> rows = new HashMap<>();
         for (byte[] value : values) {
             checkState(value != null, "The position index has no row for a key in the lake.");
             FilePos position = FilePos.decode(value);
@@ -201,7 +201,7 @@ final class PositionIndex implements Closeable {
                     dataFile != null,
                     "The position index has no data file with id %s.",
                     position.getFileId());
-            rows.computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
+            rows.computeIfAbsent(dataFile, file -> new Roaring64NavigableMap())
                     .addLong(position.getRowPosition());
         }
         return rows;

@@ -20,7 +20,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 
 import org.junit.jupiter.api.Test;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -157,10 +157,10 @@ class DeletionVectorManagerRandomizedTest extends DeletionVectorManagerTestBase 
         assertThat(deletionVectors.getLogStartOffset()).isEqualTo(readableOffset);
         TreeSet<Long> visible = new TreeSet<>();
         for (Map.Entry<String, List<Version>> file : lakeRows.entrySet()) {
-            Roaring64Bitmap deleted =
+            Roaring64NavigableMap deleted =
                     deletionVectors
                             .getLakeDeletionVectors()
-                            .getOrDefault(file.getKey(), new Roaring64Bitmap());
+                            .getOrDefault(file.getKey(), new Roaring64NavigableMap());
             for (int row = 0; row < file.getValue().size(); row++) {
                 Version version = file.getValue().get(row);
                 if (version.isLiveAt(readableOffset) && !deleted.contains(row)) {
