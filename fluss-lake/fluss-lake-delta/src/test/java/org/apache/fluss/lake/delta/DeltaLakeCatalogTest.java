@@ -367,7 +367,7 @@ class DeltaLakeCatalogTest {
 
         assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
                 .isInstanceOf(TableAlreadyExistException.class)
-                .hasMessageContaining("recreated");
+                .hasMessageContaining("was recreated after");
     }
 
     @Test
@@ -385,7 +385,7 @@ class DeltaLakeCatalogTest {
 
         assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
                 .isInstanceOf(TableAlreadyExistException.class)
-                .hasMessageContaining("recreated");
+                .hasMessageContaining("was recreated after");
     }
 
     @Test
@@ -397,7 +397,7 @@ class DeltaLakeCatalogTest {
         // Fluss has a registered snapshot, but Delta table doesn't exist
         assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
                 .isInstanceOf(InvalidAlterTableException.class)
-                .hasMessageContaining("deleted");
+                .hasMessageContaining("doesn't exist anymore");
         assertThat(tempWarehouseDir).isEmptyDirectory();
     }
 

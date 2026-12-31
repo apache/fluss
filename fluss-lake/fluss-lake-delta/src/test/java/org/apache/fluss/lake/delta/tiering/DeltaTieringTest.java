@@ -260,10 +260,10 @@ class DeltaTieringTest {
             // the Delta table never had the version known to Fluss
             assertThatThrownBy(() -> committer.getMissingLakeSnapshot(1000L))
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("recreated_table");
+                    .hasMessageContaining("was recreated after");
             assertThatThrownBy(() -> committer.getMissingLakeSnapshot(1L))
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("recreated_table");
+                    .hasMessageContaining("was recreated after");
         }
     }
 
