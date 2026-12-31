@@ -18,7 +18,7 @@
 package org.apache.fluss.spark.catalog
 
 import org.apache.fluss.exception.DatabaseNotExistException
-import org.apache.fluss.metadata.DatabaseDescriptor
+import org.apache.fluss.metadata.{DatabaseChange, DatabaseDescriptor}
 import org.apache.fluss.utils.Preconditions
 
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException
@@ -30,6 +30,13 @@ import java.util.concurrent.ExecutionException
 import scala.collection.JavaConverters._
 
 trait SupportsFlussNamespaces extends SupportsNamespaces with WithFlussAdmin {
+
+  // Spark 4 also reserves the namespace's default collation.
+  private val reservedNamespaceProperties = Set(
+    SupportsNamespaces.PROP_COMMENT,
+    SupportsNamespaces.PROP_LOCATION,
+    SupportsNamespaces.PROP_OWNER,
+    "collation")
 
   override def listNamespaces(): Array[Array[String]] = {
     admin.listDatabases.get.asScala.map(Array(_)).toArray
@@ -67,7 +74,17 @@ trait SupportsFlussNamespaces extends SupportsNamespaces with WithFlussAdmin {
   override def alterNamespace(
       namespace: Array[String],
       namespaceChanges: NamespaceChange*): Unit = {
-    new UnsupportedOperationException("Altering namespace is not supported now.")
+    doNamespaceOperator(namespace) {
+      val databaseChanges: Seq[DatabaseChange] = namespaceChanges.map {
+        case property: NamespaceChange.SetProperty
+            if !reservedNamespaceProperties.contains(property.property()) =>
+          DatabaseChange.set(property.property(), property.value())
+        case _ =>
+          throw new UnsupportedOperationException(
+            "Only setting custom database properties is supported in Fluss.")
+      }
+      admin.alterDatabase(namespace.head, databaseChanges.asJava, false).get()
+    }
   }
 
   override def dropNamespace(namespace: Array[String], cascade: Boolean): Boolean = {
