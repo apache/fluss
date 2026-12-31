@@ -63,22 +63,41 @@ pub(crate) async fn plan_with_context(
     let table_info = admin
         .get_table_info(scan.table_path())
         .await
-        .map_err(|error| {
-            if error.api_error() == Some(fluss::error::FlussError::TableNotExist) {
-                FlussLakeError::DataUnavailable(format!(
-                    "table {} from the frozen context no longer exists",
-                    context.table_path()
-                ))
-            } else {
-                planning_client_error("get table metadata", error)
-            }
-        })?;
+        .map_err(|error| crate::error::execution_client_error("get frozen source table", error))?;
     let table_info = context.table_info(&table_info)?;
     let bound = scan.bind(table_info.row_type())?;
     plan_prepared(scan, context, &table_info, bound).await
 }
 
-async fn plan_prepared(
+pub(crate) fn bucket_selector<'a>(
+    context: &'a FlussLakeReadContext,
+    table_info: &TableInfo,
+    filter: &'a fluss::predicate::BoundPredicate,
+) -> Result<impl FnMut(i32, i32) -> bool + 'a> {
+    let lake_format = table_info
+        .table_config
+        .get_datalake_format()
+        .map_err(|error| planning_client_error("resolve bucket encoding", error))?;
+    // Partitions retain their own hash modulus after a table-default change.
+    // Cache once per distinct layout, rather than re-encoding keys per bucket.
+    let mut bucket_pruners = std::collections::HashMap::new();
+    Ok(move |bucket_id, bucket_count| {
+        bucket_pruners
+            .entry(bucket_count)
+            .or_insert_with(|| {
+                BucketPruner::new(
+                    context.table_schema().row_type(),
+                    context.bucket_keys(),
+                    bucket_count,
+                    &lake_format,
+                    filter,
+                )
+            })
+            .bucket_may_match(bucket_id)
+    })
+}
+
+pub(crate) async fn plan_prepared(
     scan: &FlussLakeScan,
     context: &FlussLakeReadContext,
     table_info: &TableInfo,
@@ -92,6 +111,7 @@ async fn plan_prepared(
     let BoundScan {
         projection: output_projection,
         filter,
+        filter_digest,
     } = bound;
     let output_schema = projected_arrow_schema(
         scan.table_path(),
@@ -103,27 +123,7 @@ async fn plan_prepared(
         context.partition_keys(),
         &filter,
     );
-    let lake_format = table_info
-        .table_config
-        .get_datalake_format()
-        .map_err(|error| planning_client_error("resolve bucket encoding", error))?;
-    // Partitions retain their own hash modulus after a table-default change.
-    // Cache once per distinct layout, rather than re-encoding keys per bucket.
-    let mut bucket_pruners = std::collections::HashMap::new();
-    let mut bucket_may_match = |bucket_id, bucket_count| {
-        bucket_pruners
-            .entry(bucket_count)
-            .or_insert_with(|| {
-                BucketPruner::new(
-                    context.table_schema().row_type(),
-                    context.bucket_keys(),
-                    bucket_count,
-                    &lake_format,
-                    &filter,
-                )
-            })
-            .bucket_may_match(bucket_id)
-    };
+    let mut bucket_may_match = bucket_selector(context, table_info, &filter)?;
     let is_primary_key = table_info.has_primary_key();
     if is_primary_key && !scan.lake_only() {
         validate_pk_union_merge_engine(table_info)?;
@@ -284,6 +284,9 @@ async fn plan_prepared(
             true,
         )?);
     }
+    for split in &mut splits {
+        split.set_filter_digest(filter_digest);
+    }
     FlussLakeReadPlan::new(context.clone(), output_schema, splits)
 }
 
@@ -297,11 +300,21 @@ fn select_context_tasks(
         context.partition_keys(),
     )?;
     let selected = context.is_bucket_scoped().then(|| &context.log_ranges()[0]);
+    // Tasks repeat a partition per bucket or file group, so match each partition once.
+    let mut in_scope = std::collections::HashMap::new();
     tasks
         .into_iter()
         .filter_map(|task| {
             let keep = (|| -> Result<bool> {
-                if !scope.matches(&task.partition)? {
+                let matches = match in_scope.get(&task.partition) {
+                    Some(&matches) => matches,
+                    None => {
+                        let matches = scope.matches(&task.partition)?;
+                        in_scope.insert(task.partition.clone(), matches);
+                        matches
+                    }
+                };
+                if !matches {
                     return Ok(false);
                 }
                 if let Some(range) = selected {
@@ -448,6 +461,7 @@ fn create_logical_split(
     Ok(FlussLakeReadSplit::from_planned(
         table_info.clone(),
         FlussLakeSplitDescriptor {
+            filter_digest: None,
             kv_snapshot_id: match bucket_range.baseline() {
                 crate::FlussLakeBaseline::KvSnapshot { snapshot_id } if lake_splits.is_empty() => {
                     Some(snapshot_id)
@@ -626,6 +640,7 @@ fn projected_arrow_schema(
 mod tests {
     use super::*;
     use fluss::metadata::{DataTypes, Schema, TableBucket, TablePath};
+    use fluss::predicate::col;
     use std::collections::{HashMap, HashSet};
 
     #[test]
@@ -1182,10 +1197,35 @@ mod tests {
     }
 
     #[test]
+    fn partition_scope_selects_every_task_of_a_matching_partition() {
+        let info = table_info(false, vec!["region".into()], HashMap::new());
+        let scope = col("region").ne("US");
+        let context =
+            FlussLakeReadContext::from_lake_snapshot(&info, Some(42), Some(&scope)).unwrap();
+        let tasks = [("US", 0), ("EU", 0), ("US", 1), ("EU", 1)]
+            .map(|(region, bucket_id)| crate::LakeSplit {
+                bucket_id,
+                partition: FlussLakePartitionIdentity::KeyValues(vec![(
+                    "region".into(),
+                    region.into(),
+                )]),
+                ..crate::source::testing_split()
+            })
+            .to_vec();
+        assert_eq!(
+            select_context_tasks(&context, tasks.clone()).unwrap(),
+            vec![tasks[1].clone(), tasks[3].clone()]
+        );
+    }
+
+    #[test]
     fn unsupported_merge_engine_is_rejected() {
         let info = pk_table_info(
             Vec::new(),
-            HashMap::from([("table.merge-engine".into(), "first_row".into())]),
+            HashMap::from([
+                ("table.merge-engine".into(), "first_row".into()),
+                ("table.changelog.image".into(), "WAL".into()),
+            ]),
         );
         assert!(matches!(
             validate_pk_union_merge_engine(&info),

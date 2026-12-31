@@ -24,8 +24,12 @@ import org.apache.fluss.compression.ArrowCompressionRatioEstimator;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.ShreddingSchema;
+import org.apache.fluss.utils.ArrowUtils;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -89,6 +93,38 @@ public class ArrowWriterPool implements ArrowWriterProvider {
             int bufferSizeInBytes,
             RowType schema,
             ArrowCompressionInfo compressionInfo) {
+        return getOrCreateWriter(
+                tableId, schemaId, bufferSizeInBytes, schema, compressionInfo, null);
+    }
+
+    /**
+     * Gets a writer with explicit batch-local shredding layouts. Automatic layout inference is
+     * deliberately left to the caller; the logical table schema is unchanged.
+     */
+    public ArrowWriter getOrCreateShreddedWriter(
+            long tableId,
+            int schemaId,
+            int bufferSizeInBytes,
+            RowType schema,
+            ArrowCompressionInfo compressionInfo,
+            Map<String, ShreddingSchema> layouts) {
+        Schema physicalSchema = ArrowVariantShredding.toArrowSchema(schema, layouts);
+        return getOrCreateWriter(
+                tableId,
+                schemaId,
+                bufferSizeInBytes,
+                schema,
+                compressionInfo,
+                physicalSchema.equals(ArrowUtils.toArrowSchema(schema)) ? null : physicalSchema);
+    }
+
+    private ArrowWriter getOrCreateWriter(
+            long tableId,
+            int schemaId,
+            int bufferSizeInBytes,
+            RowType schema,
+            ArrowCompressionInfo compressionInfo,
+            @Nullable Schema physicalSchema) {
         final String writerKey = tableId + "-" + schemaId + "-" + compressionInfo.toString();
         return inLock(
                 lock,
@@ -101,20 +137,29 @@ public class ArrowWriterPool implements ArrowWriterProvider {
                     ArrowCompressionRatioEstimator compressionRatioEstimator =
                             compressionRatioEstimators.computeIfAbsent(
                                     writerKey, k -> new ArrowCompressionRatioEstimator());
-                    if (writers != null && !writers.isEmpty()) {
-                        return initialize(writers.pollFirst(), bufferSizeInBytes);
-                    } else {
-                        return initialize(
-                                new ArrowWriter(
-                                        writerKey,
-                                        bufferSizeInBytes,
-                                        schema,
-                                        allocator,
-                                        this,
-                                        compressionInfo,
-                                        compressionRatioEstimator),
-                                bufferSizeInBytes);
+                    while (writers != null && !writers.isEmpty()) {
+                        ArrowWriter writer = writers.pollFirst();
+                        if (physicalSchema == null
+                                ? writer.schemaMessage.length == 0
+                                : physicalSchema.equals(writer.root.getSchema())) {
+                            return initialize(writer, bufferSizeInBytes);
+                        }
+                        // Layouts can change each batch. Do not accumulate a pool per layout.
+                        writer.root.close();
                     }
+                    return initialize(
+                            new ArrowWriter(
+                                    writerKey,
+                                    bufferSizeInBytes,
+                                    schema,
+                                    physicalSchema == null
+                                            ? ArrowUtils.toArrowSchema(schema)
+                                            : physicalSchema,
+                                    allocator,
+                                    this,
+                                    compressionInfo,
+                                    compressionRatioEstimator),
+                            bufferSizeInBytes);
                 });
     }
 

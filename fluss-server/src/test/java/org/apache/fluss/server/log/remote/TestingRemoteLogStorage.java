@@ -105,28 +105,30 @@ public class TestingRemoteLogStorage extends DefaultRemoteLogStorage {
 
     @Override
     public void copyLogSegmentFiles(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, LogSegmentFiles logSegmentFiles)
+            FsPath remoteLogTabletDir,
+            RemoteLogSegment remoteLogSegment,
+            LogSegmentFiles logSegmentFiles)
             throws RemoteStorageException {
         int failAfter = copySegmentFailAfterNCopies.get();
         if (failAfter >= 0 && copySegmentCount.get() >= failAfter) {
             throw new RemoteStorageException(
                     "Simulated copy failure after " + failAfter + " successful copies");
         }
-        super.copyLogSegmentFiles(remoteLogDir, remoteLogSegment, logSegmentFiles);
+        super.copyLogSegmentFiles(remoteLogTabletDir, remoteLogSegment, logSegmentFiles);
         copySegmentCount.incrementAndGet();
     }
 
     @Override
-    public FsPath writeRemoteLogManifestSnapshot(FsPath remoteLogDir, RemoteLogManifest manifest)
-            throws RemoteStorageException {
+    public FsPath writeRemoteLogManifestSnapshot(
+            FsPath remoteLogTabletDir, RemoteLogManifest manifest) throws RemoteStorageException {
         if (writeManifestFail.get()) {
             throw new RuntimeException("failed to upload remote log manifest snapshot");
         }
-        return super.writeRemoteLogManifestSnapshot(remoteLogDir, manifest);
+        return super.writeRemoteLogManifestSnapshot(remoteLogTabletDir, manifest);
     }
 
     @Override
-    public InputStream fetchLogData(FsPath remoteLogDir, RemoteLogSegment remoteLogSegment)
+    public InputStream fetchLogData(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment)
             throws RemoteStorageException {
         int idx = fetchLogDataCount.getAndIncrement();
         if (fetchLogDataAlwaysFail.get()) {
@@ -169,7 +171,7 @@ public class TestingRemoteLogStorage extends DefaultRemoteLogStorage {
                 throw new RemoteStorageException("Interrupted while simulating slow download", e);
             }
         }
-        return super.fetchLogData(remoteLogDir, remoteLogSegment);
+        return super.fetchLogData(remoteLogTabletDir, remoteLogSegment);
     }
 
     /** Returns how many times {@link #fetchLogData} has been invoked since construction. */

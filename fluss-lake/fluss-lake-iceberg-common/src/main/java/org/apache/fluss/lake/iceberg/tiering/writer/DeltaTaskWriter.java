@@ -19,14 +19,20 @@ package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.fluss.lake.iceberg.tiering.RecordWriter;
 import org.apache.fluss.lake.writer.WriterInitContext;
+import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.record.LogRecord;
 
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.TaskWriter;
 
+import java.io.IOException;
+
 /** A {@link RecordWriter} to write to Iceberg's primary-key table. */
 public class DeltaTaskWriter extends RecordWriter {
+
+    // WAL changelog image has no UPDATE_BEFORE, so delete the old row by key before writing
+    private final boolean upsert;
 
     public DeltaTaskWriter(
             Table icebergTable,
@@ -34,18 +40,26 @@ public class DeltaTaskWriter extends RecordWriter {
             TaskWriter<Record> taskWriter) {
         super(
                 taskWriter,
-                icebergTable.schema(),
+                icebergTable,
                 writerInitContext.tableInfo().getRowType(),
                 writerInitContext.tableBucket());
+        this.upsert =
+                writerInitContext.tableInfo().getTableConfig().getChangelogImage()
+                        == ChangelogImage.WAL;
     }
 
     @Override
-    public void write(LogRecord record) throws Exception {
+    public void write(LogRecord record) throws IOException {
         GenericRecordDeltaWriter deltaWriter = (GenericRecordDeltaWriter) taskWriter;
         flussRecordAsIcebergRecord.setFlussRecord(record);
         switch (record.getChangeType()) {
             case INSERT:
+                deltaWriter.write(flussRecordAsIcebergRecord);
+                break;
             case UPDATE_AFTER:
+                if (upsert) {
+                    deltaWriter.delete(flussRecordAsIcebergRecord);
+                }
                 deltaWriter.write(flussRecordAsIcebergRecord);
                 break;
             case UPDATE_BEFORE:

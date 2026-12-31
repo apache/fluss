@@ -21,8 +21,12 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
+import org.apache.fluss.rpc.entity.PutKvResultForBucket;
+import org.apache.fluss.rpc.protocol.ApiKeys;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
@@ -35,6 +39,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -44,13 +49,55 @@ import java.util.function.Consumer;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
+import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
+import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.assertLogRecordsEquals;
+import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link DelayedFetchLog}. */
 public class DelayedFetchLogTest extends ReplicaTestBase {
+
+    @Test
+    void testRefetchRespectsBucketOrderWithSmallBudget() throws Exception {
+        TableBucket first = new TableBucket(DATA1_TABLE_ID, 0);
+        TableBucket second = new TableBucket(DATA1_TABLE_ID, 1);
+        makeLogTableAsLeader(first.getBucket());
+        makeLogTableAsLeader(second.getBucket());
+
+        Map<TableBucket, FetchReqInfo> fetches = new LinkedHashMap<>();
+        fetches.put(first, new FetchReqInfo(first.getTableId(), 0L, Integer.MAX_VALUE));
+        fetches.put(second, new FetchReqInfo(second.getTableId(), 0L, Integer.MAX_VALUE));
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                new CompletableFuture<>();
+        replicaManager.fetchLogRecords(
+                new FetchParamsBuilder(-1, 1)
+                        .withMinFetchBytes(1)
+                        .withMaxWaitMs(Duration.ofMinutes(3).toMillis())
+                        .build(),
+                fetches,
+                null,
+                response::complete);
+        DelayedOperationManager<DelayedFetchLog> delayedFetchLogManager =
+                replicaManager.getDelayedFetchLogManager();
+        assertThat(delayedFetchLogManager.numDelayed()).isEqualTo(1);
+
+        replicaManager
+                .getReplicaOrException(first)
+                .appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
+        replicaManager
+                .getReplicaOrException(second)
+                .appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), 1);
+        assertThat(delayedFetchLogManager.checkAndComplete(new DelayedTableBucketKey(first)))
+                .isEqualTo(1);
+
+        assertThat(response.get().get(first).recordsOrEmpty().sizeInBytes()).isPositive();
+        assertThat(response.get().get(second).recordsOrEmpty().sizeInBytes()).isZero();
+    }
 
     @Test
     void testCompleteDelayedFetchLog() throws Exception {
@@ -289,6 +336,62 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
     }
 
     @Test
+    void testKvPutCompletesDelayedFetches() throws Exception {
+        TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
+        int followerId = 2;
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, followerId);
+        makeKvTableAsLeader(
+                tableBucket, DATA1_TABLE_PATH_PK, replicas, replicas, INITIAL_LEADER_EPOCH, false);
+        Replica leader = replicaManager.getReplicaOrException(tableBucket);
+
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> followerFetch =
+                fetchLog(tableBucket, followerId, 0L, 1);
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> consumerFetch =
+                fetchLog(tableBucket, -1, 0L, 1);
+        assertThat(followerFetch).isNotDone();
+        assertThat(consumerFetch).isNotDone();
+        assertThat(replicaManager.getDelayedFetchLogManager().numDelayed()).isEqualTo(2);
+
+        CompletableFuture<List<PutKvResultForBucket>> putResponse = new CompletableFuture<>();
+        replicaManager.putRecordsToKv(
+                (int) Duration.ofMinutes(3).toMillis(),
+                -1,
+                Collections.singletonMap(tableBucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
+                null,
+                MergeMode.DEFAULT,
+                ApiKeys.PUT_KV.highestSupportedVersion,
+                putResponse::complete);
+
+        // The cdc log appended by the put wakes the follower fetch without waiting for max wait.
+        long logEndOffset = leader.getLocalLogEndOffset();
+        assertThat(logEndOffset).isPositive();
+        assertThat(followerFetch).isDone();
+        FetchLogResultForBucket followerResult = followerFetch.join().get(tableBucket);
+        assertThat(followerResult.succeeded()).isTrue();
+        assertThat(followerResult.records().sizeInBytes()).isPositive();
+        assertThat(putResponse).isNotDone();
+        assertThat(consumerFetch).isNotDone();
+        assertThat(replicaManager.getDelayedFetchLogManager().numDelayed()).isOne();
+
+        // For KV tables the high watermark only advances after the asynchronous KV flush, which
+        // then completes the delayed write and the consumer fetch.
+        acknowledgeFetchedRecords(tableBucket, followerId, logEndOffset);
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    assertThat(leader.getLogHighWatermark()).isEqualTo(logEndOffset);
+                    assertThat(putResponse).isDone();
+                    assertThat(consumerFetch).isDone();
+                });
+        assertThat(putResponse.join())
+                .containsExactly(new PutKvResultForBucket(tableBucket, logEndOffset));
+        assertThat(consumerFetch.join().get(tableBucket).getHighWatermark())
+                .isEqualTo(logEndOffset);
+        assertThat(replicaManager.getDelayedWriteManager().numDelayed()).isZero();
+        assertThat(replicaManager.getDelayedFetchLogManager().numDelayed()).isZero();
+    }
+
+    @Test
     void testDelayFetchLogTimeout() {
         TableBucket tb = new TableBucket(DATA1_TABLE_ID, 1);
         makeLogTableAsLeader(tb.getBucket());
@@ -346,11 +449,10 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
             int minFetchBytes,
             Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        replicaId,
-                        Integer.MAX_VALUE,
-                        minFetchBytes,
-                        Duration.ofMinutes(3).toMillis()),
+                new FetchParamsBuilder(replicaId, Integer.MAX_VALUE)
+                        .withMinFetchBytes(minFetchBytes)
+                        .withMaxWaitMs(Duration.ofMinutes(3).toMillis())
+                        .build(),
                 Collections.singletonMap(
                         tableBucket,
                         new FetchReqInfo(tableBucket.getTableId(), fetchOffset, Integer.MAX_VALUE)),
@@ -386,7 +488,11 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
             long maxWaitMs,
             FetchBucketStatus prevFetchBucketStatus,
             Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
-        FetchParams fetchParams = new FetchParams(-1, Integer.MAX_VALUE, minFetchSize, maxWaitMs);
+        FetchParams fetchParams =
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withMinFetchBytes(minFetchSize)
+                        .withMaxWaitMs(maxWaitMs)
+                        .build();
         return new DelayedFetchLog(
                 fetchParams,
                 replicaManager,

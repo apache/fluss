@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator.rebalance;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
+import org.apache.fluss.cluster.rebalance.RebalanceProgress;
 import org.apache.fluss.cluster.rebalance.RebalanceResultForBucket;
 import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.cluster.rebalance.ServerTag;
@@ -27,6 +28,8 @@ import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ConfigException;
+import org.apache.fluss.exception.RebalanceFailureException;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -46,7 +49,11 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.RebalanceTask;
+import org.apache.fluss.server.zk.data.RebalanceTaskHandle;
+import org.apache.fluss.server.zk.data.RebalanceTaskZNodeData;
+import org.apache.fluss.server.zk.data.ZkData.RebalanceZNode;
 import org.apache.fluss.shaded.curator5.org.apache.curator.retry.ExponentialBackoffRetry;
+import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -62,6 +69,8 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,6 +83,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -136,7 +146,7 @@ public class RebalanceManagerTest {
 
     @Test
     void testRebalanceWithoutTask() throws Exception {
-        assertThat(rebalanceManager.isRecoveryPending()).isFalse();
+        assertThat(rebalanceManager.isRecoveryComplete()).isTrue();
         assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
         assertThat(rebalanceManager.getRebalanceId()).isNull();
         assertThat(rebalanceManager.getRebalanceStatus()).isNull();
@@ -154,7 +164,15 @@ public class RebalanceManagerTest {
         assertThat(status).isNotNull();
         assertThat(status).isEqualTo(COMPLETED);
         assertThat(zookeeperClient.getRebalanceTask())
-                .hasValue(new RebalanceTask(rebalanceId, COMPLETED, new HashMap<>()));
+                .hasValue(
+                        new RebalanceTask(
+                                rebalanceId,
+                                COMPLETED,
+                                new HashMap<>(),
+                                false,
+                                Collections.emptySet(),
+                                0L,
+                                0L));
     }
 
     @Test
@@ -401,7 +419,7 @@ public class RebalanceManagerTest {
         assertThat(rebalanceManager.finishRebalanceTask(secondAttempt, COMPLETED)).isTrue();
 
         assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(COMPLETED);
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
                 .isEqualTo(COMPLETED);
     }
 
@@ -414,7 +432,8 @@ public class RebalanceManagerTest {
         rebalanceManager.finishRebalanceTask(tb2, COMPLETED);
 
         assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(FAILED);
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus()).isEqualTo(FAILED);
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
+                .isEqualTo(FAILED);
     }
 
     @Test
@@ -427,7 +446,7 @@ public class RebalanceManagerTest {
 
         rebalanceManager.cancelRebalance("cancel-test");
 
-        RebalanceTask storedTask = zookeeperClient.getRebalanceTask().get();
+        RebalanceTask storedTask = rebalanceManager.loadPersistedRebalanceTask().get();
         assertThat(storedTask.getRebalanceStatus()).isEqualTo(REBALANCING);
         assertThat(storedTask.isCancelRequested()).isTrue();
         assertThat(storedTask.getCanceledBuckets()).containsExactly(tb2);
@@ -445,33 +464,86 @@ public class RebalanceManagerTest {
 
         rebalanceManager.finishRebalanceTask(runningAttempt, COMPLETED);
 
-        storedTask = zookeeperClient.getRebalanceTask().get();
+        storedTask = rebalanceManager.loadPersistedRebalanceTask().get();
         assertThat(storedTask.getRebalanceStatus()).isEqualTo(CANCELED);
         assertThat(storedTask.isCancelRequested()).isTrue();
         assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCancelAndFinalizeAcceptCommittedWritesWhenRetryReportsBadVersion(boolean remote)
+            throws Exception {
+        rebalanceManager.close();
+        try (TestingZooKeeperClient testingClient = new TestingZooKeeperClient()) {
+            rebalanceManager = createManager(new Configuration(), testingClient);
+            // These bucket IDs collide in the plan map, so the inline round trip can reorder them.
+            TableBucket[] buckets = new TableBucket[50];
+            for (int i = 0; i < buckets.length; i++) {
+                buckets[i] = new TableBucket(1L, i * 32);
+            }
+            TableBucket running = buckets[0];
+            Map<TableBucket, RebalancePlanForBucket> plan = plans(buckets);
+            Set<TableBucket> pending = new HashSet<>(plan.keySet());
+            pending.remove(running);
+            String rebalanceId = "ambiguous-cancellation-write";
+            persistInitialTask(
+                    testingClient, new RebalanceTask(rebalanceId, NOT_STARTED, plan), remote);
+            rebalanceManager.registerRebalance(rebalanceId, plan);
+            testingClient.cancellationWriteBeforeBadVersion = UnaryOperator.identity();
+
+            rebalanceManager.cancelRebalance(rebalanceId);
+
+            assertThat(testingClient.cancellationWriteBeforeBadVersion).isNull();
+            RebalanceTask persistedTask = rebalanceManager.loadPersistedRebalanceTask().get();
+            assertThat(persistedTask.isCancelRequested()).isTrue();
+            assertThat(persistedTask.getCanceledBuckets()).isEqualTo(pending);
+            assertThat(rebalanceManager.isCancelRequested()).isTrue();
+            Map<TableBucket, RebalanceStatus> statusByBucket = statuses(rebalanceManager);
+            assertThat(pending)
+                    .allSatisfy(
+                            bucket -> assertThat(statusByBucket.get(bucket)).isEqualTo(CANCELED));
+            assertThat(rebalanceExecutor.executedPlans)
+                    .extracting(RebalancePlanForBucket::getTableBucket)
+                    .containsExactly(running);
+
+            testingClient.failNextFinalWriteAfterCommitWithBadVersion = true;
+            rebalanceManager.finishRebalanceTask(running, COMPLETED);
+
+            assertThat(testingClient.failNextFinalWriteAfterCommitWithBadVersion).isFalse();
+            assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
+                    .isEqualTo(CANCELED);
+            assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(CANCELED);
+        }
+    }
+
     @Test
-    void testCancelAcceptsCommittedWriteWhenClientReportsFailure() throws Exception {
+    void testInlineCancellationDoesNotConfirmDifferentCanceledBuckets() throws Exception {
         rebalanceManager.close();
         try (TestingZooKeeperClient testingClient = new TestingZooKeeperClient()) {
             rebalanceManager = createManager(new Configuration(), testingClient);
             TableBucket running = new TableBucket(1L, 0);
             TableBucket pending = new TableBucket(1L, 1);
             Map<TableBucket, RebalancePlanForBucket> plan = plans(running, pending);
-            String rebalanceId = "ambiguous-cancellation-write";
+            String rebalanceId = "different-inline-cancellation";
             testingClient.registerRebalanceTask(new RebalanceTask(rebalanceId, NOT_STARTED, plan));
-            rebalanceManager.registerRebalance(rebalanceId, plan);
-            testingClient.failNextCancellationAfterCommit();
+            rebalanceManager.registerRebalance(rebalanceId, plan, 1_000L);
+            testingClient.cancellationWriteBeforeBadVersion =
+                    ignored ->
+                            RebalanceTaskZNodeData.inline(
+                                    new RebalanceTask(
+                                            rebalanceId,
+                                            REBALANCING,
+                                            plan,
+                                            true,
+                                            plan.keySet(),
+                                            1_000L,
+                                            -1L));
 
-            rebalanceManager.cancelRebalance(rebalanceId);
-
-            assertThat(testingClient.getRebalanceTask().get().isCancelRequested()).isTrue();
-            assertThat(rebalanceManager.isCancelRequested()).isTrue();
-            assertThat(statuses(rebalanceManager).get(pending)).isEqualTo(CANCELED);
-            assertThat(rebalanceExecutor.executedPlans)
-                    .extracting(RebalancePlanForBucket::getTableBucket)
-                    .containsExactly(running);
+            assertThatThrownBy(() -> rebalanceManager.cancelRebalance(rebalanceId))
+                    .isInstanceOf(RebalanceFailureException.class)
+                    .hasCauseInstanceOf(KeeperException.BadVersionException.class);
+            assertThat(rebalanceManager.isCancelRequested()).isFalse();
         }
     }
 
@@ -490,7 +562,7 @@ public class RebalanceManagerTest {
         assertThat(statuses.get(intermediateBucket)).isEqualTo(TIMEOUT);
         RebalanceExecutionKey attempt = rebalanceManager.getExecutionKey(intermediateBucket);
         rebalanceManager.finishRebalanceTask(attempt, COMPLETED);
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
                 .isEqualTo(CANCELED);
     }
 
@@ -510,8 +582,10 @@ public class RebalanceManagerTest {
         assertThat(rebalanceManager.prepareReconciliation(attempt)).isNull();
 
         assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(FAILED);
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus()).isEqualTo(FAILED);
-        assertThat(zookeeperClient.getRebalanceTask().get().isCancelRequested()).isTrue();
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
+                .isEqualTo(FAILED);
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().isCancelRequested())
+                .isTrue();
     }
 
     @Test
@@ -548,7 +622,7 @@ public class RebalanceManagerTest {
         RebalanceTask storedTask =
                 new RebalanceTask("recovery-admission-test", REBALANCING, plans(buckets));
         zookeeperClient.registerRebalanceTask(storedTask);
-        RebalanceTask recoveredTask = zookeeperClient.getRebalanceTask().get();
+        RebalanceTask recoveredTask = rebalanceManager.loadPersistedRebalanceTask().get();
         List<TableBucket> recoveredOrder = new ArrayList<>(recoveredTask.getExecutePlan().keySet());
         Set<TableBucket> intermediateBuckets =
                 new HashSet<>(
@@ -662,7 +736,8 @@ public class RebalanceManagerTest {
         // the rebalance reaches a final status, so later rebalance requests are not blocked.
         assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(FAILED);
         assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus()).isEqualTo(FAILED);
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
+                .isEqualTo(FAILED);
     }
 
     @Test
@@ -705,7 +780,8 @@ public class RebalanceManagerTest {
         assertThat(rebalanceManager.prepareReconciliation(attempt)).isNull();
         assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(FAILED);
         assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus()).isEqualTo(FAILED);
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
+                .isEqualTo(FAILED);
 
         TableBucket nextBucket = new TableBucket(1L, 1);
         Map<TableBucket, RebalancePlanForBucket> nextPlan = plans(nextBucket);
@@ -836,7 +912,7 @@ public class RebalanceManagerTest {
     private static void putBucketForPlanning(
             CoordinatorContext context, TableBucket bucket, List<Integer> assignment) {
         TableDescriptor descriptor = DATA1_TABLE_DESCRIPTOR.withReplicationFactor(3);
-        context.putTableInfo(
+        context.registerTable(
                 TableInfo.of(
                         TablePath.of("db", "table"),
                         bucket.getTableId(),
@@ -964,19 +1040,22 @@ public class RebalanceManagerTest {
 
         assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(CANCELED);
         assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+        assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
                 .isEqualTo(CANCELED);
     }
 
-    @Test
-    void testScheduledRetryPersistsFinalStatusAfterTransientFailure() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testScheduledRetryPersistsFinalStatusAfterTransientFailure(boolean remote)
+            throws Exception {
         rebalanceManager.close();
         try (TestingZooKeeperClient testingClient = new TestingZooKeeperClient()) {
             rebalanceManager = createManager(new Configuration(), testingClient);
             TableBucket tableBucket = new TableBucket(1L, 0);
             Map<TableBucket, RebalancePlanForBucket> plan = plans(tableBucket);
             String rebalanceId = "finalization-retry-test";
-            testingClient.registerRebalanceTask(new RebalanceTask(rebalanceId, NOT_STARTED, plan));
+            persistInitialTask(
+                    testingClient, new RebalanceTask(rebalanceId, NOT_STARTED, plan), remote);
             rebalanceManager.registerRebalance(rebalanceId, plan);
             RebalanceExecutionKey attempt = rebalanceManager.getExecutionKey(tableBucket);
             testingClient.failNextFinalWrite();
@@ -984,14 +1063,14 @@ public class RebalanceManagerTest {
             assertThat(rebalanceManager.finishRebalanceTask(attempt, COMPLETED)).isTrue();
             assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(REBALANCING);
             assertThat(rebalanceManager.hasInProgressRebalance()).isTrue();
-            assertThat(testingClient.getRebalanceTask().get().getRebalanceStatus())
+            assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
                     .isEqualTo(NOT_STARTED);
 
             timeoutChecker.triggerPeriodicScheduledTasks();
             assertThat(eventManager.events.get(0)).isInstanceOf(CheckRebalanceTimeoutEvent.class);
             rebalanceManager.checkTimeout();
 
-            assertThat(testingClient.getRebalanceTask().get().getRebalanceStatus())
+            assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
                     .isEqualTo(COMPLETED);
             assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(COMPLETED);
             assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
@@ -1002,11 +1081,97 @@ public class RebalanceManagerTest {
         }
     }
 
+    @Test
+    void testGenerateRebalanceTaskStampsStartedAtMs() {
+        clock.advanceTime(12_345L, TimeUnit.MILLISECONDS);
+
+        RebalanceTask task = rebalanceManager.generateRebalanceTask(Collections.emptyList());
+
+        assertThat(task.getStartedAtMs()).isEqualTo(12_345L);
+        assertThat(task.getCompletedAtMs()).isEqualTo(-1L);
+    }
+
+    @Test
+    void testFinalStatusStampsCompletedAtMs() throws Exception {
+        TableBucket tableBucket = new TableBucket(1L, 0);
+        Map<TableBucket, RebalancePlanForBucket> plan = plans(tableBucket);
+        rebalanceManager.registerRebalance("timestamp-test", plan, 1_000L);
+
+        RebalanceProgress running = rebalanceManager.listRebalanceProgress(null);
+        assertThat(running.startedAtMs()).isEqualTo(1_000L);
+        assertThat(running.completedAtMs()).isEqualTo(-1L);
+
+        clock.advanceTime(6_000L, TimeUnit.MILLISECONDS);
+        rebalanceManager.finishRebalanceTask(tableBucket, COMPLETED);
+
+        RebalanceProgress finished = rebalanceManager.listRebalanceProgress(null);
+        assertThat(finished.startedAtMs()).isEqualTo(1_000L);
+        assertThat(finished.completedAtMs()).isEqualTo(6_000L);
+        assertThat(rebalanceManager.loadPersistedRebalanceTask())
+                .hasValue(
+                        new RebalanceTask(
+                                "timestamp-test",
+                                COMPLETED,
+                                plan,
+                                false,
+                                Collections.emptySet(),
+                                1_000L,
+                                6_000L));
+    }
+
+    @Test
+    void testCancelKeepsStartedAtMs() throws Exception {
+        TableBucket running = new TableBucket(1L, 0);
+        TableBucket pending = new TableBucket(1L, 1);
+        // One slot, so the second bucket is still pending when the cancellation arrives.
+        configureManager(new Configuration().set(COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1));
+        rebalanceManager.registerRebalance("cancel-test", plans(running, pending), 1_000L);
+
+        rebalanceManager.cancelRebalance("cancel-test");
+
+        // The cancellation request is not final yet, so it has no completion time.
+        RebalanceTask cancellationTask = rebalanceManager.loadPersistedRebalanceTask().get();
+        assertThat(cancellationTask.getStartedAtMs()).isEqualTo(1_000L);
+        assertThat(cancellationTask.getCompletedAtMs()).isEqualTo(-1L);
+
+        clock.advanceTime(4_000L, TimeUnit.MILLISECONDS);
+        rebalanceManager.finishRebalanceTask(running, COMPLETED);
+
+        RebalanceTask finalTask = rebalanceManager.loadPersistedRebalanceTask().get();
+        assertThat(finalTask.getRebalanceStatus()).isEqualTo(CANCELED);
+        assertThat(finalTask.getStartedAtMs()).isEqualTo(1_000L);
+        assertThat(finalTask.getCompletedAtMs()).isEqualTo(4_000L);
+    }
+
+    @Test
+    void testRecoverFinalTaskKeepsTimestamps() throws Exception {
+        zookeeperClient.registerRebalanceTask(
+                new RebalanceTask(
+                        "recover-timestamps",
+                        COMPLETED,
+                        plans(new TableBucket(1L, 0)),
+                        false,
+                        Collections.emptySet(),
+                        1_000L,
+                        2_000L));
+        configureManager(new Configuration());
+
+        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.get(0);
+        rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask());
+
+        RebalanceProgress progress = rebalanceManager.listRebalanceProgress(null);
+        assertThat(progress.startedAtMs()).isEqualTo(1_000L);
+        assertThat(progress.completedAtMs()).isEqualTo(2_000L);
+    }
+
     private RebalanceManager createManager(Configuration conf) {
         return createManager(conf, zookeeperClient);
     }
 
     private RebalanceManager createManager(Configuration conf, ZooKeeperClient client) {
+        Configuration testConf =
+                new Configuration().set(COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
+        testConf.addAll(conf);
         timeoutChecker = new ManuallyTriggeredScheduledExecutorService();
         RebalanceManager manager =
                 new RebalanceManager(
@@ -1014,8 +1179,9 @@ public class RebalanceManagerTest {
                         client,
                         eventManager,
                         clock,
-                        conf,
-                        new TestingScheduler(timeoutChecker));
+                        testConf,
+                        new TestingScheduler(timeoutChecker),
+                        Runnable::run);
         manager.startup();
         return manager;
     }
@@ -1023,6 +1189,17 @@ public class RebalanceManagerTest {
     private void configureManager(Configuration conf) {
         rebalanceManager.close();
         rebalanceManager = createManager(conf);
+    }
+
+    private void persistInitialTask(ZooKeeperClient client, RebalanceTask task, boolean remote)
+            throws Exception {
+        if (remote) {
+            rebalanceManager.persistRebalanceTask(task);
+        } else {
+            client.registerRebalanceTask(task);
+        }
+        assertThat(client.getRebalanceTaskDataWithVersion().get().data().isInline())
+                .isEqualTo(!remote);
     }
 
     private void reconfigureMaxInflightTasks(int maxInflightTasks) {
@@ -1062,7 +1239,10 @@ public class RebalanceManagerTest {
         configureManager(new Configuration());
 
         assertThat(rebalanceManager.hasInProgressRebalance()).isTrue();
-        assertThat(rebalanceManager.isRecoveryPending()).isTrue();
+        assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
+        assertThatThrownBy(rebalanceManager::checkRecoveryComplete)
+                .isInstanceOf(RebalanceFailureException.class)
+                .hasMessageContaining("still in progress");
         assertThat(rebalanceManager.getRebalanceId()).isNull();
         assertThatThrownBy(
                         () ->
@@ -1077,7 +1257,8 @@ public class RebalanceManagerTest {
 
         rebalanceExecutor.originBuckets.add(tableBucket);
         rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask());
-        assertThat(rebalanceManager.isRecoveryPending()).isFalse();
+        assertThat(rebalanceManager.isRecoveryComplete()).isTrue();
+        rebalanceManager.checkRecoveryComplete();
         assertThat(rebalanceManager.getRebalanceId()).isEqualTo("startup-recovery-test");
         assertThat(rebalanceExecutor.executedPlans).hasSize(1);
     }
@@ -1099,7 +1280,7 @@ public class RebalanceManagerTest {
 
         RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.get(0);
         rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask());
-        assertThat(rebalanceManager.isRecoveryPending()).isFalse();
+        assertThat(rebalanceManager.isRecoveryComplete()).isTrue();
         assertThat(rebalanceManager.hasInProgressRebalance()).isFalse();
 
         TableBucket nextBucket = new TableBucket(2L, 0);
@@ -1116,13 +1297,19 @@ public class RebalanceManagerTest {
         configureManager(new Configuration());
         rebalanceExecutor.failOriginCheck = true;
 
-        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.get(0);
+        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.remove(0);
         assertThatThrownBy(
                         () -> rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("origin check failed");
 
-        assertThat(rebalanceManager.isRecoveryPending()).isTrue();
+        timeoutChecker.triggerPeriodicScheduledTasks();
+        assertThat(eventManager.events).isEmpty();
+        assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
+        assertThatThrownBy(rebalanceManager::checkRecoveryComplete)
+                .isInstanceOf(RebalanceFailureException.class)
+                .hasMessageContaining("Rebalance recovery failed")
+                .hasMessageContaining("restart");
         assertThat(rebalanceManager.hasInProgressRebalance()).isTrue();
         assertThatThrownBy(
                         () ->
@@ -1130,6 +1317,106 @@ public class RebalanceManagerTest {
                                         "too-early", plans(new TableBucket(2L, 0))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("startup recovery");
+    }
+
+    @Test
+    void testRecoveryFailureKeepsTimeoutCheckForAdmittedBucket() throws Exception {
+        TableBucket bucket = new TableBucket(1L, 0);
+        zookeeperClient.registerRebalanceTask(
+                new RebalanceTask("failed-during-admission", REBALANCING, plans(bucket)));
+        configureManager(new Configuration());
+        rebalanceExecutor.originBuckets.add(bucket);
+        rebalanceExecutor.failExecution = true;
+
+        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.remove(0);
+        assertThatThrownBy(
+                        () -> rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("execution failed");
+
+        clock.advanceTime(Duration.ofMillis(130_000));
+        timeoutChecker.triggerPeriodicScheduledTasks();
+        assertThat(eventManager.events).hasExactlyElementsOfTypes(CheckRebalanceTimeoutEvent.class);
+        rebalanceManager.checkTimeout();
+        assertThat(statuses(rebalanceManager)).containsEntry(bucket, TIMEOUT);
+        assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
+    }
+
+    @Test
+    void testStartupFencesNewRebalanceWhenRemotePlanCannotBeLoaded() throws Exception {
+        TableBucket bucket = new TableBucket(1L, 0);
+        rebalanceManager.persistRebalanceTask(
+                new RebalanceTask("missing-plan", NOT_STARTED, plans(bucket)));
+        RebalanceTaskHandle handle = getRemoteHandle();
+        FsPath path = handle.getTaskPath();
+        assertThat(path.getFileSystem().delete(path, false)).isTrue();
+
+        configureManager(new Configuration());
+
+        assertThat(eventManager.events).isEmpty();
+        assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
+        assertThatThrownBy(rebalanceManager::checkRecoveryComplete)
+                .isInstanceOf(RebalanceFailureException.class)
+                .hasMessageContaining("Rebalance recovery failed")
+                .hasMessageContaining("restart");
+        assertThat(rebalanceManager.hasInProgressRebalance()).isTrue();
+        assertThatThrownBy(() -> rebalanceManager.registerRebalance("too-early", plans(bucket)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("startup recovery");
+        assertThat(getRemoteHandle()).isEqualTo(handle);
+    }
+
+    @Test
+    void testLargeRemotePlanReusedAcrossCancellationRecoveryAndFinalization() throws Exception {
+        TableBucket[] buckets = new TableBucket[20_000];
+        for (int i = 0; i < buckets.length; i++) {
+            buckets[i] = new TableBucket(1L, i % 2 == 0 ? null : 1L, i);
+        }
+        Map<TableBucket, RebalancePlanForBucket> plan = plans(buckets);
+        String rebalanceId = "large-remote-rebalance";
+        clock.advanceTime(1_000L, TimeUnit.MILLISECONDS);
+        RebalanceTask task =
+                new RebalanceTask(
+                        rebalanceId, NOT_STARTED, plan, false, Collections.emptySet(), 1_000L, -1L);
+        assertThat(RebalanceZNode.encode(task).length).isGreaterThan(1024 * 1024);
+
+        rebalanceManager.persistRebalanceTask(task);
+        rebalanceManager.registerRebalance(rebalanceId, plan, task.getStartedAtMs());
+        RebalanceTaskHandle initialHandle = getRemoteHandle();
+        assertThat(initialHandle.getStartedAtMs()).isEqualTo(1_000L);
+        TableBucket running = rebalanceExecutor.executedPlans.get(0).getTableBucket();
+        rebalanceExecutor.originBuckets.addAll(Arrays.asList(buckets));
+        rebalanceExecutor.originBuckets.remove(running);
+
+        rebalanceManager.cancelRebalance(rebalanceId);
+        RebalanceTaskHandle canceledHandle = getRemoteHandle();
+        assertThat(canceledHandle.getTaskPath()).isEqualTo(initialHandle.getTaskPath());
+        assertThat(canceledHandle.isCancelRequested()).isTrue();
+        assertThat(zookeeperClient.getOrEmpty(RebalanceZNode.path()).get().length).isLessThan(4096);
+
+        configureManager(new Configuration());
+        assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
+        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.remove(0);
+        RebalanceTask recovered = recoveryEvent.getRebalanceTask();
+        assertThat(recovered.getExecutePlan()).isEqualTo(plan);
+        assertThat(recovered.getCanceledBuckets()).isEqualTo(rebalanceExecutor.originBuckets);
+        assertThat(recovered.getStartedAtMs()).isEqualTo(1_000L);
+        rebalanceManager.recoverRebalance(recovered);
+        assertThat(rebalanceManager.isRecoveryComplete()).isTrue();
+        assertThat(statuses(rebalanceManager)).containsEntry(running, TIMEOUT);
+
+        clock.advanceTime(2_000L, TimeUnit.MILLISECONDS);
+        rebalanceManager.finishRebalanceTask(running, COMPLETED);
+
+        RebalanceTaskHandle finalHandle = getRemoteHandle();
+        assertThat(finalHandle.getStatus()).isEqualTo(CANCELED);
+        assertThat(finalHandle.getTaskPath()).isEqualTo(initialHandle.getTaskPath());
+        assertThat(finalHandle.getStartedAtMs()).isEqualTo(1_000L);
+        assertThat(finalHandle.getCompletedAtMs()).isEqualTo(3_000L);
+    }
+
+    private static RebalanceTaskHandle getRemoteHandle() throws Exception {
+        return zookeeperClient.getRebalanceTaskDataWithVersion().get().data().getRemoteTaskHandle();
     }
 
     private static Map<TableBucket, RebalancePlanForBucket> plans(TableBucket... tableBuckets) {
@@ -1182,6 +1469,7 @@ public class RebalanceManagerTest {
         private final Set<TableBucket> deletedBuckets = new HashSet<>();
         private final Set<TableBucket> synchronouslyCompletedBuckets = new HashSet<>();
         private boolean failOriginCheck;
+        private boolean failExecution;
 
         private TestingRebalanceExecutor(CoordinatorContext coordinatorContext) {
             this.coordinatorContext = coordinatorContext;
@@ -1195,6 +1483,9 @@ public class RebalanceManagerTest {
         @Override
         public ExecutionResult tryToExecuteRebalanceTask(RebalancePlanForBucket planForBucket) {
             executedPlans.add(planForBucket);
+            if (failExecution) {
+                throw new IllegalStateException("execution failed");
+            }
             return synchronouslyCompletedBuckets.contains(planForBucket.getTableBucket())
                     ? ExecutionResult.COMPLETED
                     : ExecutionResult.IN_PROGRESS;
@@ -1217,7 +1508,8 @@ public class RebalanceManagerTest {
     private static final class TestingZooKeeperClient extends ZooKeeperClient {
 
         private boolean failNextFinalWrite;
-        private boolean failNextCancellationAfterCommit;
+        private boolean failNextFinalWriteAfterCommitWithBadVersion;
+        private @Nullable UnaryOperator<RebalanceTaskZNodeData> cancellationWriteBeforeBadVersion;
 
         private TestingZooKeeperClient() {
             super(createCuratorFrameworkWrapper(), createConfiguration());
@@ -1227,26 +1519,38 @@ public class RebalanceManagerTest {
             failNextFinalWrite = true;
         }
 
-        private void failNextCancellationAfterCommit() {
-            failNextCancellationAfterCommit = true;
-        }
-
         @Override
-        public void registerRebalanceTask(RebalanceTask rebalanceTask) throws Exception {
-            if (failNextFinalWrite
-                    && RebalanceStatus.FINAL_STATUSES.contains(
-                            rebalanceTask.getRebalanceStatus())) {
+        public void upsertRebalanceTaskData(
+                RebalanceTaskZNodeData data,
+                int expectedRebalanceZkVersion,
+                int expectedCoordinatorEpochZkVersion)
+                throws Exception {
+            RebalanceStatus status =
+                    data.isInline()
+                            ? data.getInlineTask().getRebalanceStatus()
+                            : data.getRemoteTaskHandle().getStatus();
+            boolean isFinal = RebalanceStatus.FINAL_STATUSES.contains(status);
+            if (failNextFinalWrite && isFinal) {
                 failNextFinalWrite = false;
                 throw new RuntimeException("Expected finalization failure");
             }
-            if (failNextCancellationAfterCommit
-                    && rebalanceTask.getRebalanceStatus() == REBALANCING
-                    && rebalanceTask.isCancelRequested()) {
-                failNextCancellationAfterCommit = false;
-                super.registerRebalanceTask(rebalanceTask);
-                throw new RuntimeException("Expected ambiguous cancellation write");
+            if (cancellationWriteBeforeBadVersion != null
+                    && status == REBALANCING
+                    && (data.isInline()
+                            ? data.getInlineTask().isCancelRequested()
+                            : data.getRemoteTaskHandle().isCancelRequested())) {
+                RebalanceTaskZNodeData committed = cancellationWriteBeforeBadVersion.apply(data);
+                cancellationWriteBeforeBadVersion = null;
+                super.upsertRebalanceTaskData(
+                        committed, expectedRebalanceZkVersion, expectedCoordinatorEpochZkVersion);
+                throw new KeeperException.BadVersionException();
             }
-            super.registerRebalanceTask(rebalanceTask);
+            super.upsertRebalanceTaskData(
+                    data, expectedRebalanceZkVersion, expectedCoordinatorEpochZkVersion);
+            if (failNextFinalWriteAfterCommitWithBadVersion && isFinal) {
+                failNextFinalWriteAfterCommitWithBadVersion = false;
+                throw new KeeperException.BadVersionException();
+            }
         }
 
         private static CuratorFrameworkWithUnhandledErrorListener createCuratorFrameworkWrapper() {

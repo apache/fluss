@@ -22,8 +22,9 @@
 use crate::error::Error::IllegalArgument;
 use crate::error::{Error, Result};
 use crate::metadata::{DataType, RowType};
-use crate::row::Decimal;
+use crate::record::variant::{self, Shredded};
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
+use crate::row::{Decimal, Variant};
 use arrow::array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray,
@@ -31,8 +32,8 @@ use arrow::array::{
     Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
-use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
-use std::sync::Arc;
+use arrow::datatypes::{DataType as ArrowDataType, Field, SchemaRef, TimeUnit};
+use std::sync::{Arc, OnceLock};
 
 /// True when `array[start..end)` is null anywhere `parent` is valid.
 fn has_null_in_range(
@@ -86,6 +87,12 @@ pub(crate) enum TypedColumn {
     String(StringArray),
     Binary(FixedSizeBinaryArray),
     Bytes(BinaryArray),
+    Variant {
+        array: StructArray,
+        metadata: Arc<BinaryArray>,
+        value: Arc<BinaryArray>,
+        shredded: Option<Arc<Shredded>>,
+    },
     /// Companion `i64` is the Arrow scale, extracted once at build.
     Decimal(Decimal128Array, i64),
     Date(Date32Array),
@@ -115,6 +122,7 @@ pub(crate) enum TimestampColumn {
     Millisecond(TimestampMillisecondArray),
     Microsecond(TimestampMicrosecondArray),
     Nanosecond(TimestampNanosecondArray),
+    Split(TimestampMillisecondArray, Arc<[i32]>),
 }
 
 /// Typed Arrow columns sharing a row count. Built once per `ArrowReader` and
@@ -125,13 +133,39 @@ pub(crate) enum TimestampColumn {
 pub(crate) struct TypedBatch {
     pub(crate) columns: Vec<TypedColumn>,
     pub(crate) num_rows: usize,
-    pub(crate) record_batch: Option<RecordBatch>,
+    record_batch: Option<RecordBatch>,
+    deferred: Option<Box<LogicalBatch>>,
+}
+
+#[derive(Debug)]
+struct LogicalBatch {
+    schema: SchemaRef,
+    batch: OnceLock<Option<RecordBatch>>,
 }
 
 impl TypedBatch {
     /// Builds a typed batch from `batch` + `row_type`, recursing into nested
     /// `ARRAY` / `MAP` / `ROW` columns.
     pub(crate) fn build(batch: &RecordBatch, row_type: &RowType) -> Result<Self> {
+        Self::from_scan(batch, row_type, None)
+    }
+
+    pub(crate) fn record_batch(&self) -> Option<&RecordBatch> {
+        let source = self.record_batch.as_ref()?;
+        let Some(logical) = &self.deferred else {
+            return Some(source);
+        };
+        logical
+            .batch
+            .get_or_init(|| variant::restore(source.clone(), &logical.schema).ok())
+            .as_ref()
+    }
+
+    pub(crate) fn from_scan(
+        batch: &RecordBatch,
+        row_type: &RowType,
+        logical: Option<&SchemaRef>,
+    ) -> Result<Self> {
         let fields = row_type.fields();
         if batch.num_columns() != fields.len() {
             return Err(IllegalArgument {
@@ -144,15 +178,22 @@ impl TypedBatch {
         }
         let mut columns = Vec::with_capacity(fields.len());
         for (i, field) in fields.iter().enumerate() {
-            columns.push(TypedColumn::build(
+            columns.push(TypedColumn::build_with_field(
                 batch.column(i).as_ref(),
                 &field.data_type,
+                logical.map(|schema| schema.field(i)),
             )?);
         }
         Ok(TypedBatch {
             columns,
             num_rows: batch.num_rows(),
             record_batch: Some(batch.clone()),
+            deferred: logical.map(|schema| {
+                Box::new(LogicalBatch {
+                    schema: schema.clone(),
+                    batch: OnceLock::new(),
+                })
+            }),
         })
     }
 
@@ -186,17 +227,30 @@ impl TypedBatch {
                 &field.data_type,
             )?);
         }
-        Ok(TypedBatch {
+        Ok(Self::projected(columns, struct_arr.len()))
+    }
+
+    pub(crate) fn projected(columns: Vec<TypedColumn>, num_rows: usize) -> Self {
+        Self {
             columns,
-            num_rows: struct_arr.len(),
+            num_rows,
             record_batch: None,
-        })
+            deferred: None,
+        }
     }
 }
 
 impl TypedColumn {
     /// Recursively types `array` against the Fluss `fluss_type` it represents.
     pub(crate) fn build(array: &dyn Array, fluss_type: &DataType) -> Result<Self> {
+        Self::build_with_field(array, fluss_type, None)
+    }
+
+    fn build_with_field(
+        array: &dyn Array,
+        fluss_type: &DataType,
+        logical: Option<&Field>,
+    ) -> Result<Self> {
         match fluss_type {
             DataType::Boolean(_) => Ok(Self::Boolean(downcast(array, "BooleanArray")?)),
             DataType::TinyInt(_) => Ok(Self::TinyInt(downcast(array, "Int8Array")?)),
@@ -210,6 +264,26 @@ impl TypedColumn {
             }
             DataType::Binary(_) => Ok(Self::Binary(downcast(array, "FixedSizeBinaryArray")?)),
             DataType::Bytes(_) => Ok(Self::Bytes(downcast(array, "BinaryArray")?)),
+            DataType::Variant(_) => {
+                use arrow::array::AsArray;
+                let array: StructArray = downcast(array, "StructArray")?;
+                // Only validated log batches can supply a physical layout.
+                let (metadata, value) =
+                    if logical.is_some_and(|f| variant::needs_restore(f, &array)) {
+                        variant::binary_indices(array.fields())?
+                    } else {
+                        variant::storage_indices(array.fields())?
+                    };
+                let shredded = array
+                    .column_by_name("typed_value")
+                    .map(|typed| Arc::new(Shredded::new(typed.as_struct().clone())));
+                Ok(Self::Variant {
+                    metadata: Arc::new(downcast(array.column(metadata).as_ref(), "BinaryArray")?),
+                    value: Arc::new(downcast(array.column(value).as_ref(), "BinaryArray")?),
+                    shredded,
+                    array,
+                })
+            }
             DataType::Decimal(_) => {
                 let arr: Decimal128Array = downcast(array, "Decimal128Array")?;
                 let arrow_scale = match arr.data_type() {
@@ -264,6 +338,7 @@ impl TypedColumn {
             Self::String(a) => a,
             Self::Binary(a) => a,
             Self::Bytes(a) => a,
+            Self::Variant { array, .. } => array,
             Self::Decimal(a, _) => a,
             Self::Date(a) => a,
             Self::Time(t) => t.as_array(),
@@ -420,6 +495,38 @@ impl TypedColumn {
         }
     }
 
+    pub(crate) fn get_variant(&self, row_id: usize) -> Result<Variant<'_>> {
+        let (metadata, value) = self.variant_buffers(row_id)?;
+        Ok(Variant {
+            metadata: metadata.into(),
+            value: value.into(),
+        })
+    }
+
+    pub(crate) fn variant_buffers(&self, row_id: usize) -> Result<(&[u8], &[u8])> {
+        let Self::Variant {
+            array,
+            metadata,
+            value,
+            shredded,
+        } = self
+        else {
+            return Err(self.type_mismatch("VARIANT"));
+        };
+        if array.is_null(row_id)
+            || metadata.is_null(row_id)
+            || (shredded.is_none() && value.is_null(row_id))
+        {
+            return Err(IllegalArgument {
+                message: format!("Missing VARIANT data at row {row_id}"),
+            });
+        }
+        if let Some(column) = shredded {
+            return column.get(metadata, value, row_id);
+        }
+        Ok((metadata.value(row_id), value.value(row_id)))
+    }
+
     pub(crate) fn get_decimal(&self, row_id: usize, precision: u32, scale: u32) -> Result<Decimal> {
         match self {
             Self::Decimal(a, arrow_scale) => {
@@ -560,6 +667,7 @@ impl TimestampColumn {
 
     fn as_array(&self) -> &dyn Array {
         match self {
+            Self::Split(ms, _) => ms,
             Self::Second(a) => a,
             Self::Millisecond(a) => a,
             Self::Microsecond(a) => a,
@@ -571,6 +679,7 @@ impl TimestampColumn {
     /// keeps `nanos` in `[0, 999_999]` even for pre-epoch values.
     fn get_millis_nanos(&self, row_id: usize) -> (i64, i32) {
         match self {
+            Self::Split(ms, ns) => (ms.value(row_id), ns[row_id]),
             Self::Second(a) => (a.value(row_id) * 1_000, 0),
             Self::Millisecond(a) => (a.value(row_id), 0),
             Self::Microsecond(a) => {

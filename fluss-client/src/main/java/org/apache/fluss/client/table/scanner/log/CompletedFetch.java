@@ -19,8 +19,10 @@ package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.table.scanner.ScanRecord;
-import org.apache.fluss.exception.CorruptRecordException;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LogDecodeException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ArrowBatchData;
@@ -33,6 +35,7 @@ import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.OutOfMemoryException;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.slf4j.Logger;
@@ -41,12 +44,17 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.Closeable;
+import java.io.EOFException;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.function.Predicate;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
+import static org.apache.fluss.utils.ExceptionUtils.findThrowable;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
@@ -67,18 +75,21 @@ public abstract class CompletedFetch {
     private final long fetchOffset;
     private final long filteredEndOffset;
 
-    private final boolean isCheckCrcs;
+    private final boolean checkBatchCrc;
     private final Iterator<LogRecordBatch> batches;
     private final LogScannerStatus logScannerStatus;
     protected final LogRecordReadContext readContext;
 
     private LogRecordBatch currentBatch;
+    private LogRecordBatch pendingBatch;
+    private long expectedBatchBaseOffset;
     private int currentBatchSchemaId = -1;
     private LogRecord lastRecord;
     private CloseableIterator<LogRecord> records;
     private int recordsRead = 0;
-    private Exception cachedRecordException = null;
-    private boolean corruptLastRecord = false;
+    private FetchException cachedFetchException;
+    private long failureAssignmentVersion;
+    private boolean recordReadFailed;
     private long nextFetchOffset;
     private boolean isConsumed = false;
     private boolean initialized = false;
@@ -93,7 +104,7 @@ public abstract class CompletedFetch {
             Iterator<LogRecordBatch> batches,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
-            boolean isCheckCrcs,
+            boolean checkCrcs,
             long fetchOffset,
             long filteredEndOffset) {
         this.tableBucket = tableBucket;
@@ -103,12 +114,14 @@ public abstract class CompletedFetch {
         this.highWatermark = highWatermark;
         this.batches = batches;
         this.readContext = readContext;
-        this.isCheckCrcs = isCheckCrcs;
+        this.checkBatchCrc = checkCrcs && !readContext.isProjectionPushDowned();
         this.logScannerStatus = logScannerStatus;
         this.fetchOffset = fetchOffset;
+        this.expectedBatchBaseOffset = fetchOffset;
         checkArgument(
                 filteredEndOffset == NO_FILTERED_END_OFFSET || filteredEndOffset >= fetchOffset,
-                "filteredEndOffset (%s) must be %s (NO_FILTERED_END_OFFSET) or >= fetchOffset (%s) for bucket %s.",
+                "filteredEndOffset (%s) must be %s (NO_FILTERED_END_OFFSET) or >= fetchOffset (%s)"
+                        + " for bucket %s.",
                 filteredEndOffset,
                 NO_FILTERED_END_OFFSET,
                 fetchOffset,
@@ -120,26 +133,30 @@ public abstract class CompletedFetch {
     // TODO: optimize this to avoid deep copying the record.
     //  refactor #fetchRecords to return an iterator which lazily deserialize
     //  from underlying record stream and arrow buffer.
-    ScanRecord toScanRecord(LogRecord record) {
+    private ScanRecord toScanRecord(LogRecord record) {
         long tableId = tableBucket.getTableId();
         int schemaId = currentBatchSchemaId;
         InternalRow.FieldGetter[] selectedFieldGetters =
                 readContext.getSelectedFieldGetters(schemaId);
 
-        GenericRow newRow = new GenericRow(selectedFieldGetters.length);
-        InternalRow internalRow = record.getRow();
-        for (int i = 0; i < selectedFieldGetters.length; i++) {
-            newRow.setField(i, selectedFieldGetters[i].getFieldOrNull(internalRow));
-        }
+        try {
+            GenericRow newRow = new GenericRow(selectedFieldGetters.length);
+            InternalRow internalRow = record.getRow();
+            for (int i = 0; i < selectedFieldGetters.length; i++) {
+                newRow.setField(i, selectedFieldGetters[i].getFieldOrNull(internalRow));
+            }
 
-        return new ScanRecord(
-                tableId,
-                schemaId,
-                record.logOffset(),
-                record.timestamp(),
-                record.getChangeType(),
-                newRow,
-                getRecordSizeInBytes(record));
+            return new ScanRecord(
+                    tableId,
+                    schemaId,
+                    record.logOffset(),
+                    record.timestamp(),
+                    record.getChangeType(),
+                    newRow,
+                    getRecordSizeInBytes(record));
+        } catch (RuntimeException e) {
+            throw classifyBatchReadFailure(e, currentBatch);
+        }
     }
 
     /**
@@ -181,6 +198,14 @@ public abstract class CompletedFetch {
         return nextFetchOffset;
     }
 
+    @Nullable
+    Long currentScanOffset() {
+        if (cachedFetchException != null) {
+            return logScannerStatus.getBucketOffset(tableBucket, failureAssignmentVersion);
+        }
+        return logScannerStatus.getBucketOffset(tableBucket);
+    }
+
     void setInitialized() {
         this.initialized = true;
     }
@@ -194,7 +219,9 @@ public abstract class CompletedFetch {
     void drain() {
         if (!isConsumed) {
             maybeCloseRecordStream();
-            cachedRecordException = null;
+            pendingBatch = null;
+            cachedFetchException = null;
+            recordReadFailed = false;
             isConsumed = true;
 
             // we move the bucket to the end if we received some bytes.
@@ -222,12 +249,8 @@ public abstract class CompletedFetch {
 
     List<ScanRecord> fetchRecords(int maxRecords, @Nullable Predicate<LogRecord> recordFilter) {
         lastFetchRecordCount = 0;
-        if (corruptLastRecord) {
-            throw new FetchException(
-                    "Received exception when fetching the next record from "
-                            + tableBucket
-                            + ". If needed, please back to past the record to continue scanning.",
-                    cachedRecordException);
+        if (recordReadFailed || cachedFetchException instanceof LogDecodeException) {
+            throw cachedFetchException;
         }
 
         if (isConsumed) {
@@ -253,13 +276,17 @@ public abstract class CompletedFetch {
                 fetchRecord(scanRecords, recordFilter);
             }
         } catch (Exception e) {
-            cachedRecordException = e;
-            if (scanRecords.isEmpty()) {
-                throw new FetchException(
-                        "Received exception when fetching the next record from "
-                                + tableBucket
-                                + ". If needed, please back to past the record to continue scanning.",
-                        e);
+            if (pendingBatch != null) {
+                recordReadFailed = false;
+                if (lastFetchRecordCount == 0) {
+                    throw asFetchException(e);
+                }
+            } else {
+                cacheFetchException(e);
+                // Filtered records still advance the scan and must be reported before the error.
+                if (lastFetchRecordCount == 0) {
+                    throw cachedFetchException;
+                }
             }
         }
 
@@ -267,13 +294,12 @@ public abstract class CompletedFetch {
     }
 
     private void fetchRecord(
-            List<ScanRecord> scanRecords, @Nullable Predicate<LogRecord> recordFilter)
-            throws Exception {
+            List<ScanRecord> scanRecords, @Nullable Predicate<LogRecord> recordFilter) {
         // Only move to next record if there was no exception in the last fetch.
-        if (cachedRecordException == null) {
-            corruptLastRecord = true;
+        if (cachedFetchException == null) {
+            recordReadFailed = true;
             lastRecord = nextFetchedRecord();
-            corruptLastRecord = false;
+            recordReadFailed = false;
         }
 
         if (lastRecord == null) {
@@ -289,7 +315,7 @@ public abstract class CompletedFetch {
         // Per-record offset is a best-effort value; the authoritative offset
         // comes from the batch's nextLogOffset once the batch is fully consumed.
         nextFetchOffset = lastRecord.logOffset() + 1;
-        cachedRecordException = null;
+        cachedFetchException = null;
     }
 
     /**
@@ -302,12 +328,8 @@ public abstract class CompletedFetch {
      * @return {@link ArrowBatchData Arrow batches}
      */
     List<ArrowBatchData> fetchArrowBatches(int maxRecords) {
-        if (cachedRecordException != null) {
-            throw new FetchException(
-                    "Received exception when fetching the next Arrow batch from "
-                            + tableBucket
-                            + ". If needed, please back past the batch to continue scanning.",
-                    cachedRecordException);
+        if (cachedFetchException != null) {
+            throw cachedFetchException;
         }
 
         if (isConsumed) {
@@ -318,12 +340,20 @@ public abstract class CompletedFetch {
         int recordsFetched = 0;
         try {
             while (recordsFetched < maxRecords || arrowBatches.isEmpty()) {
-                LogRecordBatch batch = nextFetchedBatch();
+                LogRecordBatch batch = pendingBatch != null ? pendingBatch : nextFetchedBatch();
                 if (batch == null) {
                     break;
                 }
 
-                ArrowBatchData arrowBatchData = batch.loadArrowBatch(readContext);
+                pendingBatch = batch;
+                readContext.resolveBatchSchema(batch.schemaId());
+                pendingBatch = null;
+                ArrowBatchData arrowBatchData;
+                try {
+                    arrowBatchData = batch.loadArrowBatch(readContext);
+                } catch (RuntimeException e) {
+                    throw classifyBatchReadFailure(e, batch);
+                }
                 if (arrowBatchData.getRecordCount() == 0) {
                     arrowBatchData.close();
                     continue;
@@ -347,66 +377,195 @@ public abstract class CompletedFetch {
                 nextFetchOffset = batch.nextLogOffset();
             }
         } catch (Exception e) {
-            // Deliver partial results when possible, mirroring fetchRecords() semantics.
-            // The batch iterator is single-pass (batches.next()), so already-consumed
-            // batches cannot be re-read. Rolling back nextFetchOffset would leave it
-            // pointing at batches the iterator has already passed, causing a different
-            // kind of inconsistency. Delivering partial results keeps offsets, recordsRead,
-            // and the iterator position all in sync.
-            cachedRecordException = e;
-            if (arrowBatches.isEmpty()) {
-                throw new FetchException(
-                        "Received exception when fetching the next Arrow batch from "
-                                + tableBucket
-                                + ". If needed, please back past the batch to continue scanning.",
-                        e);
+            if (pendingBatch != null) {
+                if (arrowBatches.isEmpty()) {
+                    throw asFetchException(e);
+                }
+            } else {
+                cacheFetchException(e);
+                if (arrowBatches.isEmpty()) {
+                    throw cachedFetchException;
+                }
             }
         }
 
         return arrowBatches;
     }
 
-    private LogRecord nextFetchedRecord() throws Exception {
+    private LogRecord nextFetchedRecord() {
         while (true) {
-            if (records == null || !records.hasNext()) {
-                LogRecordBatch batch = nextFetchedBatch();
-                if (batch == null) {
-                    return null;
+            if (records != null) {
+                try {
+                    if (records.hasNext()) {
+                        LogRecord record = records.next();
+                        if (record.logOffset() >= nextFetchOffset) {
+                            return record;
+                        }
+                        continue;
+                    }
+                } catch (RuntimeException e) {
+                    throw classifyBatchReadFailure(e, currentBatch);
                 }
+            }
 
-                currentBatchSchemaId = batch.schemaId();
+            LogRecordBatch batch = pendingBatch != null ? pendingBatch : nextFetchedBatch();
+            if (batch == null) {
+                return null;
+            }
+            currentBatchSchemaId = batch.schemaId();
+            if (batch.getRecordCount() != 0) {
+                pendingBatch = batch;
+                readContext.resolveBatchSchema(currentBatchSchemaId);
+                pendingBatch = null;
+            }
+            try {
                 records = batch.records(readContext);
-            } else {
-                LogRecord record = records.next();
-                // skip any records out of range.
-                if (record.logOffset() >= nextFetchOffset) {
-                    return record;
-                }
+            } catch (RuntimeException e) {
+                throw classifyBatchReadFailure(e, batch);
             }
         }
     }
 
     private LogRecordBatch nextFetchedBatch() {
         maybeCloseRecordStream();
-        if (!batches.hasNext()) {
+        LogRecordBatch batch;
+        try {
+            batch = batches.hasNext() ? batches.next() : null;
+        } catch (CorruptMessageException e) {
+            // The shared iterator wraps file EOF as corruption for segment recovery.
+            if (e.getCause() instanceof EOFException) {
+                throw asFetchException(e);
+            }
+            throw logDecodeException(e, nextFetchOffset, OptionalLong.empty());
+        }
+        if (batch == null) {
             finishFetchedBatches();
             return null;
         }
 
-        currentBatch = batches.next();
-        // TODO get last epoch.
-        maybeEnsureValid(currentBatch);
-        return currentBatch;
+        if (currentBatch != null) {
+            expectedBatchBaseOffset = currentBatch.nextLogOffset();
+        }
+        try {
+            ensureHeaderComplete(batch);
+        } catch (CorruptMessageException | IllegalArgumentException e) {
+            throw logDecodeException(e, failureOffset(batch), OptionalLong.empty());
+        }
+        CorruptMessageException crcError = null;
+        if (checkBatchCrc) {
+            try {
+                batch.ensureValid();
+            } catch (CorruptMessageException e) {
+                crcError = e;
+            }
+        }
+        CorruptMessageException offsetRangeError = null;
+        try {
+            ensureValidOffsetRange(batch);
+        } catch (CorruptMessageException e) {
+            offsetRangeError = e;
+        }
+        if (crcError != null) {
+            OptionalLong nextOffset =
+                    offsetRangeError == null
+                            ? verifiedNextOffset(batch, Boolean.FALSE)
+                            : OptionalLong.empty();
+            throw logDecodeException(crcError, failureOffset(batch), nextOffset);
+        }
+        if (offsetRangeError != null) {
+            throw logDecodeException(offsetRangeError, failureOffset(batch), OptionalLong.empty());
+        }
+        currentBatch = batch;
+        return batch;
+    }
+
+    private void cacheFetchException(Exception cause) {
+        cachedFetchException = asFetchException(cause);
+        failureAssignmentVersion = logScannerStatus.assignmentVersion();
+    }
+
+    private FetchException asFetchException(Exception cause) {
+        return cause instanceof FetchException
+                ? (FetchException) cause
+                : new FetchException(
+                        String.format(
+                                "Failed to fetch log data for bucket %s at offset %s.",
+                                tableBucket, nextFetchOffset),
+                        cause);
+    }
+
+    private FetchException classifyBatchReadFailure(RuntimeException cause, LogRecordBatch batch) {
+        // File reads wrap channel failures directly in FlussRuntimeException.
+        if ((cause.getClass() == FlussRuntimeException.class
+                        && cause.getCause() instanceof IOException)
+                || findThrowable(cause, OutOfMemoryException.class).isPresent()
+                || findThrowable(cause, org.apache.arrow.memory.OutOfMemoryException.class)
+                        .isPresent()) {
+            return asFetchException(cause);
+        }
+        return logDecodeException(
+                cause,
+                failureOffset(batch),
+                verifiedNextOffset(batch, checkBatchCrc ? Boolean.TRUE : null));
+    }
+
+    private long failureOffset(LogRecordBatch batch) {
+        long baseOffset = batch.baseLogOffset();
+        if (baseOffset >= 0 && baseOffset == expectedBatchBaseOffset) {
+            return baseOffset;
+        }
+        return nextFetchOffset;
+    }
+
+    private OptionalLong verifiedNextOffset(LogRecordBatch batch, @Nullable Boolean crcValid) {
+        try {
+            long baseOffset = batch.baseLogOffset();
+            long nextOffset = batch.nextLogOffset();
+            if (baseOffset < 0 || nextOffset <= Math.max(baseOffset, nextFetchOffset)) {
+                return OptionalLong.empty();
+            }
+            // Lookahead can consume a batch because the cached error stops this fetch.
+            boolean hasFollowingBatch = batches.hasNext();
+            if (hasFollowingBatch) {
+                LogRecordBatch followingBatch = batches.next();
+                ensureHeaderComplete(followingBatch);
+                return followingBatch.baseLogOffset() == nextOffset
+                        ? OptionalLong.of(nextOffset)
+                        : OptionalLong.empty();
+            }
+            if (expectedBatchBaseOffset != baseOffset) {
+                // The base offset is outside the CRC.
+                return OptionalLong.empty();
+            }
+            boolean trusted = crcValid != null ? crcValid : batch.isValid();
+            return trusted ? OptionalLong.of(nextOffset) : OptionalLong.empty();
+        } catch (RuntimeException e) {
+            LOG.debug(
+                    "Cannot verify the offset after the failed batch of bucket {} at offset {}.",
+                    tableBucket,
+                    nextFetchOffset,
+                    e);
+            return OptionalLong.empty();
+        }
+    }
+
+    private LogDecodeException logDecodeException(
+            Exception cause, long offset, OptionalLong nextOffset) {
+        String message =
+                String.format(
+                        "Failed to decode the log batch of bucket %s at offset %s. %s",
+                        tableBucket,
+                        offset,
+                        nextOffset.isPresent()
+                                ? "Subscribe the bucket at offset "
+                                        + nextOffset.getAsLong()
+                                        + " to skip the batch."
+                                : "Resume offset unavailable.");
+        return new LogDecodeException(message, cause, tableBucket, offset, nextOffset);
     }
 
     private void finishFetchedBatches() {
-        // In batch, we preserve the last offset in a batch. By using the next offset
-        // computed from the last offset in the batch, we ensure that the offset of the
-        // next fetch will point to the next batch, which avoids unnecessary re-fetching
-        // of the same batch (in the worst case, the scanner could get stuck fetching
-        // the same batch repeatedly).
-        // When filteredEndOffset is set, use the max of the batch-derived offset and
-        // filteredEndOffset to skip already-scanned-and-filtered trailing batches.
+        // Advance past trailing empty batches and any range pruned by the server.
         if (currentBatch != null) {
             nextFetchOffset = Math.max(currentBatch.nextLogOffset(), filteredEndOffset);
         } else if (filteredEndOffset != NO_FILTERED_END_OFFSET) {
@@ -415,23 +574,29 @@ public abstract class CompletedFetch {
         drain();
     }
 
-    private void maybeEnsureValid(LogRecordBatch batch) {
-        if (isCheckCrcs) {
-            if (readContext.isProjectionPushDowned()) {
-                LOG.debug("Skipping CRC check for column projected log record batch.");
-                return;
-            }
-            try {
-                batch.ensureValid();
-            } catch (CorruptRecordException e) {
-                throw new FetchException(
-                        "Record batch for bucket "
-                                + tableBucket
-                                + " at offset "
-                                + batch.baseLogOffset()
-                                + " is invalid, cause: "
-                                + e.getMessage());
-            }
+    // An undersized batch can otherwise read header fields from the following batch.
+    private static void ensureHeaderComplete(LogRecordBatch batch) {
+        int headerSize = recordBatchHeaderSize(batch.magic());
+        int sizeInBytes = batch.sizeInBytes();
+        if (sizeInBytes < headerSize) {
+            throw new CorruptMessageException(
+                    String.format(
+                            "Record batch is corrupt (the size %s is smaller than its header size"
+                                    + " %s)",
+                            sizeInBytes, headerSize));
+        }
+    }
+
+    private static void ensureValidOffsetRange(LogRecordBatch batch) {
+        long baseOffset = batch.baseLogOffset();
+        long nextOffset = batch.nextLogOffset();
+        int recordCount = batch.getRecordCount();
+        // Empty CDC batches can occupy an offset without emitting a record.
+        if (baseOffset < 0
+                || nextOffset <= baseOffset
+                || recordCount < 0
+                || recordCount > nextOffset - baseOffset) {
+            throw new CorruptMessageException("Invalid log batch offset range at " + baseOffset);
         }
     }
 

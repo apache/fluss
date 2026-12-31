@@ -19,8 +19,11 @@ package org.apache.fluss.fs.hdfs;
 
 import org.apache.fluss.fs.FSDataInputStream;
 
+import org.apache.hadoop.io.IOUtils;
+
 import javax.annotation.Nonnull;
 
+import java.io.EOFException;
 import java.io.IOException;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -127,11 +130,10 @@ public final class HadoopDataInputStream extends FSDataInputStream {
      * Skips over a given amount of bytes in the stream.
      *
      * @param bytes the number of bytes to skip.
-     * @throws IOException
+     * @throws EOFException if the stream ends before all bytes are skipped.
+     * @throws IOException if an I/O error occurs.
      */
     public void skipFully(long bytes) throws IOException {
-        while (bytes > 0) {
-            bytes -= fsDataInputStream.skip(bytes);
-        }
+        IOUtils.skipFully(fsDataInputStream, bytes);
     }
 }

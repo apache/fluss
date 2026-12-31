@@ -84,6 +84,8 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 @PublicEvolving
 public class DefaultLogRecordBatch implements LogRecordBatch {
     private static final Logger LOG = LoggerFactory.getLogger(DefaultLogRecordBatch.class);
+    private static final String ARROW_ROW_COUNT_MISMATCH =
+            "Arrow row count does not match log batch record count.";
 
     public static final byte APPEND_ONLY_FLAG_MASK = 0x01;
 
@@ -151,21 +153,24 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     @Override
     public void ensureValid() {
         int sizeInBytes = sizeInBytes();
-        if (sizeInBytes < recordBatchHeaderSize(magic)) {
+        int headerSize = recordBatchHeaderSize(magic);
+        if (sizeInBytes < headerSize) {
             throw new CorruptMessageException(
                     "Record batch is corrupt (the size "
                             + sizeInBytes
                             + " is smaller than the minimum allowed overhead "
-                            + recordBatchHeaderSize(magic)
+                            + headerSize
                             + ")");
         }
 
-        if (!isValid()) {
+        long storedCrc = checksum();
+        long computedCrc = computeChecksum();
+        if (storedCrc != computedCrc) {
             throw new CorruptMessageException(
                     "Record batch is corrupt (stored crc = "
-                            + checksum()
+                            + storedCrc
                             + ", computed crc = "
-                            + computeChecksum()
+                            + computedCrc
                             + ")");
         }
     }
@@ -235,6 +240,9 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     @Override
     public CloseableIterator<LogRecord> records(ReadContext context) {
         if (getRecordCount() == 0) {
+            checkArgument(
+                    recordsDataOffset() == sizeInBytes(),
+                    "Invalid payload length for a log batch with zero record count.");
             return CloseableIterator.emptyIterator();
         }
 
@@ -285,6 +293,10 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             ArrowBatchData arrowBatchData =
                     batchAccess.createArrowBatchData(baseLogOffset(), commitTimestamp(), schemaId);
             batchAccess = null;
+            if (arrowBatchData.getRecordCount() != getRecordCount()) {
+                arrowBatchData.close();
+                throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
+            }
             return arrowBatchData;
         } catch (Throwable t) {
             IOUtils.closeQuietly(batchAccess);
@@ -410,6 +422,10 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
     /** Creates an iterator from already loaded Arrow data and this batch's header. */
     CloseableIterator<LogRecord> columnRecordIterator(
             ArrowReadPlan plan, ArrowReader reader, @Nullable ChangeTypeVector changeTypes) {
+        if (reader.getRowCount() != getRecordCount()) {
+            plan.clear();
+            throw new IllegalArgumentException(ARROW_ROW_COUNT_MISMATCH);
+        }
         return new ArrowLogRecordIterator(plan, reader, commitTimestamp(), plan.createOutputRow()) {
             @Override
             protected ChangeType getChangeType(int rowId) {

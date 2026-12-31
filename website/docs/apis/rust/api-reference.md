@@ -12,15 +12,23 @@ Complete API reference for the Fluss Rust client.
 | `bootstrap_servers`                   | `String`        | `"127.0.0.1:9123"` | Coordinator server address                                                           |
 | `writer_request_max_size`             | `i32`           | `10485760` (10 MB) | Maximum request size in bytes                                                        |
 | `writer_acks`                         | `String`        | `"all"`            | Acknowledgment setting (`"all"` waits for all replicas)                              |
-| `writer_retries`                      | `i32`           | `i32::MAX`         | Number of retries on failure                                                         |
+| `writer_retries`                      | `i32`           | `i32::MAX`         | Maximum number of retries for retriable write errors; must be greater than `0` when `writer_enable_idempotence` is `true` |
+| `writer_enable_idempotence` | `bool` | `true` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. |
+| `writer_max_inflight_requests_per_bucket` | `usize` | `5` | Maximum concurrent requests per bucket for idempotent writes. |
+| `writer_retry_backoff_ms` | `u64` | `100` | Initial delay in ms before retrying a batch rejected with a retriable error. |
+| `writer_retry_max_backoff_ms` | `u64` | `1000` | Exponential backoff cap in ms **before** ±20% jitter. With the default cap of 1,000 ms, the actual delay can approach 1,200 ms. |
+| `writer_buffer_memory_size` | `usize` | `67108864` | Write buffer in bytes shared across the connection (64 MiB). Must fit at least one batch. |
+| `writer_buffer_wait_timeout_ms` | `u64` | `u64::MAX` | Maximum wait for free buffer space in ms. Zero fails immediately if full. |
 | `writer_batch_size`                   | `i32`           | `2097152` (2 MB)   | Batch size for writes in bytes. Upper bound when dynamic sizing is on; fixed batch size when off. |
 | `writer_dynamic_batch_size_enabled`   | `bool`          | `true`             | Enable per-table dynamic batch sizing: target grows 10% above 80% fill, shrinks 5% below 50%, clamped to `[writer_dynamic_batch_size_min, writer_batch_size]` |
 | `writer_dynamic_batch_size_min`       | `i32`           | `262144` (256 KB)  | Lower bound for the dynamic batch size estimator (ignored when `writer_dynamic_batch_size_enabled` is `false`) |
 | `writer_batch_timeout_ms`             | `i64`           | `100`              | Maximum time in ms to wait for a writer batch to fill up before sending              |
+| `writer_kv_backpressure_max_throttle_ms` | `u64`         | `3000`             | Maximum per-bucket KV backpressure throttle in milliseconds                          |
 | `writer_bucket_no_key_assigner`       | `NoKeyAssigner` | `sticky`           | Bucket assignment strategy for tables without bucket keys: `sticky` or `round_robin` |
 | `writer_dynamic_create_partition_enabled` | `bool`     | `true`             | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PartitionNotExists` |
 | `scanner_remote_log_prefetch_num`     | `usize`         | `4`                | Number of remote log segments to prefetch                                            |
 | `remote_file_download_thread_num`     | `usize`         | `3`                | Number of threads for remote log downloads                                           |
+| `filesystem_security_token_renewal_backoff_ms` | `u64` | `30000` | Positive retry delay in milliseconds after a failed filesystem token renewal. Until the first token is obtained, the delay is capped at 5 seconds for all errors. |
 | `scanner_remote_log_read_concurrency` | `usize`         | `4`                | Streaming read concurrency within a remote log file                                  |
 | `scanner_io_tmp_dir`                  | `Option<String>` | `None`            | Parent for remote log downloads; `None` uses the OS temporary directory plus `/fluss`              |
 | `scanner_log_max_poll_records`        | `usize`         | `500`              | Maximum number of records returned in a single poll()                                |
@@ -28,6 +36,7 @@ Complete API reference for the Fluss Rust client.
 | `scanner_log_fetch_min_bytes`         | `i32`           | `1`                | Minimum bytes the server must accumulate before returning a fetch response           |
 | `scanner_log_fetch_wait_max_time_ms`  | `i32`           | `500`              | Maximum time (ms) the server may wait to satisfy min-bytes                           |
 | `scanner_log_fetch_max_bytes_for_bucket`| `i32`         | `1048576` (1 MB)   | Maximum bytes per fetch response per bucket for LogScanner                           |
+| `scanner_log_check_crc`               | `bool`          | `true`             | Check the CRC of fetched log batches, so a corrupted batch fails the scan. Batches the server projected are not checked |
 | `lookup_queue_size`                   | `usize`         | `25600`            | Send queue capacity; new lookups wait when it is full. Each bucket also holds up to this many lookups while waiting for a leader; additional lookups for that bucket fail immediately with a buffer exhaustion error |
 | `lookup_max_batch_size`               | `usize`         | `128`              | Maximum number of lookups merged into one request                                    |
 | `lookup_batch_timeout_ms`             | `u64`           | `100`              | Maximum time in ms a lookup waits for its batch to fill                              |
@@ -35,12 +44,19 @@ Complete API reference for the Fluss Rust client.
 | `lookup_max_retries`                  | `i32`           | `i32::MAX`         | Maximum number of times a lookup is resent after a retriable error. Waiting for a bucket's leader is not a retry, so this is not a lookup timeout |
 | `lookup_retry_backoff_ms`             | `u64`           | `100`              | Initial delay in ms before a lookup that failed with a retriable error is resent, doubling with each retry of that lookup; also before a bucket without a known leader is refreshed again, doubling with each refresh of that bucket and shared by its lookups. ±20% jitter; `0` resends and refreshes immediately |
 | `lookup_retry_max_backoff_ms`         | `u64`           | `1000`             | Cap in ms for the lookup retry delay and the refresh delay of a bucket without a known leader, applied before jitter; must be >= `lookup_retry_backoff_ms` |
-| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, API negotiation and SASL authentication |
+| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, TLS handshake, API negotiation and authentication |
 | `connection_max_idle_time_ms`         | `u64`           | `600000` (10 min)  | Idle cached connections are closed after this many milliseconds, failing the requests still waiting on them with a retriable error; `0` disables closing idle connections |
-| `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default) or `sasl` for SASL auth                                        |
+| `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default), `sasl` for SASL auth, or `mTLS` to authenticate with the client certificate. Other values are rejected |
 | `security_sasl_mechanism`             | `String`        | `"PLAIN"`          | SASL mechanism (only `PLAIN` is supported)                                           |
 | `security_sasl_username`              | `String`        | (empty)            | SASL username (required when protocol is `sasl`)                                     |
 | `security_sasl_password`              | `String`        | (empty)            | SASL password (required when protocol is `sasl`)                                     |
+| `security_sasl_authorization_id`       | `Option<String>` | `None`            | SASL/PLAIN effective user; requires a server-side proxy grant. Unset or empty uses the authenticated user |
+| `security_ssl_enabled`                 | `bool`           | `false`           | Connect over TLS. Must match the server listener                                     |
+| `security_ssl_ca_path`                 | `Option<String>` | `None`            | PEM file with the CA certificates that sign the server certificates. Unset uses the system trust store |
+| `security_ssl_certificate_path`        | `Option<String>` | `None`            | PEM file with the client certificate chain, for mTLS. Set together with `security_ssl_key_path` |
+| `security_ssl_key_path`                | `Option<String>` | `None`            | PEM file with one unencrypted PKCS#8 client private key (`BEGIN PRIVATE KEY`), for mTLS |
+| `security_ssl_enabled_protocols`       | `String`         | `"TLSv1.2,TLSv1.3"` | Comma-separated TLS versions the client accepts: `TLSv1.2`, `TLSv1.3` or both     |
+| `security_ssl_endpoint_identification_algorithm` | `String` | `"https"`       | `https` checks that the server certificate is valid for the host name or IP address the client connects to. Empty skips that check; the certificate chain is still verified |
 
 ## `FlussConnection`
 
@@ -70,6 +86,8 @@ Complete API reference for the Fluss Rust client.
 | `async fn create_table(&self, table_path: &TablePath, descriptor: &TableDescriptor, ignore_if_exists: bool) -> Result<()>` | Create a table                                                              |
 | `async fn drop_table(&self, table_path: &TablePath, ignore_if_not_exists: bool) -> Result<()>`                             | Drop a table                                                                |
 | `async fn get_table_info(&self, table_path: &TablePath) -> Result<TableInfo>`                                              | Get table metadata                                                          |
+| `async fn alter_table(&self, table_path: &TablePath, ignore_if_not_exists: bool, changes: AlterTableChanges) -> Result<()>` | Apply table changes. |
+| `async fn get_table_stats(&self, table_id: TableId, buckets_req: Vec<BucketStatsRequest>, target_columns: Vec<i32>) -> Result<TableStats>` | Request statistics for selected buckets and columns. |
 | `async fn get_table_schema(&self, table_path: &TablePath, schema_id: Option<i32>) -> Result<SchemaInfo>`                   | Get a table's schema by id, or the latest schema when `schema_id` is `None` |
 | `async fn list_tables(&self, database_name: &str) -> Result<Vec<String>>`                                                  | List tables in a database                                                   |
 | `async fn table_exists(&self, table_path: &TablePath) -> Result<bool>`                                                     | Check if a table exists                                                     |
@@ -90,11 +108,28 @@ Complete API reference for the Fluss Rust client.
 | `async fn list_offsets(&self, table_path: &TablePath, bucket_ids: &[i32], offset_spec: OffsetSpec) -> Result<HashMap<i32, i64>>`                                 | Get offsets for buckets               |
 | `async fn list_partition_offsets(&self, table_path: &TablePath, partition_name: &str, bucket_ids: &[i32], offset_spec: OffsetSpec) -> Result<HashMap<i32, i64>>` | Get offsets for a partition's buckets |
 
+### KV Snapshot Operations
+
+| Method | Description |
+| --- | --- |
+| `get_latest_kv_snapshots(table_path, partition_name).await` | Find the latest [snapshot per bucket](./example/primary-key-tables.md#reading-a-kv-snapshot). Pass `None` for a non-partitioned table. |
+| `list_kv_snapshots(table_id, partition_id).await` | List active snapshots. |
+| `get_kv_snapshot_metadata(table_id, partition_id, bucket_id, snapshot_id).await` | Get metadata for one snapshot. |
+
 ### Lake Operations
 
 | Method                                                                                     |  Description                 |
 |--------------------------------------------------------------------------------------------|------------------------------|
 | `async fn get_latest_lake_snapshot(&self, table_path: &TablePath) -> Result<LakeSnapshot>` | Get the latest lake snapshot |
+| `get_lake_snapshot(table_path, snapshot_id, readable).await` | Get lake snapshot information for the requested ID and readability setting. |
+
+### ACL Operations
+
+| Method | Description |
+| --- | --- |
+| `async fn create_acls(&self, acls: Vec<AclInfo>) -> Result<Vec<CreateAclResult>>` | Check the result of each ACL creation. |
+| `async fn list_acls(&self, acl_filter: AclFilter) -> Result<Vec<AclInfo>>` | List matching ACLs. |
+| `async fn drop_acls(&self, acl_filters: Vec<AclFilter>) -> Result<Vec<DropAclsFilterResult>>` | Inspect each filter's deletion results. |
 
 ### Cluster Operations
 
@@ -119,6 +154,7 @@ type, such as bootstrap endpoints.
 
 | Method                                        | Description                             |
 |-----------------------------------------------|-----------------------------------------|
+| `async fn create_kv_snapshot_reader(&self, bucket: TableBucket, snapshot_id: SnapshotId) -> Result<KvSnapshotReader>` | Open a specific [KV snapshot](./example/primary-key-tables.md#reading-a-kv-snapshot) with the `kv-snapshot` feature. |
 | `fn get_table_info(&self) -> &TableInfo`      | Get table metadata                      |
 | `fn new_append(&self) -> Result<TableAppend>` | Create an append builder for log tables |
 | `fn new_scan(&self) -> TableScan<'_>`         | Create a scan builder                   |
@@ -152,12 +188,40 @@ series are shared by `AppendWriter` (log tables) and `UpsertWriter` (PK tables).
 
 | Method                                                                      | Description                             |
 |-----------------------------------------------------------------------------|-----------------------------------------|
+| `fn with_fixed_schema(self, fixed_schema: bool) -> Self` | Align log batches to the scanner schema (default `true`). [Schema evolution](./example/log-tables.md#reading-after-a-schema-change) |
+| `fn with_consumer_group(self, options: ConsumerGroupOptions) -> Result<Self>` | Configure [consumer group](./example/consumer-groups.md) offsets for a log scanner. |
 | `fn project(self, indices: &[usize]) -> Result<Self>`                       | Project columns by index                |
 | `fn project_by_name(self, names: &[&str]) -> Result<Self>`                  | Project columns by name                 |
+| `fn project_fields(self, fields: &[ScanProjection<'_>]) -> Result<Self>` | Select literal columns and top-level VARIANT fields in output order |
 | `fn limit(self, n: i32) -> Result<Self>`                                    | Set a row limit (enables `create_bucket_batch_scanner`; rejected by log scanners) |
+| `fn filter(self, predicate: Predicate) -> Result<Self>`                     | Push a predicate down to log scanners; whole batches are pruned by statistics, and returned batches can still hold non-matching rows (see [Filter Pushdown](example/filter-pushdown.md); rejected by `create_bucket_batch_scanner`) |
 | `fn create_log_scanner(self) -> Result<LogScanner>`                         | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `ChangeType`) |
 | `fn create_record_batch_log_scanner(self) -> Result<RecordBatchLogScanner>` | Create an Arrow batch-based log scanner (log tables only — no per-record change types) |
+| `async fn create_bounded_log_reader(self, ranges: Vec<BoundedLogReadRange>) -> Result<RecordBatchLogReader>` | Read frozen ranges of an append log or a primary-key changelog. Use `ScanBatch::change_types` for CDC. |
+| `fn create_follow_log_reader(self, offsets: HashMap<TableBucket, i64>) -> Result<FollowLogReader>` | [Follow buckets](./example/log-tables.md#following-a-log) from concrete next offsets, retaining changelog change types. |
 | `fn create_bucket_batch_scanner(self, bucket: TableBucket) -> Result<LimitBatchScanner>` | Bounded scan of one bucket (requires `limit`; runs on first `next_batch`) |
+
+### Projecting VARIANT fields
+
+For record-mode log scans, `project_by_name(&["id", "v:x", "v:x::INT"])`
+selects a column, a VARIANT child and a nullable cast. Exact column names
+take precedence. If a column is named `v:x`, use `project_fields` to select
+the child explicitly:
+
+```rust
+use fluss::client::ScanProjection;
+use fluss::metadata::DataTypes;
+
+let scanner = table.new_scan().project_fields(&[
+    ScanProjection::column("id"),
+    ScanProjection::variant_field("v", "x"),
+    ScanProjection::variant_field_as("v", "x", DataTypes::int()),
+])?.create_log_scanner()?;
+```
+
+Missing fields and failed casts yield SQL NULL. An uncast JSON null remains
+a VARIANT value. Read duplicate output names by position. Arrow batch and
+limit scans select whole columns only.
 
 ## `LogScanner`
 
@@ -194,6 +258,99 @@ Single-consumer: overlapping `poll` calls on handles that share state, or `poll`
 | `fn table_path(&self) -> &TablePath`                                                                      | Get the table path                                       |
 | `fn table_id(&self) -> TableId`                                                                           | Get the table ID                                         |
 
+## Consumer offsets
+
+Both log scanner types support persisted offsets for manually assigned buckets. Rust enables
+periodic commits by default. For manual commits, disable them before creating the scanner.
+See [Consumer Groups](./example/consumer-groups.md) for a processing loop, partial commits and offset queries.
+
+| Method | Contract |
+| --- | --- |
+| `subscribe_from_committed(bucket_id)` / `subscribe_partition_from_committed(partition_id, bucket_id)` / `subscribe_buckets_from_committed(buckets)` | On poll, resume each bucket at this group’s saved offset, or use `ConsumerGroupOptions::auto_offset_reset` when it has none: `ConsumerOffsetReset::Earliest` (default), `Latest`, or `None` to fail the poll. Lookup errors propagate. |
+| `admin.get_consumer_offsets(group_id, buckets).await` | Query saved positions across tables independently of a scanner. Missing commits are `None`, distinct from zero; any bucket error fails the query. |
+| `commit_sync().await` | Commit the explicit start position even before the first poll. After polling, commit the next position, including ranges skipped by the filter. Prefetch is excluded. Process all returned records first. |
+| `commit_offsets_sync(offsets).await` | Commit explicit next offsets for this scanner's table, with optional metadata. Use for partially processed poll results. |
+| `commit_async(callback)` / `commit_offsets_async(offsets, callback)` | Call from a Tokio runtime to enqueue and capture the offsets. Outside a runtime, the call returns an error. A later poll, commit or explicit close invokes the callback in submission order. The callback receives the final commit result. Enqueue errors are returned directly. |
+
+For a timestamp or another group’s position, query Admin and pass the resulting offset to `subscribe` or `subscribe_partition`.
+Existing explicit-offset subscriptions keep their behavior. Rust uses distinct names for explicit
+commits because it does not support method overloading.
+
+A scanner submits commits in invocation order and normally permits offset decreases. Drive poll,
+subscription changes and commit initiation from one consumer task. Different scanners/processes
+using the same group are independent writers: assign each bucket to one active consumer yourself.
+There is no membership management or rebalance. Group IDs are sent unchanged and validated by the
+server. For compatibility with servers enforcing group naming rules, use 1–200 ASCII letters,
+digits, underscores or hyphens, without a `__` prefix. For nonpartitioned buckets, use
+`TableBucket::new`; do not send partition ID `-1`.
+
+Offset operations reuse the connection's authentication credentials. Selected-offset queries need
+DESCRIBE on each source table; commits need READ. Servers with group ACLs also enforce permissions
+on the group. Authorization failures are returned to the caller and never trigger offset fallback.
+Records processed after the last successful commit can replay after reconnecting.
+
+On a broken connection or an owner change, the scanner rediscovers the owner and retries the same
+offsets and metadata within the operation deadline. If any bucket fails, sync commits and async callbacks return `OffsetCommitError::BucketFailures(outcomes)`, including the acknowledged buckets;
+do not retry successful buckets just because another failed. A rejection means the write is known
+not to have applied. If a dispatched attempt may have applied, the result can be unknown even if a
+retry was rejected.
+
+The scanner accepts lower offsets and changes to metadata at the same offset. Even after a
+successful retry, a delayed earlier request can overwrite a later commit. On restart, this
+can replay records or skip records you intended to read again after a rewind.
+
+Process each batch before committing. A crash between processing and commit can replay that
+batch, so downstream effects must tolerate replay.
+
+A successful synchronous commit delivers earlier async callbacks on this scanner before
+returning. Check each callback: confirming offset 150 does not imply an earlier commit of 100
+succeeded. To hand off a bucket, stop submitting on the old scanner, check the final commit
+and callback results, then close it before starting the replacement.
+
+Set the scanner's offset request timeout with `ConsumerGroupOptions::new(group).with_request_timeout(duration)` (default 30 seconds). It also bounds each latest-offset lookup and metadata refresh; a later poll can retry a failed lookup. The commit deadline starts at submission and includes queueing, discovery
+and retries. Application callbacks run inline; keep them short. If no attempt started writing,
+the expired commit is rejected and cannot be sent later. Close waits for pending results, delivers callbacks, and reports a drain timeout.
+Check the callbacks even if close succeeds: draining a failed commit does not make it succeed.
+At most 64 commits may be pending. If admission returns `Error::BufferExhausted`, wait for
+a pending commit to finish before retrying.
+
+Scanners without a group keep their existing behavior. Bounded readers and UnionRead do not
+manage group offsets. Unsupported server APIs return an error, as does a committed position
+that has fallen behind log retention.
+
+A short poll can return empty while the committed-offset lookup continues. With explicit numeric subscription, `LATEST_OFFSET` resolves each bucket’s end during poll.
+
+### Periodic commits
+
+Group scanners enable automatic commits by default with a five-second interval. Set
+`auto_commit_enabled = false` for manual commits. When enabled, the interval must be positive.
+Once it has elapsed, the next poll enqueues the current positions, including explicit seeks. Process the whole previous result before
+polling again. There is no timer writing offsets while the application is processing a batch.
+Poll does not wait for a periodic commit. Failures are logged.
+
+For shutdown, finish processing the last result, use `commit_sync().await?` to confirm the final positions, then call `scanner.close().await?`. Close submits a periodic commit only if due and waits up to the group timeout for outstanding commits. Drop alone does not commit. Applications
+that dispatch work to another thread should use explicit commits after that work completes.
+
+### Managing saved offsets
+
+| Admin method | Contract |
+| --- | --- |
+| `list_consumer_groups()` | Fans out to all current TabletServers, deduplicates visible groups, and fails if a server cannot be queried. This is not a transactional snapshot during owner movement. |
+| `list_consumer_group_offsets(group)` | Returns all saved offsets visible to the caller; unauthorized source tables are omitted. Requires group DESCRIBE. |
+| `alter_consumer_group_offsets(group, offsets)` | Sets or rewinds explicit next offsets across tables, with metadata and per-bucket results. Requires group READ and source table READ. |
+| `delete_consumer_group_offsets(group, buckets)` | Deletes selected entries, including entries for dropped tables; missing entries succeed. Requires group WRITE. Returns per-bucket results. |
+| `delete_consumer_groups(groups)` | Validates all IDs first, then deletes each distinct group and its offsets once. Missing groups succeed. Requires group DROP; returns a result for every group. |
+
+Use `connection.get_admin_with_request_timeout(duration)?` to set the deadline for this handle's consumer group operations, including discovery and retries. The default Admin uses 30 seconds. This does not change scanner timeouts or unrelated Admin calls.
+
+For alter and both delete operations, `.await?` succeeds only when every item succeeds. On partial failure, `OffsetCommitError::BucketFailures` (alter) or `DeleteConsumerError::ItemFailures` (delete) contains every outcome, including successes and unknown writes. A batch error does not roll back successful items.
+
+Stop consumers before resetting or deleting their offsets: these operations do not fence concurrent
+writers, and later commits can recreate deleted groups. Mutation failures distinguish rejection
+from unknown outcomes using `OffsetCommitError`; a timeout after dispatch must not be blindly
+retried, since a later deletion could erase a newer commit. List/delete APIs require server support
+for consumer group management. Cancellation of a multi-group deletion may leave some groups deleted.
+
 ## `RecordBatchLogReader`
 
 Bounded log reader that consumes data up to specified stopping offsets, then terminates.
@@ -203,10 +360,26 @@ Unlike `RecordBatchLogScanner` which polls indefinitely, this reader stops autom
 |-------------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
 | `async fn new_until_latest(scanner: RecordBatchLogScanner, admin: &FlussAdmin) -> Result<Self>`              | Read until the latest offsets at time of creation         |
 | `fn new_until_offsets(scanner: RecordBatchLogScanner, stopping_offsets: HashMap<TableBucket, i64>) -> Result<Self>` | Read until custom stopping offsets per bucket             |
+| `async fn new_from_ranges(scanner: RecordBatchLogScanner, ranges: Vec<BoundedLogReadRange>) -> Result<Self>` | Subscribe and read explicit per-bucket offset ranges |
+| `async fn new_between_timestamps(scanner: RecordBatchLogScanner, admin: &FlussAdmin, buckets: &[TableBucket], starting_timestamp_ms: i64, stopping_timestamp_ms: i64) -> Result<Self>` | Resolve and read a timestamp range per bucket |
 | `async fn next_batch(&mut self) -> Result<Option<ScanBatch>>`                                                | Get the next batch with bucket/offset metadata, or `None` when all buckets caught up |
+| `async fn next_batch_with_timeout(&mut self, timeout: Duration) -> Result<RecordBatchReadOutcome>`           | Get a batch, timeout, or completion without exhausting the reader |
 | `async fn collect_all_batches(&mut self) -> Result<Vec<ScanBatch>>`                                          | Drain all batches (with metadata) until stopping offsets are satisfied |
+| `async fn collect_all_batches_with_timeout(&mut self, timeout: Duration) -> Result<BoundedCollectOutcome>`   | Drain batches using one whole-operation timeout budget |
 | `fn schema(&self) -> SchemaRef`                                                                              | Arrow schema for produced batches                        |
 | `fn to_record_batch_reader(self, handle: tokio::runtime::Handle) -> SyncRecordBatchLogReader`                | Sync adapter implementing `arrow::RecordBatchReader` (see below) |
+
+`new_from_ranges` requires a scanner without existing subscriptions. It validates table identity,
+partition mode, duplicate and out-of-range bucket ids, range ordering, and non-negative stopping
+offsets before subscribing. `new_until_offsets` requires one stopping offset for every scanner
+subscription; starting offsets must be non-negative or `EARLIEST_OFFSET`. Timestamp offset lookups
+for independent partitions are issued concurrently.
+
+`collect_all_batches_with_timeout` returns batches collected before the budget expires and sets
+`BoundedCollectOutcome::complete` to indicate whether every stopping offset was reached. Once the
+budget is exhausted, it does not wait for additional scanner data, but it still drains buffered
+batches and observes completion before reporting an incomplete result. An already-complete reader
+therefore returns `complete = true` even with a zero timeout.
 
 ## `SyncRecordBatchLogReader`
 
@@ -224,8 +397,8 @@ thread that belongs to the same runtime** — nested `block_on` panics. Prefer
 `RecordBatchLogReader::next_batch` in async Rust code; use this adapter only at
 sync/FFI boundaries.
 
-Bucket and offset metadata carried by `ScanBatch` is **dropped** here, because
-the Arrow trait contract yields plain `RecordBatch`. If you need offsets or
+Bucket, offset, and change-type metadata carried by `ScanBatch` is **dropped** here, because
+the Arrow trait contract yields plain `RecordBatch`. If you need offsets, change types, or
 bucket identity per batch, use `next_batch` instead.
 
 | Method                                                          | Description                                      |
@@ -277,8 +450,9 @@ existing key emits `-U` then `+U`; the `WAL` mode emits only `+U`.
 | Method                                                                   | Description                       |
 |--------------------------------------------------------------------------|-----------------------------------|
 | `fn count(&self) -> usize`                                               | Number of records                 |
-| `fn is_empty(&self) -> bool`                                             | Whether the result set is empty   |
+| `fn is_empty(&self) -> bool`                                             | True if no bucket returned records or advanced   |
 | `fn records(&self, bucket: &TableBucket) -> &[ScanRecord]`               | Get records for a specific bucket |
+| `fn consumed_up_to_offset(&self, bucket: &TableBucket) -> Option<i64>` | Exclusive offset consumed in this poll; can advance even if the bucket returned no records |
 | `fn records_by_buckets(&self) -> &HashMap<TableBucket, Vec<ScanRecord>>` | Get all records grouped by bucket |
 
 `ScanRecords` also implements `IntoIterator`, so you can iterate over all records directly:
@@ -296,6 +470,7 @@ for record in records {
 | `fn bucket(&self) -> &TableBucket`  | Bucket this batch belongs to      |
 | `fn batch(&self) -> &RecordBatch`   | Arrow RecordBatch data            |
 | `fn base_offset(&self) -> i64`      | First record offset               |
+| `fn change_types(&self) -> Option<&[ChangeType]>` | One change type per CDC row; absent for append-only batches |
 | `fn last_offset(&self) -> i64`      | Last record offset                |
 | `fn commit_timestamp(&self) -> i64` | Commit time in epoch milliseconds |
 | `fn schema_id(&self) -> i32`      | Schema ID from the source log batch |
@@ -366,7 +541,7 @@ close, and lookups left unfinished when the close times out fail with `Error::Lo
 Usage:
 
 ```rust
-// Fire-and-forget (batched)
+// Fire-and-forget (batched), flush() doesn't return the error of a failed write
 writer.append(&row)?;
 writer.flush().await?;
 
@@ -381,6 +556,7 @@ writer.append(&row)?.await?;
 | `fn builder() -> SchemaBuilder`                | Create a schema builder                  |
 | `fn columns(&self) -> &[Column]`               | Get all columns                          |
 | `fn primary_key(&self) -> Option<&PrimaryKey>` | Get primary key (None if no primary key) |
+| `fn auto_increment_col_names(&self) -> &Vec<String>` | Get the auto-increment column names, if any. |
 | `fn column_names(&self) -> Vec<&str>`          | Get all column names                     |
 | `fn primary_key_indexes(&self) -> Vec<usize>`  | Get primary key column indices           |
 
@@ -389,7 +565,8 @@ writer.append(&row)?.await?;
 | Method                                               |  Description            |
 |------------------------------------------------------|-------------------------|
 | `fn column(name: &str, data_type: DataType) -> Self` | Add a column            |
-| `fn primary_key(keys: Vec<&str>) -> Self`            | Set primary key columns |
+| `fn primary_key<I, S>(self, column_names: I) -> Result<Self> where I: IntoIterator<Item = S>, S: Into<String>` | Set primary key columns |
+| `fn enable_auto_increment(self, column_name: impl Into<String>) -> Result<Self>` | Generate values for one non-key `INT` or `BIGINT` column. See [Auto-increment columns](./example/primary-key-tables.md#using-auto-increment-columns). |
 | `fn build() -> Result<Schema>`                       | Build the schema        |
 
 ## `SchemaInfo`
@@ -542,11 +719,19 @@ Implements the `InternalRow` trait (see below).
 | `fn get_timestamp_ntz(&self, idx: usize, precision: u32) -> Result<TimestampNtz>`      | Get timestamp value                     |
 | `fn get_timestamp_ltz(&self, idx: usize, precision: u32) -> Result<TimestampLtz>`      | Get timestamp with local timezone value |
 | `fn get_bytes(&self, idx: usize) -> Result<&[u8]>`                                     | Get bytes value                         |
+| `fn get_variant(&self, idx: usize) -> Result<Variant<'_>>`                             | Borrow the encoded dictionary and value |
 | `fn get_binary(&self, idx: usize, length: usize) -> Result<&[u8]>`                     | Get fixed-length binary value           |
 | `fn get_char(&self, idx: usize, length: usize) -> Result<&str>`                        | Get fixed-length char value             |
 | `fn get_array(&self, idx: usize) -> Result<ArrayView<'_>>`                             | Get array value (zero-copy view)        |
 | `fn get_map(&self, idx: usize) -> Result<MapView<'_>>`                                 | Get map value (zero-copy view)          |
 | `fn get_row(&self, idx: usize) -> Result<RowView<'_>>`                                 | Get nested row value (zero-copy view)   |
+
+For [VARIANT](data-types.md#variant), check `is_null_at(idx)` before calling
+`get_variant(idx)`. The result borrows the Parquet Variant `metadata` and `value`
+buffers. Arrow batches expose the complete `arrow.parquet.variant` struct,
+even when the Fluss log stores some fields in separate columns.
+Use `Variant::new(metadata, value)` to borrow existing buffers, `to_json()` for
+JSON text, and `Variant::from_bytes` / `to_bytes()` for a COMPACTED field payload.
 
 The nested getters return borrowed views — `ArrayView`, `MapView`, `RowView`. Read elements directly through the `DataGetters` accessors, or call `try_into_binary()` (`try_into_generic()` for rows) for the owned binary form.
 
@@ -665,6 +850,7 @@ log_scanner.subscribe(0, latest).await?;
 | `DataTypes::double()`                            | `DataType` | 64-bit floating point              |
 | `DataTypes::string()`                            | `DataType` | Variable-length string             |
 | `DataTypes::bytes()`                             | `DataType` | Variable-length byte array         |
+| `DataTypes::variant()`                           | `DataType` | Parquet Variant value              |
 | `DataTypes::date()`                              | `DataType` | Date (days since epoch)            |
 | `DataTypes::time()`                              | `DataType` | Time (milliseconds since midnight) |
 | `DataTypes::timestamp()`                         | `DataType` | Timestamp without timezone         |

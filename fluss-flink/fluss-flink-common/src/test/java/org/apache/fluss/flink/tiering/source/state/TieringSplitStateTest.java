@@ -25,6 +25,7 @@ import org.apache.fluss.metadata.TablePath;
 
 import org.junit.jupiter.api.Test;
 
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Unit tests for {@link TieringSplitState} . */
@@ -38,7 +39,16 @@ class TieringSplitStateTest {
         // verify conversion between TieringSnapshotSplitState and TieringSnapshotSplit
         TieringSnapshotSplit tieringSnapshotSplit =
                 new TieringSnapshotSplit(
-                        tablePath, tableBucket, "partition1", 0L, 200L, 10, 0, 1000L);
+                        tablePath,
+                        tableBucket,
+                        "partition1",
+                        0L,
+                        200L,
+                        10,
+                        false,
+                        0,
+                        1000L,
+                        NO_LAKE_SNAPSHOT_ID);
         tieringSnapshotSplit.skipCurrentRound();
         FlinkTieringSplit flinkSplit = new FlinkTieringSplit(tieringSnapshotSplit);
         TieringSplitState tieringSnapshotSplitState = new TieringSplitState(flinkSplit.unwrap());
@@ -57,7 +67,17 @@ class TieringSplitStateTest {
 
         // verify conversion between TieringLogSplitState and TieringLogSplit
         TieringLogSplit tieringLogSplit =
-                new TieringLogSplit(tablePath, tableBucket, "partition1", 100L, 200L, 20, 1, 2000L);
+                new TieringLogSplit(
+                        tablePath,
+                        tableBucket,
+                        "partition1",
+                        100L,
+                        200L,
+                        20,
+                        false,
+                        1,
+                        2000L,
+                        NO_LAKE_SNAPSHOT_ID);
         tieringLogSplit.skipCurrentRound();
         FlinkTieringSplit flinkSplit = new FlinkTieringSplit(tieringLogSplit);
         TieringSplitState tieringLogSplitState = new TieringSplitState(flinkSplit.unwrap());

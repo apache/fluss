@@ -29,12 +29,14 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.source.deserializer.FlussDeserializationSchema;
+import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.flink.utils.LakeSourceUtils;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.connector.source.Boundedness;
@@ -91,16 +93,32 @@ public class FlussSourceBuilder<OUT> {
     private Integer splitPerAssignmentBatchSize;
     private OffsetsInitializer offsetsInitializer;
     @Nullable private OffsetsInitializer stoppingOffsetsInitializer;
+    @Nullable private Boolean commitOffsetOnCheckpoint;
 
     // Selects the Fluss batch-read path independently from the configured offset range. The
     // deprecated no-argument setBounded() is retained as a compatibility alias for setBatch().
     private boolean isBatch;
+    @Nullable private FlinkConnectorOptions.ScanReadMode scanReadMode;
     private FlussDeserializationSchema<OUT> deserializationSchema;
 
     private String bootstrapServers;
 
     private String database;
     private String tableName;
+
+    /**
+     * Sets the read mode for this source. If unset, the source uses the table's {@code
+     * scan.read-mode} option or {@link FlinkConnectorOptions.ScanReadMode#AUTO} if the option is
+     * absent.
+     *
+     * @param scanReadMode the read mode to use instead of the table setting
+     * @return this builder
+     */
+    public FlussSourceBuilder<OUT> setScanReadMode(
+            FlinkConnectorOptions.ScanReadMode scanReadMode) {
+        this.scanReadMode = checkNotNull(scanReadMode);
+        return this;
+    }
 
     /**
      * Sets the bootstrap servers for the Fluss source connection.
@@ -153,6 +171,21 @@ public class FlussSourceBuilder<OUT> {
     public FlussSourceBuilder<OUT> setScanPartitionDiscoveryIntervalMs(
             long scanPartitionDiscoveryIntervalMs) {
         this.scanPartitionDiscoveryIntervalMs = scanPartitionDiscoveryIntervalMs;
+        return this;
+    }
+
+    /**
+     * Sets whether consumed offsets are committed to the Fluss consumer group on checkpoint
+     * completion. Enabled by default when a consumer group id ('client.consumer.group.id') is
+     * configured. If the client's periodic auto-commit is configured explicitly, that setting is
+     * preserved. This builder setting is independent of {@link #setFlussConfig(Configuration)} call
+     * order. Without checkpointing, no offsets are committed.
+     *
+     * @param enabled whether to commit offsets on checkpoint completion
+     * @return this builder
+     */
+    public FlussSourceBuilder<OUT> setCommitOffsetOnCheckpoint(boolean enabled) {
+        this.commitOffsetOnCheckpoint = enabled;
         return this;
     }
 
@@ -353,6 +386,10 @@ public class FlussSourceBuilder<OUT> {
         if (this.flussConf == null) {
             this.flussConf = new Configuration();
         }
+        boolean effectiveCommitOffsetOnCheckpoint =
+                commitOffsetOnCheckpoint != null
+                        ? commitOffsetOnCheckpoint
+                        : FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(flussConf);
 
         TablePath tablePath = new TablePath(this.database, this.tableName);
         this.flussConf.setString(ConfigOptions.BOOTSTRAP_SERVERS.key(), bootstrapServers);
@@ -477,11 +514,27 @@ public class FlussSourceBuilder<OUT> {
             }
         }
 
+        FlinkConnectorOptions.ScanReadMode requestedMode =
+                scanReadMode != null
+                        ? scanReadMode
+                        : org.apache.flink.configuration.Configuration.fromMap(
+                                        tableInfo.getCustomProperties().toMap())
+                                .get(FlinkConnectorOptions.SCAN_READ_MODE);
+        ReadMode readMode =
+                FlinkConnectorOptionsUtils.resolveScanReadMode(
+                        requestedMode,
+                        !isBatch,
+                        fullStartup,
+                        hasPrimaryKey,
+                        tableInfo.getSchema().hasSyncIndex(),
+                        lakeSource != null,
+                        tablePath);
         LOG.info("Creating Fluss Source with Configuration: {}", flussConf);
 
         return new FlussSource<>(
                 flussConf,
                 tablePath,
+                readMode,
                 hasPrimaryKey,
                 isPartitioned,
                 sourceOutputType,
@@ -494,6 +547,7 @@ public class FlussSourceBuilder<OUT> {
                 splitPerAssignmentBatchSize,
                 deserializationSchema,
                 !isBatch,
-                lakeSource);
+                lakeSource,
+                effectiveCommitOffsetOnCheckpoint);
     }
 }

@@ -73,6 +73,21 @@ public class VersionedRowMerger implements RowMerger {
         return versionComparator.compare(oldValue.row, newValue.row) <= 0 ? newValue : oldValue;
     }
 
+    @Override
+    public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+        throw RowMerger.unsupportedRetract();
+    }
+
+    @Override
+    public boolean supportsConditionalDelete() {
+        return false;
+    }
+
+    @Override
+    public BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow) {
+        throw RowMerger.unsupportedConditionalDelete();
+    }
+
     @Nullable
     @Override
     public BinaryValue delete(BinaryValue oldRow) {

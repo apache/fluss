@@ -788,7 +788,8 @@ final class LogSegmentTest extends LogTestBase {
                 1L,
                 TEST_SCHEMA_GETTER,
                 org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION,
-                new int[] {0});
+                new int[] {0},
+                Collections.emptyMap());
 
         try (LogRecordReadContext readContext =
                 LogRecordReadContext.createArrowReadContext(
@@ -850,7 +851,8 @@ final class LogSegmentTest extends LogTestBase {
                 1L,
                 TEST_SCHEMA_GETTER,
                 org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION,
-                new int[] {0});
+                new int[] {0},
+                Collections.emptyMap());
 
         try (LogRecordReadContext readContext =
                 LogRecordReadContext.createArrowReadContext(
@@ -956,7 +958,8 @@ final class LogSegmentTest extends LogTestBase {
                 1L,
                 TEST_SCHEMA_GETTER,
                 org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION,
-                new int[] {0});
+                new int[] {0},
+                Collections.emptyMap());
 
         int unprojectedBatch1Size = batch1.sizeInBytes();
 

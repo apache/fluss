@@ -97,7 +97,10 @@ class TieringWriterInitContextTest {
                 0,
                 0L,
                 partitionBucketCount,
-                ioTmpDirs);
+                ioTmpDirs,
+                -1L,
+                null,
+                null);
     }
 
     private static TableInfo createTableInfo(int numBuckets) {

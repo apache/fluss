@@ -44,7 +44,8 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *   <li><b>Version 2 (Current):</b> Adds {@code recordsToSkip} to {@link
  *       org.apache.fluss.flink.lake.split.LakeSnapshotSplit}, so that a partially consumed lake
  *       snapshot split resumes from where it stopped instead of re-emitting already emitted
- *       records. Lake snapshot splits restored from older versions start from the beginning.
+ *       records. Lake snapshot splits restored from older versions start from the beginning. Adds
+ *       {@link org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit}.
  * </ul>
  *
  * <p>This serializer can deserialize splits of all previous versions, but always produces the

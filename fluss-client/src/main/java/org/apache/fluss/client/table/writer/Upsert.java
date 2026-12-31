@@ -41,9 +41,10 @@ public interface Upsert {
      * <p>For upsert operations, only the specified columns will be updated and other columns will
      * remain unchanged if the row exists or set to null if the row doesn't exist.
      *
-     * <p>For delete operations, the entire row will not be removed immediately, but only the
-     * specified columns except primary key will be set to null. The entire row will be removed when
-     * all columns except primary key are null after a delete operation.
+     * <p>When targeting sequence groups, {@link UpsertWriter#delete} compares the input sequences
+     * and clears accepted groups while retaining their sequences, or removes the row if configured.
+     * Otherwise, deletes unconditionally clear the specified non-key columns and remove the row if
+     * all non-key columns are then null.
      *
      * <p>Note: The specified columns must contain all columns of primary key, and all columns
      * except primary key should be nullable.
@@ -99,8 +100,8 @@ public interface Upsert {
 
     /**
      * Create a new {@link UpsertWriter} using {@code InternalRow} with the optional {@link
-     * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert and delete
-     * data to a Primary Key Table.
+     * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert, retract,
+     * and delete data in a Primary Key Table.
      */
     UpsertWriter createWriter();
 

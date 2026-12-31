@@ -44,6 +44,7 @@ The Fluss documentation is organized as follows:
 fluss/website/
 ├── docs/                    # Main documentation (current version)
 │   ├── intro.md
+│   ├── apis/                # Java, Rust, Python and C++ client guides
 │   ├── concepts/
 │   ├── quickstart/
 │   └── ...
@@ -62,6 +63,10 @@ fluss/website/
 ├── sidebars.ts              # Sidebar configuration
 └── package.json             # Node.js dependencies and scripts
 ```
+
+For client API changes, update the reference and examples in the same PR as the code.
+Edit `website/docs/apis/<language>/` (`java`, `rust`, `python` or `cpp`).
+Link to these guides from SDK READMEs instead of maintaining copies.
 
 ### Validation (including versioned docs)
 - Edit or create Markdown files in the appropriate directories

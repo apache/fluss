@@ -123,19 +123,9 @@ impl<T: Clone + Send + Sync> BroadcastOnceReceiver<T> {
         self.peek().expect("just got notified")
     }
 
-    /// Force-complete with an error if not already completed.
-    /// Used by `abort_batches` to fail in-flight handles that can't be
-    /// reached through `WriteBatch::complete`.
-    pub(crate) fn fail(&self, error: Error) {
-        let result = Arc::new(Err(error));
-        {
-            let mut data = self.shared.data.write();
-            if data.is_some() {
-                return;
-            }
-            *data = Some(Arc::clone(&result));
-        }
-        self.shared.notify_completion(result);
+    /// Complete a drained batch through its handle when the sender owns the batch.
+    pub(crate) fn complete(&self, result: Result<T>) {
+        self.shared.try_publish(result);
     }
 }
 
@@ -164,6 +154,22 @@ impl<T> Default for CallbackState<T> {
 }
 
 impl<T> Shared<T> {
+    // An abort through the receiver and a late RPC response must agree on one result.
+    fn try_publish(&self, result: Result<T>) -> bool {
+        let result = {
+            let mut data = self.data.write();
+            if data.is_some() {
+                return false;
+            }
+            let result = Arc::new(result);
+            *data = Some(Arc::clone(&result));
+            result
+        };
+        // Woken receivers immediately read the result, so release the lock first.
+        self.notify_completion(result);
+        true
+    }
+
     fn notify_completion(&self, result: Arc<Result<T>>) {
         self.notify.notify_waiters();
         self.dispatch_callbacks(result, true);
@@ -235,16 +241,15 @@ impl<T: Clone + Send + Sync> BroadcastOnce<T> {
 
     /// Broadcast a value to all [`BroadcastOnceReceiver`] handles
     pub fn broadcast(&self, r: T) {
-        let result = Arc::new(Ok(r));
-        {
-            let mut locked = self.shared.data.write();
-            assert!(locked.is_none(), "double publish");
-            *locked = Some(Arc::clone(&result));
-        }
-        // Woken receivers immediately read the result. Publish it and release
-        // the write lock before waking them, rather than make them contend
-        // with the notification loop for the same lock.
-        self.shared.notify_completion(result);
+        assert!(self.try_broadcast(r), "double publish");
+    }
+
+    pub(crate) fn try_broadcast(&self, result: T) -> bool {
+        self.shared.try_publish(Ok(result))
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.shared.data.read().is_some()
     }
 }
 
@@ -253,17 +258,9 @@ where
     T: Send + Sync,
 {
     fn drop(&mut self) {
-        let result = {
-            let mut data = self.shared.data.write();
-            if data.is_some() {
-                return;
-            }
-            let result = Arc::new(Err(Error::Dropped));
-            *data = Some(Arc::clone(&result));
-            result
-        };
-        log::warn!("BroadcastOnce dropped without producing");
-        self.shared.notify_completion(result);
+        if self.shared.try_publish(Err(Error::Dropped)) {
+            log::warn!("BroadcastOnce dropped without producing");
+        }
     }
 }
 
@@ -364,9 +361,9 @@ mod tests {
                         Ok(42)
                     }
                     1 => {
-                        receiver.fail(Error::Client {
+                        receiver.complete(Err(Error::Client {
                             message: "abort".into(),
-                        });
+                        }));
                         Err(Error::Client {
                             message: "abort".into(),
                         })
@@ -409,7 +406,7 @@ mod tests {
             CompletionBatch::run,
         );
         broadcast.broadcast(42);
-        receiver.fail(Error::Dropped);
+        receiver.complete(Err(Error::Dropped));
         drop(broadcast);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(42));
         assert!(matches!(
@@ -524,7 +521,7 @@ mod tests {
             message: "writer closed".to_string(),
         };
         assert_unlocked_on_notification(
-            |broadcast| broadcast.receiver().fail(error.clone()),
+            |broadcast| broadcast.receiver().complete(Err(error.clone())),
             Err(error.clone()),
         );
     }
@@ -539,7 +536,7 @@ mod tests {
         let broadcast = BroadcastOnce::<u32>::default();
         let receiver = broadcast.receiver();
         broadcast.broadcast(42);
-        receiver.fail(Error::Dropped);
+        receiver.complete(Err(Error::Dropped));
         assert_eq!(receiver.peek(), Some(Ok(42)));
         drop(broadcast);
         assert_eq!(receiver.peek(), Some(Ok(42)));
@@ -568,7 +565,7 @@ mod tests {
                         Ok(round)
                     }
                     1 => {
-                        broadcast.receiver().fail(Error::Dropped);
+                        broadcast.receiver().complete(Err(Error::Dropped));
                         Err(Error::Dropped)
                     }
                     _ => {

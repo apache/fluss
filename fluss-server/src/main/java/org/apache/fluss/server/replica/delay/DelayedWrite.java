@@ -123,8 +123,9 @@ public class DelayedWrite<T extends WriteResultForBucket> extends DelayedOperati
                 try {
                     Replica replica = replicaManager.getReplicaOrException(tableBucket);
                     result =
-                            replica.checkEnoughReplicasReachOffset(
-                                    delayedBucketStatus.getRequiredOffset());
+                            replica.checkWriteAcknowledged(
+                                    delayedBucketStatus.getRequiredOffset(),
+                                    delayedWriteMetadata.requiredAcks);
                 } catch (Exception e) {
                     result = Tuple2.of(false, Errors.forException(e));
                 }

@@ -22,17 +22,22 @@ import org.apache.fluss.client.write.WriteFormat;
 import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
+import org.apache.fluss.row.encode.ConditionalDeleteRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.SchemaUtil;
 
 import javax.annotation.Nullable;
 
@@ -56,13 +61,11 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     /** The merge mode for this writer. This controls how the server handles data merging. */
     private final MergeMode mergeMode;
 
-    UpsertWriterImpl(
-            TablePath tablePath,
-            TableInfo tableInfo,
-            @Nullable int[] partialUpdateColumns,
-            WriterClient writerClient) {
-        this(tablePath, tableInfo, partialUpdateColumns, writerClient, MergeMode.DEFAULT);
-    }
+    /** Whether this table supports retract (only AGGREGATION merge engine). */
+    private final boolean supportsRetract;
+
+    @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
+    private volatile boolean emitMutationType;
 
     UpsertWriterImpl(
             TablePath tablePath,
@@ -72,11 +75,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             MergeMode mergeMode) {
         super(tablePath, tableInfo, writerClient);
         RowType rowType = tableInfo.getRowType();
-        sanityCheck(
-                rowType,
-                tableInfo.getPrimaryKeys(),
-                tableInfo.getSchema().getAutoIncrementColumnNames(),
-                partialUpdateColumns);
+        sanityCheck(tableInfo.getSchema(), partialUpdateColumns);
 
         this.targetColumns = partialUpdateColumns;
         // encode primary key using physical primary key
@@ -95,13 +94,23 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
 
         this.tableInfo = tableInfo;
         this.mergeMode = mergeMode;
+        this.conditionalDeleteRowEncoder =
+                mergeMode == MergeMode.DEFAULT
+                        ? ConditionalDeleteRowEncoder.create(
+                                tableInfo.getSchema(), kvFormat, targetColumns)
+                        : null;
+        this.supportsRetract =
+                tableInfo
+                        .getTableConfig()
+                        .getMergeEngineType()
+                        .filter(t -> t == MergeEngineType.AGGREGATION)
+                        .isPresent();
     }
 
-    private static void sanityCheck(
-            RowType rowType,
-            List<String> primaryKeys,
-            List<String> autoIncrementColumnNames,
-            @Nullable int[] targetColumns) {
+    private static void sanityCheck(Schema schema, @Nullable int[] targetColumns) {
+        RowType rowType = schema.getRowType();
+        List<String> primaryKeys = schema.getPrimaryKeyColumnNames();
+        List<String> autoIncrementColumnNames = schema.getAutoIncrementColumnNames();
         // skip check when target columns is null
         if (targetColumns == null) {
             if (!autoIncrementColumnNames.isEmpty()) {
@@ -130,6 +139,15 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 rowType.project(targetColumns).getFieldNames(), primaryKeys));
             }
             pkColumnSet.set(pkIndex);
+        }
+
+        Schema.SequenceGroup incomplete =
+                SchemaUtil.findIncompleteSequenceGroup(schema, targetColumnsSet);
+        if (incomplete != null) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "The target write columns must cover the sequence group '%s' (ordered by %s) entirely or not at all.",
+                            incomplete.getName(), incomplete.getSequenceColumnNames()));
         }
 
         BitSet autoIncrementColumnSet = new BitSet();
@@ -171,16 +189,28 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         checkFieldCount(row);
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
+        BinaryRow encodedRow = encodeRow(row);
         WriteRecord record =
-                WriteRecord.forUpsert(
-                        tableInfo,
-                        getPhysicalPath(row),
-                        encodeRow(row),
-                        key,
-                        bucketKey,
-                        writeFormat,
-                        targetColumns,
-                        mergeMode);
+                emitMutationType
+                        ? WriteRecord.forMutation(
+                                MutationType.UPSERT,
+                                tableInfo,
+                                getPhysicalPath(row),
+                                encodedRow,
+                                key,
+                                bucketKey,
+                                writeFormat,
+                                targetColumns,
+                                mergeMode)
+                        : WriteRecord.forUpsert(
+                                tableInfo,
+                                getPhysicalPath(row),
+                                encodedRow,
+                                key,
+                                bucketKey,
+                                writeFormat,
+                                targetColumns,
+                                mergeMode);
         return sendWithResult(record, UpsertResult::new);
     }
 
@@ -197,15 +227,73 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =
-                WriteRecord.forDelete(
+                (conditionalDeleteRowEncoder != null || emitMutationType)
+                        ? WriteRecord.forMutation(
+                                MutationType.DELETE,
+                                tableInfo,
+                                getPhysicalPath(row),
+                                conditionalDeleteRowEncoder != null
+                                        ? conditionalDeleteRowEncoder.encode(row)
+                                        : null,
+                                key,
+                                bucketKey,
+                                writeFormat,
+                                targetColumns,
+                                mergeMode)
+                        : WriteRecord.forDelete(
+                                tableInfo,
+                                getPhysicalPath(row),
+                                key,
+                                bucketKey,
+                                writeFormat,
+                                targetColumns,
+                                mergeMode);
+        if (conditionalDeleteRowEncoder != null) {
+            emitMutationType = true;
+        }
+        return sendWithResult(record, DeleteResult::new);
+    }
+
+    @Override
+    public CompletableFuture<RetractResult> retract(InternalRow row) {
+        if (!supportsRetract) {
+            throw new IllegalStateException(
+                    "retract() is only supported for tables with AGGREGATION merge engine. "
+                            + "Table: "
+                            + tablePath);
+        }
+        if (mergeMode != MergeMode.DEFAULT) {
+            throw new IllegalStateException(
+                    "RETRACT cannot be applied in " + mergeMode + " merge mode.");
+        }
+        checkIdempotenceEnabledForRetract(writerClient);
+        checkFieldCount(row);
+        byte[] key = primaryKeyEncoder.encodeKey(row);
+        byte[] bucketKey = bucketCalculator.encodeKey(row, key);
+        WriteRecord record =
+                WriteRecord.forRetract(
                         tableInfo,
                         getPhysicalPath(row),
+                        encodeRow(row),
                         key,
                         bucketKey,
                         writeFormat,
                         targetColumns,
                         mergeMode);
-        return sendWithResult(record, DeleteResult::new);
+        emitMutationType = true;
+        return sendWithResult(record, RetractResult::new);
+    }
+
+    private static void checkIdempotenceEnabledForRetract(WriterClient writerClient) {
+        // Retract is not idempotent (a duplicated retract subtracts twice), so it must not be
+        // used when the idempotent writer is disabled: retries could silently corrupt the
+        // aggregated value without server-side batch deduplication.
+        if (!writerClient.isIdempotenceEnabled()) {
+            throw new IllegalStateException(
+                    "RETRACT requires the idempotent writer to be enabled, because retract is "
+                            + "not idempotent and relies on server-side batch deduplication for "
+                            + "retry correctness. Please enable 'client.writer.enable-idempotence'.");
+        }
     }
 
     private BinaryRow encodeRow(InternalRow row) {

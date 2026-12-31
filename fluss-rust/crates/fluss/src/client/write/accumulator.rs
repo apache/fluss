@@ -28,7 +28,7 @@ use crate::error::{Error, FlussError, Result};
 use crate::metadata::{
     PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TableInfo, TableOrPartition, TablePath,
 };
-use crate::record::{ArrowBatchConfig, NO_BATCH_SEQUENCE, NO_WRITER_ID};
+use crate::record::{ArrowBatchConfig, NO_WRITER_ID};
 use crate::util::current_time_ms;
 use crate::{BucketId, PartitionId, TableId};
 use dashmap::DashMap;
@@ -563,6 +563,13 @@ impl RecordAccumulator {
 
         // Re-acquire dq lock after memory is available
         let mut dq_guard = dq.lock();
+        // A producer that obtained a permit just before shutdown must not register a
+        // batch after the sender has finished draining this queue.
+        if self.is_closed() {
+            return Err(Error::WriterClosed {
+                message: "Cannot send: writer is closed".to_string(),
+            });
+        }
         if routing.current() != bucket_count {
             return Ok(RecordAppendResult::routing_changed());
         }
@@ -895,11 +902,8 @@ impl RecordAccumulator {
             return true;
         }
 
-        // Use batch_id comparison instead of sequence comparison. After
-        // handle_failed_batch adjusts InFlightBatch sequences, the WriteBatch's
-        // stored sequence may be stale (re_enqueue syncs it, but this is more
-        // robust). Java can compare sequences because resetWriterState mutates
-        // the batch directly; Rust uses lightweight InFlightBatch proxies.
+        // A predecessor can fail while this retry waits in the queue. Its batch ID
+        // remains stable even when the idempotence manager adjusts its sequence.
         let is_first_in_flight = self.idempotence_manager.in_flight_count(table_bucket) == 0
             || (first.has_batch_sequence()
                 && self
@@ -1118,30 +1122,8 @@ impl RecordAccumulator {
                     dropped_partition_batches,
                 );
 
-                if let Some(ref mut batch) = maybe_batch {
-                    // Assign writer state to fresh batches (matching Java's drain loop)
-                    let writer_id = if self.idempotence_manager.is_enabled() {
-                        self.idempotence_manager.writer_id()
-                    } else {
-                        NO_WRITER_ID
-                    };
-                    if writer_id != NO_WRITER_ID && !batch.has_batch_sequence() {
-                        self.idempotence_manager
-                            .maybe_update_writer_id(&table_bucket);
-                        let seq = self
-                            .idempotence_manager
-                            .next_sequence_and_increment(&table_bucket);
-                        batch.set_writer_state(writer_id, seq);
-                        batch.set_sequence_partition_id(table_bucket.partition_id());
-                        self.idempotence_manager.add_in_flight_batch(
-                            &table_bucket,
-                            seq,
-                            batch.batch_id(),
-                        );
-                    }
-                }
-
                 if let Some(mut batch) = maybe_batch {
+                    self.prepare_writer_state(&table_bucket, &mut batch);
                     // A drained batch must not accept new records when re-enqueued for retry.
                     batch.close()?;
                     let current_batch_size = batch.estimated_size_in_bytes();
@@ -1206,86 +1188,70 @@ impl RecordAccumulator {
             .map(|est| est.current())
     }
 
-    pub fn re_enqueue(&self, mut ready_write_batch: ReadyWriteBatch) {
-        ready_write_batch.write_batch.re_enqueued();
-
-        // Sync WriteBatch sequence with IdempotenceManager's adjusted sequence.
-        // When handle_failed_batch adjusts InFlightBatch sequences (after a prior
-        // batch fails), the WriteBatch is not updated (unlike Java which calls
-        // resetWriterState on the actual batch). We must sync here so that:
-        // 1. should_stop_drain_batches_for_bucket comparisons work correctly
-        // 2. build() produces bytes with the correct (adjusted) sequence
-        if self.idempotence_manager.is_enabled()
-            && ready_write_batch.write_batch.has_batch_sequence()
-        {
-            if let Some(adjusted_seq) = self.idempotence_manager.get_adjusted_sequence(
-                &ready_write_batch.table_bucket,
-                ready_write_batch.write_batch.batch_id(),
-            ) {
-                if adjusted_seq != ready_write_batch.write_batch.batch_sequence() {
-                    let writer_id = ready_write_batch.write_batch.writer_id();
-                    ready_write_batch
-                        .write_batch
-                        .set_writer_state(writer_id, adjusted_seq);
-                }
-            }
+    fn prepare_writer_state(&self, bucket: &TableBucket, batch: &mut WriteBatch) {
+        let manager = &self.idempotence_manager;
+        if !manager.is_enabled() {
+            return;
         }
 
-        let dq = self.get_or_create_deque(&ready_write_batch);
-        let mut dq_guard = dq.lock();
-        if self.idempotence_manager.is_enabled() {
-            self.insert_in_sequence_order(&mut dq_guard, ready_write_batch);
-        } else {
-            dq_guard.push_front(ready_write_batch.write_batch);
+        if batch.has_batch_sequence() {
+            // Only the first in-flight batch can be retried. By drain time every
+            // earlier failure has been reflected in its sequence.
+            if let Some(sequence) = manager
+                .in_flight_sequence(bucket, batch.batch_id())
+                .filter(|&sequence| sequence != batch.batch_sequence())
+            {
+                log::debug!(
+                    "Adjusting sequence for batch {} on {bucket} from {} to {sequence}",
+                    batch.batch_id(),
+                    batch.batch_sequence()
+                );
+                batch.set_writer_state(batch.writer_id(), sequence);
+            }
+            return;
+        }
+
+        let writer_id = manager.writer_id();
+        if writer_id != NO_WRITER_ID {
+            manager.maybe_update_writer_id(bucket);
+            let sequence = manager.next_sequence_and_increment(bucket);
+            batch.set_writer_state(writer_id, sequence);
+            batch.set_sequence_partition_id(bucket.partition_id());
+            manager.add_in_flight_batch(bucket, sequence, batch.batch_id());
         }
     }
 
-    /// Insert a re-enqueued batch in sequence order. Matches Java's
-    /// `insertInSequenceOrder`. If the batch is the next expected in-flight,
-    /// push to front; otherwise, find the correct sorted position.
-    fn insert_in_sequence_order(
-        &self,
-        dq: &mut VecDeque<WriteBatch>,
-        ready_write_batch: ReadyWriteBatch,
-    ) {
+    pub fn re_enqueue(&self, ready_write_batch: ReadyWriteBatch) {
+        let deque = self.get_or_create_deque(&ready_write_batch);
+        let ReadyWriteBatch {
+            table_bucket,
+            write_batch,
+        } = ready_write_batch;
+        write_batch.re_enqueued();
+
+        let idempotent = self.idempotence_manager.is_enabled();
+        debug_assert!(!idempotent || write_batch.has_batch_sequence());
         debug_assert!(
-            ready_write_batch.write_batch.batch_sequence() != NO_BATCH_SEQUENCE,
-            "Re-enqueuing a batch without a sequence (batch_id={})",
-            ready_write_batch.write_batch.batch_id()
-        );
-        debug_assert!(
-            self.idempotence_manager
-                .in_flight_count(&ready_write_batch.table_bucket)
-                > 0,
-            "Re-enqueuing a batch not tracked in in-flight (batch_id={}, bucket={})",
-            ready_write_batch.write_batch.batch_id(),
-            ready_write_batch.table_bucket
+            !idempotent
+                || self
+                    .idempotence_manager
+                    .in_flight_sequence(&table_bucket, write_batch.batch_id())
+                    .is_some(),
+            "Re-enqueuing batch {} without an in-flight entry for {table_bucket}",
+            write_batch.batch_id()
         );
 
-        if dq.is_empty() {
-            dq.push_front(ready_write_batch.write_batch);
-            return;
-        }
-
-        // If it's the first in-flight batch for its bucket, push to front
-        if self.idempotence_manager.is_first_in_flight_batch(
-            &ready_write_batch.table_bucket,
-            ready_write_batch.write_batch.batch_id(),
-        ) {
-            dq.push_front(ready_write_batch.write_batch);
-            return;
-        }
-
-        // Keep retries ordered ahead of batches that have never been sent.
-        let batch_seq = ready_write_batch.write_batch.batch_sequence();
-        let mut insert_pos = dq.len();
-        for (i, existing) in dq.iter().enumerate() {
-            if !existing.has_batch_sequence() || existing.batch_sequence() > batch_seq {
-                insert_pos = i;
-                break;
-            }
-        }
-        dq.insert(insert_pos, ready_write_batch.write_batch);
+        let mut queue = deque.lock();
+        let position = if idempotent && !queue.is_empty() {
+            self.idempotence_manager.retry_position(
+                &table_bucket,
+                write_batch.batch_id(),
+                queue.iter().map(WriteBatch::batch_id),
+            )
+        } else {
+            0
+        };
+        queue.insert(position, write_batch);
     }
 
     fn get_or_create_deque(
@@ -1334,25 +1300,50 @@ impl RecordAccumulator {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub fn abort_batches(&self, error: broadcast::Error) {
+    /// Stop blocked producers when the sender can no longer drain the accumulator.
+    pub(super) fn force_close(&self) {
         self.memory_limiter.close();
-        // Complete batches still in deques (not yet drained).
-        for mut entry in self.write_batches.iter_mut() {
-            for deque in entry.value_mut().batches.values_mut() {
-                let mut dq = deque.lock();
-                while let Some(batch) = dq.pop_front() {
-                    batch.complete(Err(error.clone()));
-                }
-            }
-        }
-        // Fail any remaining handles (including in-flight batches that were
-        // drained but not yet completed). This is a no-op for handles already
-        // completed above via WriteBatch::complete.
-        let mut incomplete = self.incomplete_batches.write();
-        for (handle, _permit) in incomplete.values() {
+        self.abort_batches(broadcast::Error::Client {
+            message: "Writer force closed (shutdown timeout exceeded)".to_string(),
+        });
+    }
+
+    /// Abort all outstanding batches without preventing the next writer ID allocation.
+    pub fn abort_batches(&self, error: broadcast::Error) {
+        let closed = self.is_closed();
+        // Snapshot at failure time. Producers can register new batches while we visit the
+        // queues, and flush must still see each old handle until it has been completed.
+        let mut pending: HashMap<_, _> = self
+            .incomplete_batches
+            .read()
+            .iter()
+            .map(|(&id, (handle, _))| (id, handle.clone()))
+            .collect();
+        self.fail_queued_batches(
+            self.write_batches.iter_mut(),
+            // On shutdown also catch producers that were already inside the deque lock.
+            |batch| pending.remove(&batch.batch_id()).is_some() || closed,
+            error.clone(),
+        );
+        // Drained batches are owned by the sender and may still receive a response.
+        for (id, handle) in pending {
             handle.fail(error.clone());
+            self.remove_incomplete_batches(id);
         }
-        incomplete.clear();
+    }
+
+    pub(super) fn fail_queued_batches_for_tables(
+        &self,
+        tables: &HashSet<&TablePath>,
+        error: broadcast::Error,
+    ) {
+        self.fail_queued_batches(
+            self.write_batches
+                .iter_mut()
+                .filter(|entry| tables.contains(entry.key().get_table_path())),
+            |_| true,
+            error,
+        );
     }
 
     /// Fails the queued batches of `table_path` that were appended under
@@ -1464,43 +1455,35 @@ impl RecordAccumulator {
     fn fail_queued_batches(
         &self,
         entries: impl IntoIterator<Item = impl DerefMut<Target = BucketAndWriteBatches>>,
-        matches_batch: impl Fn(&WriteBatch) -> bool,
+        mut matches_batch: impl FnMut(&WriteBatch) -> bool,
         error: broadcast::Error,
     ) -> usize {
-        let mut completed_batch_ids = Vec::new();
+        let mut failed = Vec::new();
         for mut entry in entries {
             for deque in entry.batches.values_mut() {
-                let stale: Vec<WriteBatch> = {
-                    let mut dq = deque.lock();
-                    let mut kept = VecDeque::with_capacity(dq.len());
-                    let mut stale = Vec::new();
-                    while let Some(batch) = dq.pop_front() {
-                        if matches_batch(&batch) {
-                            stale.push(batch);
-                        } else {
-                            kept.push_back(batch);
-                        }
+                let mut dq = deque.lock();
+                for _ in 0..dq.len() {
+                    let batch = dq.pop_front().unwrap();
+                    if matches_batch(&batch) {
+                        failed.push(batch);
+                    } else {
+                        dq.push_back(batch);
                     }
-                    *dq = kept;
-                    stale
-                };
-                // Outside the deque lock, as the Java accumulator does, so waking
-                // a writer never runs under it.
-                for batch in stale {
-                    completed_batch_ids.push(batch.batch_id());
-                    batch.complete(Err(error.clone()));
-                    self.release_idempotence_slot(&batch);
                 }
             }
         }
 
-        // Drop the completed batches' handles and memory permits.
-        let failed = completed_batch_ids.len();
-        let mut incomplete = self.incomplete_batches.write();
-        for batch_id in completed_batch_ids {
-            incomplete.remove(&batch_id);
+        // A woken producer can append to the same queue. Release both the deque and
+        // the DashMap shard before publishing any results.
+        for batch in &failed {
+            batch.complete(Err(error.clone()));
+            self.release_idempotence_slot(batch);
         }
-        failed
+        let mut incomplete = self.incomplete_batches.write();
+        for batch in &failed {
+            incomplete.remove(&batch.batch_id());
+        }
+        failed.len()
     }
 
     /// Fails batches whose table instance no longer matches the bucket they would
@@ -2247,6 +2230,52 @@ mod tests {
         assert!(accumulator.should_stop_drain_batches_for_bucket(first_batch, &table_bucket));
     }
 
+    #[test]
+    fn retries_use_sequences_adjusted_while_queued() -> Result<()> {
+        use crate::record::{LogRecordBatch, RECORDS_COUNT_OFFSET};
+
+        let idempotence = enabled_idempotence();
+        idempotence.set_writer_id(42);
+        let accumulator = RecordAccumulator::new(Config::default(), Arc::clone(&idempotence));
+        let path = TablePath::new("db".to_string(), "tbl".to_string());
+        let cluster = Arc::new(build_cluster(&path, 1, 2));
+        let append = || append_and_drain(&accumulator, &cluster, &path, 0);
+        let first = append()?;
+        let rejected = [append()?, append()?];
+        let mut earlier = append()?;
+        let mut later = append()?;
+        let bucket = &first.table_bucket;
+        let expected = [
+            (earlier.write_batch.batch_id(), earlier.write_batch.build()?),
+            (later.write_batch.batch_id(), later.write_batch.build()?),
+        ];
+
+        accumulator.re_enqueue(earlier);
+        for failed in rejected {
+            idempotence.handle_failed_batch(bucket, failed.write_batch.batch_id(), 42, None, true);
+        }
+        accumulator.re_enqueue(later);
+        idempotence.handle_completed_batch(bucket, first.write_batch.batch_id(), 42);
+
+        let nodes = HashSet::from([cluster.get_tablet_server(1).unwrap().clone()]);
+        for (sequence, (id, original)) in [1, 2].into_iter().zip(expected) {
+            let mut batches = accumulator.drain(cluster.clone(), &nodes, 1024 * 1024)?;
+            let mut retry = batches.remove(&1).expect("retry must drain").pop().unwrap();
+            assert_eq!(retry.write_batch.batch_id(), id);
+            assert_eq!(retry.write_batch.batch_sequence(), sequence);
+            let bytes = retry.write_batch.build()?;
+            assert_eq!(
+                &bytes[RECORDS_COUNT_OFFSET..],
+                &original[RECORDS_COUNT_OFFSET..]
+            );
+            let batch = LogRecordBatch::new(bytes);
+            batch.ensure_valid()?;
+            assert_eq!(batch.batch_sequence(), sequence);
+            idempotence.handle_completed_batch(bucket, id, 42);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_insert_in_sequence_order() -> Result<()> {
         let idempotence = enabled_idempotence();
@@ -2270,8 +2299,7 @@ mod tests {
         let batch2_id = batch2.write_batch.batch_id();
         let table_bucket = batch0.table_bucket.clone();
 
-        // Re-enqueue in reverse order: 2, 0, 1
-        // insert_in_sequence_order should sort them as: 0, 1, 2
+        // Responses arrive out of order, but retries must drain in sequence.
         accumulator.re_enqueue(batch2);
         accumulator.re_enqueue(batch0);
         accumulator.re_enqueue(batch1);
@@ -2348,6 +2376,20 @@ mod tests {
             batch_result,
             Err(broadcast::Error::Client { message }) if message == "test abort"
         ));
+        assert_eq!(
+            accumulator.buffer_available_bytes(),
+            accumulator.buffer_total_bytes()
+        );
+        let next = accumulator.append(&record, 0, &cluster, false)?;
+        assert!(next.new_batch_created);
+        accumulator.close();
+        accumulator.force_close();
+        assert!(next.result_handle.unwrap().wait().await?.is_err());
+        assert!(matches!(
+            accumulator.memory_limiter.acquire(1),
+            Err(Error::WriterClosed { .. })
+        ));
+        assert!(!accumulator.has_incomplete());
         Ok(())
     }
 
@@ -3727,39 +3769,58 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_append_waiting_for_memory_checks_the_routing_count_again() -> Result<()> {
-        let accumulator = Arc::new(RecordAccumulator::new(
-            Config::default(),
-            disabled_idempotence(),
-        ));
+    fn append_with_full_buffer(
+        while_waiting: impl FnOnce(&RecordAccumulator, &Arc<Cluster>) -> Result<()>,
+    ) -> Result<RecordAppendResult> {
+        let accumulator = RecordAccumulator::new(Config::default(), disabled_idempotence());
         let (table_info, partition_path) = partitioned_table(8, false);
         let cold = partitioned_cluster(&table_info, &partition_path, None);
         let warm = partitioned_cluster(&table_info, &partition_path, Some(4));
-        let permit = accumulator
-            .memory_limiter
-            .acquire(accumulator.buffer_total_bytes())?;
-        let producer = {
-            let (accumulator, partition_path) =
-                (Arc::clone(&accumulator), Arc::clone(&partition_path));
-            std::thread::spawn(move || -> Result<RecordAppendResult> {
+        let result = std::thread::scope(|scope| {
+            let permit = accumulator
+                .memory_limiter
+                .acquire(accumulator.buffer_total_bytes())?;
+            let producer = scope.spawn(|| {
                 let row = partition_row();
                 let record = WriteRecord::for_append(table_info, partition_path, 1, &row);
-                let path = &record.physical_table_path;
-                let count = accumulator.routing_bucket_count(path, &record.table_info, &cold)?;
-                accumulator.append_with_bucket_count(&record, 0, count, &cold, false)
-            })
-        };
-        while accumulator.buffer_waiting_threads() == 0 {
-            std::thread::yield_now();
-        }
+                accumulator.append(&record, 0, &cold, false)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while accumulator.buffer_waiting_threads() == 0 {
+                assert!(Instant::now() < deadline, "append did not block on memory");
+                std::thread::yield_now();
+            }
 
-        accumulator.ready(&warm)?;
-        drop(permit);
-
-        assert!(producer.join().expect("producer")?.routing_changed);
+            while_waiting(&accumulator, &warm)?;
+            drop(permit);
+            producer.join().expect("producer")
+        });
         assert!(!accumulator.has_undrained());
+        assert!(!accumulator.has_incomplete());
+        assert_eq!(
+            accumulator.buffer_available_bytes(),
+            accumulator.buffer_total_bytes()
+        );
+        result
+    }
+
+    #[test]
+    fn an_append_waiting_for_memory_checks_the_routing_count_again() -> Result<()> {
+        let result = append_with_full_buffer(|accumulator, warm| {
+            accumulator.ready(warm)?;
+            Ok(())
+        })?;
+        assert!(result.routing_changed);
         Ok(())
+    }
+
+    #[test]
+    fn an_append_waiting_for_memory_fails_when_closed() {
+        let result = append_with_full_buffer(|accumulator, _| {
+            accumulator.close();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::WriterClosed { .. })));
     }
 
     #[test]

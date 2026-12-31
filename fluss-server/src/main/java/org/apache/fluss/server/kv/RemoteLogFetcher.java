@@ -281,7 +281,9 @@ public class RemoteLogFetcher implements Closeable {
         boolean success = false;
         try (InputStream inputStream =
                         remoteLogStorage.fetchLogData(
-                                remoteLogManager.remoteLogTablet(tableBucket).getRemoteLogDir(),
+                                remoteLogManager
+                                        .remoteLogTablet(tableBucket)
+                                        .getRemoteLogTabletDir(),
                                 segment);
                 OutputStream outputStream = Files.newOutputStream(localFile.toPath())) {
             IOUtils.copyBytes(inputStream, outputStream, false);

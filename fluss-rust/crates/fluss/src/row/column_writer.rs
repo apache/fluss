@@ -35,7 +35,7 @@ use arrow::array::{
     Time64MicrosecondBuilder, Time64NanosecondBuilder, TimestampMicrosecondBuilder,
     TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder,
 };
-use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::{DataType as ArrowDataType, FieldRef};
 
 /// Round up to the next multiple of 8 (Arrow IPC buffer alignment).
 #[inline]
@@ -71,6 +71,12 @@ enum TypedWriter {
     },
     String(StringBuilder),
     Bytes(BinaryBuilder),
+    Variant {
+        fields: arrow_schema::Fields,
+        metadata: BinaryBuilder,
+        value: BinaryBuilder,
+        validity: Vec<bool>,
+    },
     Binary {
         len: usize,
         builder: FixedSizeBinaryBuilder,
@@ -120,11 +126,13 @@ enum TypedWriter {
         builder: TimestampNanosecondBuilder,
     },
     List {
+        element_field: FieldRef,
         element_writer: Box<ColumnWriter>,
         offsets: Vec<i32>,
         validity: Vec<bool>,
     },
     Map {
+        entries_field: FieldRef,
         key_writer: Box<ColumnWriter>,
         value_writer: Box<ColumnWriter>,
         key_type: DataType,
@@ -155,6 +163,7 @@ macro_rules! with_builder {
             TypedWriter::Char { builder: $b, .. } => $body,
             TypedWriter::String($b) => $body,
             TypedWriter::Bytes($b) => $body,
+            TypedWriter::Variant { .. } => unreachable!("VARIANT has two builders"),
             TypedWriter::Binary { builder: $b, .. } => $body,
             TypedWriter::Decimal128 { builder: $b, .. } => $body,
             TypedWriter::Date32($b) => $body,
@@ -208,6 +217,19 @@ impl ColumnWriter {
                 capacity,
                 capacity.saturating_mul(VARIABLE_WIDTH_AVG_BYTES),
             )),
+            DataType::Variant(_) => {
+                let ArrowDataType::Struct(fields) = arrow_type else {
+                    return Err(Error::IllegalArgument {
+                        message: "Expected VARIANT storage struct".into(),
+                    });
+                };
+                TypedWriter::Variant {
+                    fields: fields.clone(),
+                    metadata: BinaryBuilder::new(),
+                    value: BinaryBuilder::new(),
+                    validity: Vec::with_capacity(capacity),
+                }
+            }
             DataType::Bytes(_) => TypedWriter::Bytes(BinaryBuilder::with_capacity(
                 capacity,
                 capacity.saturating_mul(VARIABLE_WIDTH_AVG_BYTES),
@@ -357,8 +379,8 @@ impl ColumnWriter {
             }
             DataType::Array(array_type) => {
                 let element_type = array_type.get_element_type();
-                let arrow_element_type = match arrow_type {
-                    ArrowDataType::List(field) => field.data_type(),
+                let element_field = match arrow_type {
+                    ArrowDataType::List(field) => field,
                     _ => {
                         return Err(Error::IllegalArgument {
                             message: format!(
@@ -368,15 +390,16 @@ impl ColumnWriter {
                     }
                 };
                 let element_writer =
-                    ColumnWriter::create(element_type, arrow_element_type, 0, capacity)?;
+                    ColumnWriter::create(element_type, element_field.data_type(), 0, capacity)?;
                 TypedWriter::List {
+                    element_field: element_field.clone(),
                     element_writer: Box::new(element_writer),
                     offsets: vec![0],
                     validity: Vec::with_capacity(capacity),
                 }
             }
             DataType::Map(m) => {
-                let (key_arrow_type, value_arrow_type) = match arrow_type {
+                let (entries_field, fields) = match arrow_type {
                     ArrowDataType::Map(field, _) => match field.data_type() {
                         ArrowDataType::Struct(fields) => {
                             if fields.len() != 2 {
@@ -387,7 +410,7 @@ impl ColumnWriter {
                                     ),
                                 });
                             }
-                            (fields[0].data_type().clone(), fields[1].data_type().clone())
+                            (field, fields)
                         }
                         struct_type => {
                             return Err(Error::IllegalArgument {
@@ -407,10 +430,12 @@ impl ColumnWriter {
                     }
                 };
 
-                let key_writer = ColumnWriter::create(m.key_type(), &key_arrow_type, 0, capacity)?;
+                let key_writer =
+                    ColumnWriter::create(m.key_type(), fields[0].data_type(), 0, capacity)?;
                 let value_writer =
-                    ColumnWriter::create(m.value_type(), &value_arrow_type, 1, capacity)?;
+                    ColumnWriter::create(m.value_type(), fields[1].data_type(), 1, capacity)?;
                 TypedWriter::Map {
+                    entries_field: entries_field.clone(),
                     key_writer: Box::new(key_writer),
                     value_writer: Box::new(value_writer),
                     key_type: m.key_type().clone(),
@@ -484,25 +509,39 @@ impl ColumnWriter {
     /// Finish the builder, producing the final Arrow array.
     pub fn finish(&mut self) -> ArrayRef {
         match &mut self.inner {
+            TypedWriter::Variant {
+                fields,
+                metadata,
+                value,
+                validity,
+            } => {
+                let children = vec![ArrayBuilder::finish(metadata), ArrayBuilder::finish(value)];
+                finish_struct_array(fields.clone(), children, &std::mem::take(validity))
+            }
             TypedWriter::List {
+                element_field,
                 element_writer,
                 offsets,
                 validity,
             } => {
-                let item_nullable = element_writer.nullable;
                 let values = element_writer.finish();
                 let taken_offsets = std::mem::replace(offsets, vec![0]);
                 let taken_validity = std::mem::take(validity);
-                finish_list_array(values, item_nullable, &taken_offsets, &taken_validity)
+                finish_list_array(
+                    values,
+                    element_field.clone(),
+                    &taken_offsets,
+                    &taken_validity,
+                )
             }
             TypedWriter::Map {
+                entries_field,
                 key_writer,
                 value_writer,
                 offsets,
                 validity,
                 ..
             } => {
-                let value_nullable = value_writer.nullable;
                 let keys = key_writer.finish();
                 let values = value_writer.finish();
                 let taken_offsets = std::mem::replace(offsets, vec![0]);
@@ -510,7 +549,7 @@ impl ColumnWriter {
                 finish_map_array(
                     keys,
                     values,
-                    value_nullable,
+                    entries_field.clone(),
                     &taken_offsets,
                     &taken_validity,
                 )
@@ -590,6 +629,16 @@ impl ColumnWriter {
             TypedWriter::Char { builder: b, .. } => var_width_size!(b),
             TypedWriter::String(b) => var_width_size!(b),
             TypedWriter::Bytes(b) => var_width_size!(b),
+            TypedWriter::Variant {
+                metadata,
+                value,
+                validity,
+                ..
+            } => {
+                var_width_size!(metadata)
+                    + var_width_size!(value)
+                    + round_up_to_8(validity.len().div_ceil(8))
+            }
             TypedWriter::Binary { builder: b, .. } => {
                 validity_size(b.validity_slice()) + round_up_to_8(b.values_slice().len())
             }
@@ -597,6 +646,7 @@ impl ColumnWriter {
                 element_writer,
                 offsets,
                 validity,
+                ..
             } => {
                 let validity_bytes = round_up_to_8(validity.len().div_ceil(8));
                 let offsets_bytes = round_up_to_8(offsets.len() * std::mem::size_of::<i32>());
@@ -630,6 +680,16 @@ impl ColumnWriter {
 
     fn append_null(&mut self) {
         match &mut self.inner {
+            TypedWriter::Variant {
+                metadata,
+                value,
+                validity,
+                ..
+            } => {
+                metadata.append_null();
+                value.append_null();
+                validity.push(false);
+            }
             TypedWriter::List {
                 offsets, validity, ..
             }
@@ -699,6 +759,18 @@ impl ColumnWriter {
             TypedWriter::Bytes(b) => {
                 let v = row.get_bytes(pos)?;
                 b.append_value(v);
+                Ok(())
+            }
+            TypedWriter::Variant {
+                metadata,
+                value,
+                validity,
+                ..
+            } => {
+                let v = row.get_variant(pos)?;
+                metadata.append_value(v.metadata);
+                value.append_value(v.value);
+                validity.push(true);
                 Ok(())
             }
             TypedWriter::Binary { len, builder } => {
@@ -837,6 +909,7 @@ impl ColumnWriter {
                 element_writer,
                 offsets,
                 validity,
+                ..
             } => {
                 let array_view = row.get_array(pos)?;
                 let size = array_view.size();
@@ -885,14 +958,8 @@ impl ColumnWriter {
     }
 }
 
-fn write_map_into(
-    map: MapView<'_>,
-    key_writer: &mut ColumnWriter,
-    value_writer: &mut ColumnWriter,
-    offsets: &mut Vec<i32>,
-) -> Result<()> {
-    let size = map.size();
-    let (key_view, value_view) = match map {
+fn map_arrays(map: MapView<'_>) -> (ArrayView<'_>, ArrayView<'_>) {
+    match map {
         MapView::Binary(m) => (
             ArrayView::Binary(m.key_array().clone()),
             ArrayView::Binary(m.value_array().clone()),
@@ -901,7 +968,17 @@ fn write_map_into(
             ArrayView::Columnar(*cm.keys_slice()),
             ArrayView::Columnar(*cm.values_slice()),
         ),
-    };
+    }
+}
+
+fn write_map_into(
+    map: MapView<'_>,
+    key_writer: &mut ColumnWriter,
+    value_writer: &mut ColumnWriter,
+    offsets: &mut Vec<i32>,
+) -> Result<()> {
+    let size = map.size();
+    let (key_view, value_view) = map_arrays(map);
     for i in 0..size {
         write_array_element_into_column(key_writer, &key_view, i)?;
         write_array_element_into_column(value_writer, &value_view, i)?;
@@ -966,6 +1043,7 @@ fn write_array_element_into_column(
             value_type,
             offsets,
             validity,
+            ..
         } => {
             if array.is_null_at(index)? {
                 validity.push(false);
@@ -1006,26 +1084,19 @@ fn finish_struct_array(
 
 fn finish_list_array(
     values: ArrayRef,
-    item_nullable: bool,
+    element_field: FieldRef,
     offsets: &[i32],
     validity: &[bool],
 ) -> ArrayRef {
     use arrow::array::ListArray;
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-    use arrow::datatypes::{Field, FieldRef};
     use std::sync::Arc;
 
     let offsets_buffer = OffsetBuffer::new(ScalarBuffer::from(offsets.to_vec()));
     let null_buffer = NullBuffer::from(validity.to_vec());
-    let field = Arc::new(Field::new(
-        "item",
-        values.data_type().clone(),
-        item_nullable,
-    ));
-    let field_ref: FieldRef = field;
 
     Arc::new(ListArray::new(
-        field_ref,
+        element_field,
         offsets_buffer,
         values,
         Some(null_buffer),
@@ -1035,32 +1106,21 @@ fn finish_list_array(
 fn finish_map_array(
     keys: ArrayRef,
     values: ArrayRef,
-    value_nullable: bool,
+    entries_field: FieldRef,
     offsets: &[i32],
     validity: &[bool],
 ) -> ArrayRef {
-    use arrow::array::{Array, MapArray, StructArray};
+    use arrow::array::{MapArray, StructArray};
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-    use arrow::datatypes::Field;
     use std::sync::Arc;
 
     let offsets_buffer = OffsetBuffer::new(ScalarBuffer::from(offsets.to_vec()));
     let null_buffer = NullBuffer::from(validity.to_vec());
 
-    let key_field = Arc::new(Field::new("key", keys.data_type().clone(), false));
-    let value_field = Arc::new(Field::new(
-        "value",
-        values.data_type().clone(),
-        value_nullable,
-    ));
-
-    let struct_array = StructArray::from(vec![(key_field, keys), (value_field, values)]);
-
-    let entries_field = Arc::new(Field::new(
-        "entries",
-        struct_array.data_type().clone(),
-        false,
-    ));
+    let ArrowDataType::Struct(fields) = entries_field.data_type() else {
+        unreachable!("map entries validated at writer creation")
+    };
+    let struct_array = StructArray::new(fields.clone(), vec![keys, values], None);
 
     Arc::new(MapArray::new(
         entries_field,
@@ -1350,6 +1410,21 @@ mod tests {
             !list_field.is_nullable(),
             "Arrow field inside the list should be non-nullable"
         );
+    }
+
+    #[test]
+    fn map_and_array_writers_preserve_variant_extension_fields() -> Result<()> {
+        let variant = DataTypes::variant();
+        let array = DataTypes::array(variant.clone());
+        let mut values = FlussArrayWriter::new(1, &variant);
+        let value = crate::row::Variant::new(&[17, 0, 0], &[12, 42])?;
+        values.write_binary_bytes(0, &value.to_bytes()?);
+        let mut map = FlussMapWriter::new(1, &variant, &array);
+        map.write_entry(value.into(), Datum::Array(values.complete()?))?;
+        let ty = DataTypes::map(variant, array);
+        let result = write_one(&ty, Datum::Map(map.complete()?));
+        assert_eq!(result.data_type(), &to_arrow_type(&ty)?);
+        Ok(())
     }
 
     #[test]

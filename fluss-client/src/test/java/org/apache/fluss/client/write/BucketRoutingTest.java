@@ -30,6 +30,8 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -321,7 +323,7 @@ class BucketRoutingTest {
         RecordAccumulator accumulator =
                 new RecordAccumulator(
                         configuration(ConfigOptions.NoKeyAssigner.STICKY, 64 * 1024),
-                        new IdempotenceManager(false, 5, null, null),
+                        new IdempotenceManager(false, 5, null, null, false),
                         TestingWriterMetricGroup.newInstance(),
                         SystemClock.getInstance(),
                         (tableInfo, path) -> bucketAssigner);
@@ -412,6 +414,75 @@ class BucketRoutingTest {
                     .isInstanceOf(BucketRescaleException.class);
             assertThat(other).isNotDone();
             assertThat(accumulator.hasIncomplete()).isTrue();
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAbortsBatchesRoutedToBucketsMissingFromLatestMetadata(boolean tableRecreated)
+            throws Exception {
+        // Metadata briefly reports 10 buckets, e.g. the layout of a dropped table re-created
+        // under the same path, before refreshed metadata shows the actual single bucket.
+        TableInfo table = tableInfo(1, false, false);
+        // The coordinator reports a new table id if the table was dropped and re-created.
+        long currentTableId = tableRecreated ? table.getTableId() + 1 : table.getTableId();
+        // Round-robin spreads the records over all 10 buckets.
+        RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.ROUND_ROBIN);
+        try {
+            List<CompletableFuture<Exception>> futures = new ArrayList<>();
+            for (int key = 0; key < 10; key++) {
+                CompletableFuture<Exception> future = new CompletableFuture<>();
+                futures.add(future);
+                accumulator.append(
+                        record(table, WriteFormat.INDEXED_LOG, key, 1),
+                        (bucket, offset, error) -> future.complete(error),
+                        cluster(10, true));
+            }
+            for (int bucket = 0; bucket < 10; bucket++) {
+                assertThat(accumulator.getReadyDeque(PATH, bucket)).hasSize(1);
+            }
+
+            // The cached layout alone does not fail the batches, as it can be stale.
+            RecordAccumulator.ReadyCheckResult result = accumulator.ready(cluster(1, true));
+            assertThat(result.unknownLeaderTables).isEmpty();
+            assertThat(result.bucketLayoutCheckTables).containsExactly(PATH);
+            assertThat(futures).noneMatch(CompletableFuture::isDone);
+            // A count that covers the queued buckets keeps them waiting for their leaders.
+            assertThat(accumulator.abortBatchesBeyondBucketCount(PATH, currentTableId, 10))
+                    .isFalse();
+            assertThat(futures).noneMatch(CompletableFuture::isDone);
+
+            // Once the coordinator confirms a single bucket, every batch routed with the old
+            // count fails instead of waiting for a leader that will never be found.
+            assertThat(accumulator.abortBatchesBeyondBucketCount(PATH, currentTableId, 1)).isTrue();
+            for (CompletableFuture<Exception> future : futures) {
+                if (tableRecreated) {
+                    // The same failure as for the table's batches that reach the drain path, as
+                    // retrying with the same writer would still target the old table id.
+                    assertThat(future.getNow(null))
+                            .isInstanceOf(TableNotExistException.class)
+                            .hasMessageContaining("dropped and re-created")
+                            .hasMessageContaining("recreate the writer");
+                } else {
+                    assertThat(future.getNow(null))
+                            .isInstanceOf(InvalidBucketRoutingException.class)
+                            .hasMessageContaining("from 10 to 1");
+                }
+            }
+            assertThat(accumulator.hasIncomplete()).isFalse();
+
+            // The same accumulator routes new records with the current count.
+            accumulator.append(
+                    record(table, WriteFormat.INDEXED_LOG, 0, 1),
+                    (bucket, offset, error) -> {},
+                    cluster(1, true));
+            assertThat(accumulator.getReadyDeque(PATH, 0)).hasSize(1);
+            assertThat(accumulator.getReadyDeque(PATH, 0).peekFirst().getBucketCount())
+                    .isEqualTo(1);
         } finally {
             accumulator.close();
             accumulator.abortAllBatches(new RuntimeException("test cleanup"));
@@ -629,6 +700,96 @@ class BucketRoutingTest {
     }
 
     @ParameterizedTest
+    @EnumSource(ConfigOptions.NoKeyAssigner.class)
+    void testExplicitBucketSurvivesBatchRolloverAndReenqueue(ConfigOptions.NoKeyAssigner strategy)
+            throws Exception {
+        TableInfo table = tableInfo(2, false, false);
+        RecordAccumulator accumulator = accumulator(strategy);
+        Cluster resolved = cluster(2, true);
+        try {
+            accumulator.append(
+                    record(table, WriteFormat.COMPACTED_LOG, 0, 1).withBucket(1),
+                    (bucket, offset, error) -> {},
+                    resolved);
+            Deque<WriteBatch> selected = accumulator.getDequeOrThrow(PATH, 1);
+            assertThat(selected).hasSize(1);
+            WriteBatch first = selected.getFirst();
+            first.close();
+
+            ReadyWriteBatch drained =
+                    accumulator
+                            .drain(resolved, Collections.singleton(1), Integer.MAX_VALUE)
+                            .get(1)
+                            .get(0);
+            assertThat(drained.writeBatch()).isSameAs(first);
+            assertThat(drained.tableBucket().getBucket()).isEqualTo(1);
+            assertThat(accumulator.reEnqueue(drained)).isTrue();
+
+            accumulator.append(
+                    record(table, WriteFormat.COMPACTED_LOG, 0, 2).withBucket(1),
+                    (bucket, offset, error) -> {},
+                    resolved);
+            assertThat(selected).hasSize(2);
+            assertThat(selected).allSatisfy(batch -> assertThat(batch.bucketId()).isEqualTo(1));
+            assertThat(accumulator.getDequeOrThrow(PATH, 0)).isNull();
+            for (WriteBatch batch : selected) {
+                batch.close();
+                assertThat(readRows(batch, table, WriteFormat.COMPACTED_LOG))
+                        .extracting(row -> row.getInt(1))
+                        .containsExactly(batch == first ? 1 : 2);
+            }
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
+    @Test
+    void testExplicitBucketRejectsInvalidRouting() throws Exception {
+        TableInfo noKeyTable = tableInfo(2, false, false);
+        TableInfo keyedTable = tableInfo(2, true, false);
+        RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.STICKY);
+        RecordAccumulator keyedAccumulator = accumulator(ConfigOptions.NoKeyAssigner.STICKY);
+        Cluster resolved = cluster(2, true);
+        try {
+            assertThatThrownBy(
+                            () ->
+                                    accumulator.append(
+                                            record(noKeyTable, WriteFormat.COMPACTED_LOG, 0, 1)
+                                                    .withBucket(-1),
+                                            (bucket, offset, error) -> {},
+                                            resolved))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    accumulator.append(
+                                            record(noKeyTable, WriteFormat.COMPACTED_LOG, 0, 1)
+                                                    .withBucket(2),
+                                            (bucket, offset, error) -> {},
+                                            resolved))
+                    .isInstanceOf(IllegalArgumentException.class);
+            int assigned = new HashBucketAssigner().assignBucket(new byte[] {0}, 2);
+            assertThatThrownBy(
+                            () ->
+                                    keyedAccumulator.append(
+                                            record(keyedTable, WriteFormat.COMPACTED_LOG, 0, 1)
+                                                    .withBucket(1 - assigned),
+                                            (bucket, offset, error) -> {},
+                                            resolved))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(accumulator.hasUnDrained()).isFalse();
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+            keyedAccumulator.close();
+            keyedAccumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            keyedAccumulator.destroyResources();
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {1, 4})
     void testResolveWhileAppendWaitsForExhaustedBuffer(int newCount) throws Exception {
         TestingWriterMetricGroup metrics = TestingWriterMetricGroup.newInstance();
@@ -727,7 +888,7 @@ class BucketRoutingTest {
         RecordAccumulator accumulator =
                 new RecordAccumulator(
                         configuration(ConfigOptions.NoKeyAssigner.STICKY, 64 * 1024),
-                        new IdempotenceManager(false, 5, null, null),
+                        new IdempotenceManager(false, 5, null, null, false),
                         TestingWriterMetricGroup.newInstance(),
                         SystemClock.getInstance(),
                         (table, path) -> assigner);
@@ -1111,7 +1272,7 @@ class BucketRoutingTest {
             Clock clock) {
         return new RecordAccumulator(
                 configuration(strategy, memorySize),
-                new IdempotenceManager(false, 5, null, null),
+                new IdempotenceManager(false, 5, null, null, false),
                 metrics,
                 clock);
     }

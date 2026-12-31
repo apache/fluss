@@ -837,6 +837,7 @@ public class KafkaMetadataHandlerTest {
             requestBuffer.release();
         }
         handler.processRequest(request);
+        request.releaseBuffer();
         ByteBuf responseBuffer = request.responseBuffer();
         try {
             return (MetadataResponse)

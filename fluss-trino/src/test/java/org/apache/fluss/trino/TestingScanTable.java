@@ -24,10 +24,12 @@ import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.client.table.writer.Append;
+import org.apache.fluss.client.table.writer.BulkLoad;
 import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import java.io.IOException;
 import java.util.List;
@@ -47,16 +49,19 @@ class TestingScanTable implements Table {
 
     @Override
     public Scan newScan() {
-        Scan scan = delegate.newScan();
+        return wrap(delegate.newScan());
+    }
+
+    private Scan wrap(Scan scan) {
         return new Scan() {
             @Override
             public Scan project(int[] columns) {
-                return scan.project(columns);
+                return wrap(TestingScanTable.this.project(scan, columns));
             }
 
             @Override
             public Scan project(List<String> columns) {
-                return scan.project(columns);
+                return wrap(scan.project(columns));
             }
 
             @Override
@@ -66,12 +71,17 @@ class TestingScanTable implements Table {
 
             @Override
             public Scan filter(Predicate predicate) {
-                return scan.filter(predicate);
+                return wrap(TestingScanTable.this.filter(scan, predicate));
             }
 
             @Override
             public LogScanner createLogScanner() {
                 return TestingScanTable.this.createLogScanner(scan);
+            }
+
+            @Override
+            public LogScanner createLogScanner(ReadMode readMode) {
+                return createLogScanner();
             }
 
             @Override
@@ -96,6 +106,14 @@ class TestingScanTable implements Table {
         };
     }
 
+    Scan filter(Scan scan, Predicate predicate) {
+        return scan.filter(predicate);
+    }
+
+    Scan project(Scan scan, int[] columns) {
+        return scan.project(columns);
+    }
+
     BatchScanner createBatchScanner(Scan scan, TableBucket bucket) {
         return scan.createBatchScanner(bucket);
     }
@@ -117,6 +135,11 @@ class TestingScanTable implements Table {
     @Override
     public Upsert newUpsert() {
         return delegate.newUpsert();
+    }
+
+    @Override
+    public BulkLoad newBulkLoad() {
+        return delegate.newBulkLoad();
     }
 
     @Override

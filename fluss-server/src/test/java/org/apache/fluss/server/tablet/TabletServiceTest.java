@@ -23,6 +23,7 @@ import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.KvFormat;
@@ -35,9 +36,12 @@ import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetRequest;
+import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
@@ -46,6 +50,8 @@ import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
+import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -64,6 +70,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetAddress;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -71,6 +78,9 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -157,9 +167,17 @@ class TabletServiceTest extends ReplicaTestBase {
         long initialLogEnd = replica.getLogTablet().localLogEndOffset();
         // Report the follower as caught up, then withhold fetches to delay acknowledgements.
         // The test clock does not advance, so the follower remains in the ISR.
-        FetchParams followerFetch = new FetchParams(TABLET_SERVER_ID + 1, Integer.MAX_VALUE);
+        FetchParams followerFetch =
+                new FetchParamsBuilder(TABLET_SERVER_ID + 1, Integer.MAX_VALUE).build();
         followerFetch.setCurrentFetch(
-                OFFSETS_TABLE_ID, initialLogEnd, Integer.MAX_VALUE, null, null, null, null);
+                OFFSETS_TABLE_ID,
+                initialLogEnd,
+                Integer.MAX_VALUE,
+                null,
+                null,
+                null,
+                null,
+                Collections.emptyMap());
         replica.fetchRecords(followerFetch);
 
         CompletableFuture<CommitConsumerOffsetsResponse> first =
@@ -184,7 +202,8 @@ class TabletServiceTest extends ReplicaTestBase {
                 null,
                 null,
                 null,
-                null);
+                null,
+                Collections.emptyMap());
         replica.fetchRecords(followerFetch);
         assertCommitResult(first, Errors.NONE);
         assertCommitResult(second, Errors.NONE);
@@ -231,6 +250,63 @@ class TabletServiceTest extends ReplicaTestBase {
         assertThatThrownBy(() -> service.getConsumerOffsets(request))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessageContaining("all_offsets");
+    }
+
+    @Test
+    void testGetAndDeleteConsumerOffsetsRejectReservedPartitionIdWithoutDeletingOffset()
+            throws Exception {
+        registerOffsetsTable();
+        TabletService service = createInitializedService();
+        assertCommitResult(
+                service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 10L)), Errors.NONE);
+
+        GetConsumerOffsetsRequest getRequest = new GetConsumerOffsetsRequest().setGroupId(GROUP_ID);
+        getRequest
+                .addTable()
+                .setTableId(SOURCE_BUCKET.getTableId())
+                .addBucket()
+                .setBucketId(SOURCE_BUCKET.getBucket());
+        assertThat(service.getConsumerOffsets(getRequest))
+                .succeedsWithin(WAIT_TIMEOUT)
+                .satisfies(
+                        response ->
+                                assertThat(response.getTableAt(0).getBucketAt(0).getOffset())
+                                        .isEqualTo(10L));
+
+        getRequest.getTableAt(0).getBucketAt(0).setPartitionId(-1L);
+        assertThatThrownBy(() -> service.getConsumerOffsets(getRequest))
+                .isInstanceOf(InvalidPartitionException.class)
+                .hasMessageContaining("partition_id=-1");
+
+        DeleteConsumerOffsetsRequest deleteRequest =
+                new DeleteConsumerOffsetsRequest().setGroupId(GROUP_ID);
+        deleteRequest
+                .addTable()
+                .setTableId(SOURCE_BUCKET.getTableId())
+                .addBucket()
+                .setBucketId(SOURCE_BUCKET.getBucket())
+                .setPartitionId(-1L);
+        assertThatThrownBy(() -> service.deleteConsumerOffsets(deleteRequest))
+                .isInstanceOf(InvalidPartitionException.class)
+                .hasMessageContaining("partition_id=-1");
+        assertStoredOffset(GROUP_ID, 10L);
+    }
+
+    @Test
+    void testNegativeCommitDoesNotReplaceStoredOffset() throws Exception {
+        registerOffsetsTable();
+        TabletService service = createInitializedService();
+        assertCommitResult(
+                service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 42L)), Errors.NONE);
+
+        assertThatThrownBy(() -> service.commitConsumerOffsets(newCommitRequest(GROUP_ID, -1L)))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("offset");
+        assertStoredOffset(GROUP_ID, 42L);
+
+        assertCommitResult(
+                service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 0L)), Errors.NONE);
+        assertStoredOffset(GROUP_ID, 0L);
     }
 
     @Test
@@ -286,6 +362,53 @@ class TabletServiceTest extends ReplicaTestBase {
                 service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 20L));
         assertCommitResult(next, Errors.NONE);
         assertStoredOffset(GROUP_ID, 20L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void testNotifyLakeTableOffsetUpdatesAvailableBucketAndReportsFailures(int livePosition)
+            throws Exception {
+        TabletService service = createService();
+        NotifyLakeTableOffsetRequest request =
+                new NotifyLakeTableOffsetRequest().setCoordinatorEpoch(INITIAL_COORDINATOR_EPOCH);
+        for (int bucketId = 0; bucketId < 3; bucketId++) {
+            request.addNotifyBucketsReq()
+                    .setTableId(DATA1_TABLE_ID)
+                    .setBucketId(bucketId)
+                    .setSnapshotId(2L)
+                    .setLogStartOffset(1L)
+                    .setLogEndOffset(10L)
+                    .setMaxTimestamp(100L);
+        }
+        // Use the decoded order to put the live replica before every failure or between failures.
+        List<TableBucket> missingBuckets =
+                new ArrayList<>(getNotifyLakeTableOffset(request).getLakeBucketOffsets().keySet());
+        TableBucket liveBucket = missingBuckets.remove(livePosition);
+        makeLogTableAsLeader(liveBucket, false);
+
+        CompletableFuture<NotifyLakeTableOffsetResponse> response =
+                service.notifyLakeTableOffset(request);
+        executor.triggerAll();
+
+        assertThat(response).isCompletedExceptionally();
+        assertThatThrownBy(response::join)
+                .cause()
+                .isInstanceOfSatisfying(
+                        UnknownTableOrBucketException.class,
+                        error -> {
+                            assertThat(error)
+                                    .hasMessageContaining(missingBuckets.get(0).toString());
+                            assertThat(error.getSuppressed()).hasSize(1);
+                            assertThat(error.getSuppressed()[0])
+                                    .isInstanceOf(UnknownTableOrBucketException.class)
+                                    .hasMessageContaining(missingBuckets.get(1).toString());
+                        });
+
+        LogTablet logTablet = replicaManager.getReplicaOrException(liveBucket).getLogTablet();
+        assertThat(logTablet.getLakeTableSnapshotId()).isEqualTo(2L);
+        assertThat(logTablet.getLakeLogStartOffset()).isEqualTo(1L);
+        assertThat(logTablet.getLakeLogEndOffset()).isEqualTo(10L);
+        assertThat(logTablet.getLakeMaxTimestamp()).isEqualTo(100L);
     }
 
     private TabletService createInitializedService() throws Exception {

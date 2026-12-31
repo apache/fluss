@@ -16,22 +16,25 @@
 // under the License.
 
 use crate::client::metadata::Metadata;
-use crate::error::{Error, Result};
-use crate::rpc::RpcClient;
+use crate::config::{Config, DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS};
+use crate::error::{Error, FlussError, Result};
 use crate::rpc::message::GetSecurityTokenRequest;
+use crate::rpc::{RpcClient, RpcError};
 use log::{debug, info, warn};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
 
 /// Default renewal time ratio - refresh at 80% of token lifetime
 const DEFAULT_TOKEN_RENEWAL_RATIO: f64 = 0.8;
-/// Default retry backoff when token fetch fails
-const DEFAULT_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+// Leave time for a retry within the initial wait even if the first RPC times out.
+const INITIAL_TOKEN_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CREDENTIALS_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Minimum delay between refreshes
 const MIN_RENEWAL_DELAY: Duration = Duration::from_secs(1);
 /// Maximum delay between refreshes (7 days) - prevents overflow and ensures periodic refresh
@@ -43,6 +46,53 @@ const DEFAULT_NON_EXPIRING_REFRESH_INTERVAL: Duration = Duration::from_secs(7 * 
 /// - `None` = not yet fetched, should wait
 /// - `Some(HashMap)` = fetched (may be empty if no auth needed)
 pub type CredentialsReceiver = watch::Receiver<Option<HashMap<String, String>>>;
+
+#[derive(Clone)]
+pub(crate) struct RemoteStorageCredentials {
+    pub(super) properties: CredentialsReceiver,
+    pub(super) last_error: watch::Receiver<Option<Arc<Error>>>,
+}
+
+impl RemoteStorageCredentials {
+    pub(crate) async fn get(&mut self) -> Result<HashMap<String, String>> {
+        let result = tokio::time::timeout(CREDENTIALS_WAIT_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                result = self.properties.wait_for(Option::is_some) => {
+                    result.map(|props| Ok(props.as_ref().unwrap().clone()))
+                }
+                result = self.last_error.wait_for(|error| {
+                    error.as_ref().is_some_and(|e| !e.is_retriable())
+                }) => {
+                    result.map(|error| {
+                        let error = error.as_ref().unwrap();
+                        Err(match error.as_ref() {
+                            Error::FlussAPIError { api_error } => Error::FlussAPIError {
+                                api_error: api_error.clone(),
+                            },
+                            _ => Error::UnexpectedError {
+                                message: "Failed to obtain remote storage credentials".into(),
+                                source: Some(Box::new(Arc::clone(error))),
+                            },
+                        })
+                    })
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::IoUnexpectedError {
+            message: format!("Timed out after {CREDENTIALS_WAIT_TIMEOUT:?} waiting for remote storage credentials"),
+            source: match self.last_error.borrow().clone() {
+                Some(error) => io::Error::new(io::ErrorKind::TimedOut, error),
+                None => io::Error::from(io::ErrorKind::TimedOut),
+            },
+        })?;
+        result.map_err(|_| Error::UnexpectedError {
+            message: "Remote storage credential manager stopped".into(),
+            source: None,
+        })?
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct Credentials {
@@ -141,28 +191,37 @@ pub struct SecurityTokenManager {
     metadata: Arc<Metadata>,
     token_renewal_ratio: f64,
     renewal_retry_backoff: Duration,
-    /// Watch channel sender for broadcasting token updates
+    credentials: RemoteStorageCredentials,
+    /// Taken on connection close so a queued download cannot restart refresh.
+    refresh: Mutex<Option<RefreshState>>,
+}
+
+struct RefreshState {
     credentials_tx: watch::Sender<Option<HashMap<String, String>>>,
-    /// Watch channel receiver (kept to allow cloning for new subscribers)
-    credentials_rx: watch::Receiver<Option<HashMap<String, String>>>,
-    /// Handle to the background refresh task
-    task_handle: RwLock<Option<JoinHandle<()>>>,
-    /// Sender to signal shutdown
-    shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
+    error_tx: watch::Sender<Option<Arc<Error>>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl SecurityTokenManager {
     pub fn new(rpc_client: Arc<RpcClient>, metadata: Arc<Metadata>) -> Self {
-        let (credentials_tx, credentials_rx) = watch::channel(None);
+        let (credentials_tx, properties) = watch::channel(None);
+        let (error_tx, last_error) = watch::channel(None);
         Self {
             rpc_client,
             metadata,
             token_renewal_ratio: DEFAULT_TOKEN_RENEWAL_RATIO,
-            renewal_retry_backoff: DEFAULT_RENEWAL_RETRY_BACKOFF,
-            credentials_tx,
-            credentials_rx,
-            task_handle: RwLock::new(None),
-            shutdown_tx: RwLock::new(None),
+            renewal_retry_backoff: Duration::from_millis(
+                DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS,
+            ),
+            credentials: RemoteStorageCredentials {
+                properties,
+                last_error,
+            },
+            refresh: Mutex::new(Some(RefreshState {
+                credentials_tx,
+                error_tx,
+                shutdown_tx: None,
+            })),
         }
     }
 
@@ -170,50 +229,82 @@ impl SecurityTokenManager {
     /// Returns a receiver that always contains the latest credentials.
     /// Consumers can call `receiver.borrow()` to get the current value.
     pub fn subscribe(&self) -> CredentialsReceiver {
-        self.credentials_rx.clone()
+        self.credentials.properties.clone()
     }
 
-    /// Start the background token refresh task.
-    /// This should be called once after creating the manager.
+    pub(super) fn with_config(mut self, config: &Config) -> Self {
+        self.renewal_retry_backoff =
+            Duration::from_millis(config.filesystem_security_token_renewal_backoff_ms);
+        self
+    }
+
+    pub(crate) fn subscribe_for_download(&self) -> RemoteStorageCredentials {
+        self.credentials.clone()
+    }
+
+    pub(super) fn credentials_for_download(&self) -> RemoteStorageCredentials {
+        self.start();
+        self.subscribe_for_download()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_credentials_for_test(&self, result: Result<HashMap<String, String>>) {
+        let refresh = self.refresh.lock();
+        let state = refresh.as_ref().unwrap();
+        match result {
+            Ok(properties) => {
+                state.credentials_tx.send_replace(Some(properties));
+            }
+            Err(error) => {
+                state.error_tx.send_replace(Some(Arc::new(error)));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_started(&self) -> bool {
+        self.refresh
+            .lock()
+            .as_ref()
+            .is_some_and(|state| state.shutdown_tx.is_some())
+    }
+
+    /// Start the background token refresh task if it has not already started.
     pub fn start(&self) {
-        if self.task_handle.read().is_some() {
-            warn!("SecurityTokenManager is already started");
+        let mut refresh = self.refresh.lock();
+        let Some(state) = refresh.as_mut() else {
+            return;
+        };
+        if state.shutdown_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return;
         }
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        *self.shutdown_tx.write() = Some(shutdown_tx);
-
-        let rpc_client = Arc::clone(&self.rpc_client);
-        let metadata = Arc::clone(&self.metadata);
-        let token_renewal_ratio = self.token_renewal_ratio;
-        let renewal_retry_backoff = self.renewal_retry_backoff;
-        let credentials_tx = self.credentials_tx.clone();
-
-        let handle = tokio::spawn(async move {
-            Self::token_refresh_loop(
-                rpc_client,
-                metadata,
-                token_renewal_ratio,
-                renewal_retry_backoff,
-                credentials_tx,
-                shutdown_rx,
-            )
-            .await;
-        });
-
-        *self.task_handle.write() = Some(handle);
+        tokio::spawn(Self::token_refresh_loop(
+            Arc::clone(&self.rpc_client),
+            Arc::clone(&self.metadata),
+            self.token_renewal_ratio,
+            self.renewal_retry_backoff,
+            state.credentials_tx.clone(),
+            state.error_tx.clone(),
+            shutdown_rx,
+        ));
+        state.shutdown_tx = Some(shutdown_tx);
+        drop(refresh);
         info!("SecurityTokenManager started");
     }
 
-    /// Stop the background token refresh task.
+    /// Stop the background task until the next call to `start`.
     pub fn stop(&self) {
-        if let Some(tx) = self.shutdown_tx.write().take() {
-            let _ = tx.send(());
+        if let Some(state) = self.refresh.lock().as_mut() {
+            state.shutdown_tx.take();
         }
-        // Take and drop the task handle so the task can finish gracefully
-        let _ = self.task_handle.write().take();
-        info!("SecurityTokenManager stopped");
+    }
+
+    /// Dropping the shutdown sender stops the task. Dropping the watch senders
+    /// also wakes downloads still waiting for their first token.
+    pub(super) fn close(&self) {
+        self.refresh.lock().take();
     }
 
     /// Background task that periodically refreshes tokens.
@@ -223,13 +314,23 @@ impl SecurityTokenManager {
         token_renewal_ratio: f64,
         renewal_retry_backoff: Duration,
         credentials_tx: watch::Sender<Option<HashMap<String, String>>>,
+        last_error: watch::Sender<Option<Arc<Error>>>,
         mut shutdown_rx: oneshot::Receiver<()>,
     ) {
         info!("Starting token refresh loop");
 
         loop {
-            // Fetch token and send to channel
-            let result = Self::fetch_token(&rpc_client, &metadata).await;
+            let result = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break,
+                result = tokio::time::timeout(TOKEN_REQUEST_TIMEOUT, Self::fetch_token(&rpc_client, &metadata)) => {
+                    result.unwrap_or_else(|_| Err(Error::FlussAPIError {
+                        api_error: FlussError::RequestTimeOut.to_api_error(Some(format!(
+                            "Remote storage token request timed out after {TOKEN_REQUEST_TIMEOUT:?}"
+                        ))),
+                    }))
+                }
+            };
 
             let next_delay = match result {
                 Ok((props, expiration_time)) => {
@@ -237,6 +338,7 @@ impl SecurityTokenManager {
                     if let Err(e) = credentials_tx.send(Some(props)) {
                         debug!("No active subscribers for credentials update: {e:?}");
                     }
+                    last_error.send_replace(None);
 
                     // Calculate next renewal delay based on expiration time
                     if let Some(exp_time) = expiration_time {
@@ -250,10 +352,17 @@ impl SecurityTokenManager {
                     }
                 }
                 Err(e) => {
-                    warn!(
-                        "Failed to obtain security token: {e:?}, will retry in {renewal_retry_backoff:?}"
-                    );
-                    renewal_retry_backoff
+                    let waiting_for_first_token = credentials_tx.borrow().is_none();
+                    let backoff = if waiting_for_first_token {
+                        renewal_retry_backoff.min(INITIAL_TOKEN_RETRY_BACKOFF)
+                    } else {
+                        renewal_retry_backoff
+                    };
+                    warn!("Failed to obtain security token: {e:?}, will retry in {backoff:?}");
+                    if waiting_for_first_token {
+                        last_error.send_replace(Some(Arc::new(e)));
+                    }
+                    backoff
                 }
             };
 
@@ -279,13 +388,9 @@ impl SecurityTokenManager {
         metadata: &Arc<Metadata>,
     ) -> Result<(HashMap<String, String>, Option<i64>)> {
         let cluster = metadata.get_cluster();
-        let server_node =
-            cluster
-                .get_one_available_server()
-                .ok_or_else(|| Error::UnexpectedError {
-                    message: "No tablet server available for token refresh".to_string(),
-                    source: None,
-                })?;
+        let server_node = cluster.get_one_available_server().ok_or_else(|| {
+            RpcError::ConnectionError("No tablet server available for token refresh".into())
+        })?;
 
         let conn = rpc_client.get_connection(server_node).await?;
         let request = GetSecurityTokenRequest::new();
@@ -343,15 +448,68 @@ impl SecurityTokenManager {
     }
 }
 
-impl Drop for SecurityTokenManager {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::FlussConnection;
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_connection_wakes_waiting_downloads_and_prevents_restart() {
+        let metadata = Arc::new(Metadata::new_for_test(Arc::default()));
+        let conn = FlussConnection::new_for_test(metadata);
+        let manager = conn.security_token_manager();
+        let mut credentials = manager.credentials_for_download();
+        let mut waiting = std::pin::pin!(credentials.get());
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        conn.close(Duration::from_secs(1)).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("closing the connection should release pending downloads")
+            .unwrap_err();
+        assert!(error.to_string().contains("credential manager stopped"));
+        let mut later = manager.credentials_for_download();
+        assert!(!manager.is_started());
+        assert!(matches!(
+            later.get().await,
+            Err(Error::UnexpectedError { .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credential_wait_reports_the_latest_error_on_timeout() {
+        let (properties_tx, properties) = watch::channel(None);
+        let (error_tx, last_error) = watch::channel(Some(Arc::new(Error::FlussAPIError {
+            api_error: FlussError::SecurityTokenException.to_api_error(None),
+        })));
+        let mut credentials = RemoteStorageCredentials {
+            properties,
+            last_error,
+        };
+        assert_eq!(
+            credentials.get().await.unwrap_err().api_error(),
+            Some(FlussError::SecurityTokenException)
+        );
+
+        error_tx.send_replace(Some(Arc::new(Error::FlussAPIError {
+            api_error: FlussError::NetworkException.to_api_error(None),
+        })));
+        let start = tokio::time::Instant::now();
+        let Error::IoUnexpectedError { source, .. } = credentials.get().await.unwrap_err() else {
+            panic!("expected the wait to time out after a retriable error");
+        };
+        assert_eq!(start.elapsed(), CREDENTIALS_WAIT_TIMEOUT);
+        assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+        let cause = source
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<Arc<Error>>()
+            .unwrap();
+        assert_eq!(cause.api_error(), Some(FlussError::NetworkException));
+
+        properties_tx.send(Some(HashMap::new())).unwrap();
+        assert!(credentials.get().await.unwrap().is_empty());
+    }
 
     #[test]
     fn convert_hadoop_key_to_opendal_maps_known_keys() {

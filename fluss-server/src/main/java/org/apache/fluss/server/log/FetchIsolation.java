@@ -24,7 +24,8 @@ public enum FetchIsolation {
     LOG_END,
     // Indicates that fetching should be up to the high watermark, which is the offset
     // up to which all replicas have caught up.
-    HIGH_WATERMARK;
+    HIGH_WATERMARK,
+    SYNC_INDEX_WATERMARK;
 
     public static FetchIsolation of(boolean isFromFollower) {
         if (isFromFollower) {

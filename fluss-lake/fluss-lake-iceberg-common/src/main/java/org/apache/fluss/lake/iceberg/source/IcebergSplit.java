@@ -18,10 +18,12 @@
 
 package org.apache.fluss.lake.iceberg.source;
 
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.source.LakeSplit;
 
 import org.apache.iceberg.FileScanTask;
 
+import java.util.Collections;
 import java.util.List;
 
 /** Split for Iceberg table. */
@@ -49,8 +51,18 @@ public class IcebergSplit implements LakeSplit {
         return partition;
     }
 
+    @Override
+    public List<String> fileNames() {
+        return Collections.singletonList(getFileName(fileScanTask));
+    }
+
     public FileScanTask fileScanTask() {
         return fileScanTask;
+    }
+
+    /** Returns the name of the data file the task reads, its last path segment. */
+    static String getFileName(FileScanTask fileScanTask) {
+        return new FsPath(fileScanTask.file().location()).getName();
     }
 
     @Override

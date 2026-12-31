@@ -3,15 +3,24 @@ sidebar_position: 6
 ---
 # Partitioned Tables
 
-Partitioned tables distribute data across partitions based on partition column values, enabling efficient data organization and querying. Both log tables and primary key tables support partitioning.
+Log tables and primary key tables both support partitioning. The examples use
+`conn` and `admin` from the [quickstart](./index.md) and the following imports:
+
+```rust
+use fluss::client::EARLIEST_OFFSET;
+use fluss::metadata::{
+    DataTypes, KvFormat, LogFormat, PartitionSpec, Schema, TableDescriptor, TablePath,
+};
+use fluss::row::{DataGetters, GenericRow};
+use std::collections::HashMap;
+use std::time::Duration;
+```
 
 ## Partitioned Log Tables
 
 ### Creating a Partitioned Log Table
 
 ```rust
-use fluss::metadata::{DataTypes, LogFormat, Schema, TableDescriptor, TablePath};
-
 let table_descriptor = TableDescriptor::builder()
     .schema(
         Schema::builder()
@@ -42,9 +51,6 @@ Unlike the Java client, this client doesn't support [historical partition access
 :::
 
 ```rust
-use fluss::metadata::PartitionSpec;
-use std::collections::HashMap;
-
 let table = conn.get_table(&table_path).await?;
 
 // Optional: a write creates a missing partition by default
@@ -72,46 +78,42 @@ A partition keeps the bucket count it was created with, so a change to `bucket.n
 Read each partition's count from its `PartitionInfo`.
 
 ```rust
-use std::time::Duration;
-
 let table = conn.get_table(&table_path).await?;
-let admin = conn.get_admin()?;
 let partitions = admin.list_partition_infos(&table_path).await?;
 
-let log_scanner = table.new_scan().create_log_scanner()?;
-
-// Subscribe to each partition's buckets
-for partition_info in &partitions {
-    let partition_id = partition_info.get_partition_id();
-    let num_buckets = partition_info.get_bucket_count();
-    for bucket_id in 0..num_buckets {
-        log_scanner.subscribe_partition(partition_id, bucket_id, 0).await?;
+let mut starts = HashMap::new();
+for partition in &partitions {
+    for bucket_id in 0..partition.get_bucket_count() {
+        let key = (partition.get_partition_id(), bucket_id);
+        starts.insert(key, EARLIEST_OFFSET);
     }
 }
 
-let records = log_scanner.poll(Duration::from_secs(10)).await?;
-for record in records {
-    println!("Record: {:?}", record.row());
+if !starts.is_empty() {
+    let log_scanner = table.new_scan().create_log_scanner()?;
+    log_scanner.subscribe_partition_buckets(&starts).await?;
+    let records = log_scanner.poll(Duration::from_secs(10)).await?;
+    for record in records {
+        println!("event_id={}, offset={}", record.row().get_int(0)?, record.offset());
+    }
 }
 ```
 
-Subscribe to multiple partition-buckets at once:
+To read just one bucket, choose a pair from `starts` and use a fresh scanner:
 
 ```rust
-use std::collections::HashMap;
-
-let mut partition_bucket_offsets = HashMap::new();
-partition_bucket_offsets.insert((partition_id, 0), 0i64);
-partition_bucket_offsets.insert((partition_id, 1), 0i64);
-log_scanner.subscribe_partition_buckets(&partition_bucket_offsets).await?;
+if let Some((&(partition_id, bucket_id), &offset)) = starts.iter().next() {
+    let log_scanner = table.new_scan().create_log_scanner()?;
+    log_scanner.subscribe_partition(partition_id, bucket_id, offset).await?;
+    let records = log_scanner.poll(Duration::from_secs(10)).await?;
+    println!("Records read: {}", records.count());
+    log_scanner.unsubscribe_partition(partition_id, bucket_id).await?;
+}
 ```
 
 ### Managing Partitions
 
 ```rust
-use fluss::metadata::PartitionSpec;
-use std::collections::HashMap;
-
 // Create a partition
 let mut partition_values = HashMap::new();
 partition_values.insert("dt", "2024-01-15");
@@ -136,6 +138,7 @@ let partial_spec = PartitionSpec::new(partial_values);
 let filtered = admin.list_partition_infos_with_spec(
     &table_path, Some(&partial_spec),
 ).await?;
+println!("Matching partitions: {}", filtered.len());
 
 // Drop a partition
 admin.drop_partition(&table_path, &spec, true).await?;
@@ -148,8 +151,6 @@ Partitioned KV tables combine partitioning with primary key operations. Partitio
 ### Creating a Partitioned Primary Key Table
 
 ```rust
-use fluss::metadata::{DataTypes, KvFormat, Schema, TableDescriptor, TablePath};
-
 let table_descriptor = TableDescriptor::builder()
     .schema(
         Schema::builder()
@@ -173,9 +174,6 @@ admin.create_table(&table_path, &table_descriptor, true).await?;
 As with log tables, an upsert to a partition that doesn't exist creates it by default.
 
 ```rust
-use fluss::metadata::PartitionSpec;
-use std::collections::HashMap;
-
 let table = conn.get_table(&table_path).await?;
 
 // Optional: an upsert creates a missing partition by default
@@ -226,4 +224,4 @@ if let Some(row) = result.get_single_row()? {
 
 See [Prefix Lookup — Partitioned Table](./prefix-lookup.md#partitioned-table) for details and a full runnable example.
 
-> **Note:** Scanning partitioned primary key tables is not supported. Use lookup operations instead.
+For changes rather than the current row, use a [record-mode changelog scanner](./primary-key-tables.md#subscribing-to-the-changelog-cdc) with [partition subscriptions](#reading-from-partitioned-log-tables).

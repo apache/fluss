@@ -17,14 +17,21 @@
 
 package org.apache.fluss.server.kv.rocksdb;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LookupLimitExceededException;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.util.TestHistogram;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.server.kv.KvCloseMode;
+import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
@@ -34,13 +41,18 @@ import io.github.fluss_contrib.rocksdb.RocksDBException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
+import static org.apache.fluss.server.testutils.KvTestUtils.readPrefix;
+import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -49,6 +61,60 @@ import static org.mockito.Mockito.spy;
 
 /** Test for {@link org.apache.fluss.server.kv.rocksdb.RocksDBKv}. */
 class RocksDBKvTest {
+
+    @Test
+    void testBoundedPrefixLookup(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            kv.put(new byte[] {1, 0}, new byte[] {10});
+            kv.put(new byte[] {1, 1}, new byte[] {11});
+            kv.put(new byte[] {2, 0}, new byte[] {20});
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
+                assertThat(readPrefix(view, new byte[] {3}, 1)).isEmpty();
+                assertThatThrownBy(() -> readPrefix(view, new byte[] {3}, -1))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
+                assertThat(readPrefix(view, new byte[] {1}, 2))
+                        .containsExactly(new byte[] {10}, new byte[] {11});
+                assertThatThrownBy(() -> readPrefix(view, new byte[] {1}, 1))
+                        .isInstanceOf(LookupLimitExceededException.class);
+            }
+            assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+            kv.put(new byte[] {1, 2}, new byte[] {12});
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
+                assertThat(readPrefix(view, new byte[] {1}, 0))
+                        .containsExactly(new byte[] {10}, new byte[] {11}, new byte[] {12});
+            }
+        }
+    }
+
+    @Test
+    void testPrefixLookupCountsOnlyAcceptedValues(@TempDir Path tempDir) throws Exception {
+        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            kv.put(new byte[] {1, 0}, new byte[] {0});
+            kv.put(new byte[] {1, 1}, new byte[] {1});
+            kv.put(new byte[] {1, 2}, new byte[] {2});
+            kv.put(new byte[] {1, 3}, new byte[] {0});
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
+                assertThat(collectVisiblePrefix(view, 2))
+                        .containsExactly(new byte[] {1}, new byte[] {2});
+                assertThatThrownBy(() -> collectVisiblePrefix(view, 1))
+                        .isInstanceOf(LookupLimitExceededException.class);
+            }
+        }
+    }
+
+    private static List<byte[]> collectVisiblePrefix(RocksDBKv.ReadView view, int maxCandidates)
+            throws IOException {
+        List<byte[]> values = new ArrayList<>();
+        view.forEachPrefix(
+                new byte[] {1},
+                maxCandidates,
+                value -> value[0] != 0,
+                (key, value) -> values.add(value));
+        return values;
+    }
 
     @Test
     void testRocksDbKv(@TempDir Path tempDir) throws Exception {
@@ -72,7 +138,8 @@ class RocksDBKvTest {
             byte[] val2 = new byte[] {1, 2, 3};
             rocksDBKv.put(key2, val2);
 
-            assertThat(rocksDBKv.multiGet(Arrays.asList(key, key2))).containsExactly(null, val2);
+            assertThat(readRawValues(rocksDBKv, Arrays.asList(key, key2)))
+                    .containsExactly(null, val2);
         }
     }
 
@@ -138,8 +205,8 @@ class RocksDBKvTest {
                                                                 Arrays.copyOf(key, prefix.length),
                                                                 prefix))
                                 .toArray(byte[][]::new);
-                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefix, 0))
                             .as("prefix %s (flushed=%s)", Arrays.toString(prefix), flush)
                             .containsExactly(expected);
                 }
@@ -147,10 +214,18 @@ class RocksDBKvTest {
         }
     }
 
-    @Test
-    void testPrefixLookupWithEncodedKeysAndMixedSstAndMemtable(@TempDir Path tempDir)
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void testPrefixLookupWithEncodedKeysAndMixedSstAndMemtable(
+            boolean prefixBloomEnabled, boolean partitioned, @TempDir Path tempDir)
             throws Exception {
-        RowType keyType = RowType.of(DataTypes.STRING(), DataTypes.INT());
+        Schema schema =
+                Schema.newBuilder()
+                        .column("bucket", DataTypes.STRING())
+                        .column("id", DataTypes.INT())
+                        .primaryKey("bucket", "id")
+                        .build();
+        RowType keyType = schema.getRowType();
         CompactedKeyEncoder keyEncoder = new CompactedKeyEncoder(keyType);
         CompactedKeyEncoder prefixEncoder = new CompactedKeyEncoder(keyType, new int[] {0});
         byte[] prefix = prefixEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ab"), 0));
@@ -159,7 +234,32 @@ class RocksDBKvTest {
         byte[] key3 = keyEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ab"), 3));
         byte[] key4 = keyEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ab"), 4));
         byte[] other = keyEncoder.encodeKey(GenericRow.of(BinaryString.fromString("ac"), 1));
-        try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+        TableDescriptor table =
+                TableDescriptor.builder().schema(schema).distributedBy(1, "bucket").build();
+        Configuration config = new Configuration();
+        config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        RocksDBResourceContainer resources =
+                new RocksDBResourceContainer(
+                        config,
+                        tempDir.toFile(),
+                        false,
+                        KvManager.getDefaultRateLimiter(),
+                        null,
+                        null,
+                        prefixBloomEnabled
+                                ? RocksDBPrefixBloomUtils.createPrefixLayout(
+                                        TableInfo.of(
+                                                TablePath.of("db", "table"),
+                                                1L,
+                                                1,
+                                                table,
+                                                "/tmp/fluss",
+                                                0L,
+                                                0L))
+                                : null);
+        ColumnFamilyOptions columnOptions = resources.getColumnOptions();
+        try (RocksDBKv kv =
+                new RocksDBKvBuilder(tempDir.toFile(), resources, columnOptions).build()) {
             kv.put(key1, new byte[] {1});
             kv.put(key2, new byte[] {2});
             kv.put(key3, new byte[] {3});
@@ -169,18 +269,35 @@ class RocksDBKvTest {
                 kv.put(key1, new byte[] {5});
                 kv.delete(key2);
                 kv.put(key4, new byte[] {4});
-                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefix, 3))
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
+                    assertThatThrownBy(() -> readPrefix(view, prefix, 2))
+                            .isInstanceOf(LookupLimitExceededException.class);
+                }
+                assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefix, 0))
+                            .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
+                    List<byte[]> keys = new ArrayList<>();
+                    view.forEachPrefixUpTo(prefix, 4, null, (key, value) -> keys.add(key.get()));
+                    assertThat(keys).containsExactly(key1, key3, key4);
+                }
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    List<byte[]> values = new ArrayList<>();
+                    view.forEachPrefixUpTo(new byte[0], 4, null, (key, value) -> values.add(value));
+                    assertThat(values)
+                            .containsExactly(
+                                    new byte[] {5}, new byte[] {3}, new byte[] {4}, new byte[] {9});
                 }
                 kv.db.flush(options);
-                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefix, 0))
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
                 }
                 kv.db.compactRange();
-                try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                    assertThat(lookup.readAll())
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefix, 0))
                             .containsExactly(new byte[] {5}, new byte[] {3}, new byte[] {4});
                 }
             }
@@ -201,8 +318,7 @@ class RocksDBKvTest {
                 }
             }
             byte[] prefix = {1};
-            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-                prefix[0] = 2;
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
                 assertThat(kv.getResourceGuard().getLeaseCount()).isEqualTo(1);
                 kv.put(new byte[] {1, 0}, new byte[] {12});
                 kv.delete(new byte[] {1, 1});
@@ -212,14 +328,16 @@ class RocksDBKvTest {
                 }
                 kv.db.compactRange();
                 // Seek has not run yet: the view must date from opening, not the first seek.
-                assertThat(lookup.readAll()).containsExactly(new byte[] {10}, new byte[] {11});
+                assertThat(readPrefix(view, prefix, 0))
+                        .containsExactly(new byte[] {10}, new byte[] {11});
             }
             assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
-            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {1})) {
-                assertThat(lookup.readAll()).containsExactly(new byte[] {12}, new byte[] {13});
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
+                assertThat(readPrefix(view, new byte[] {1}, 0))
+                        .containsExactly(new byte[] {12}, new byte[] {13});
             }
-            try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(new byte[] {3})) {
-                assertThat(lookup.readAll()).isEmpty();
+            try (RocksDBKv.ReadView view = kv.openReadView()) {
+                assertThat(readPrefix(view, new byte[] {3}, 0)).isEmpty();
             }
             assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
         }
@@ -232,7 +350,7 @@ class RocksDBKvTest {
             byte[] key = new byte[] {1};
             byte[] missing = new byte[] {2};
             kv.put(key, new byte[] {10});
-            RocksDBKv.MultiGetLookup lookup = kv.openMultiGet();
+            RocksDBKv.ReadView lookup = kv.openReadView();
             try {
                 assertThat(kv.getResourceGuard().getLeaseCount()).isEqualTo(1);
                 assertThat(kv.db.getLongProperty("rocksdb.num-snapshots")).isEqualTo(1);
@@ -242,7 +360,7 @@ class RocksDBKvTest {
                     kv.db.flush(options);
                 }
                 kv.db.compactRange();
-                assertThat(lookup.read(Arrays.asList(key, missing, key)))
+                assertThat(lookup.multiGet(Arrays.asList(key, missing, key)))
                         .containsExactly(new byte[] {10}, null, new byte[] {10});
             } finally {
                 lookup.close();
@@ -250,10 +368,10 @@ class RocksDBKvTest {
             lookup.close();
             assertThat(kv.getResourceGuard().getLeaseCount()).isZero();
             assertThat(kv.db.getLongProperty("rocksdb.num-snapshots")).isZero();
-            assertThatThrownBy(() -> lookup.read(Arrays.asList(key)))
+            assertThatThrownBy(() -> lookup.multiGet(Arrays.asList(key)))
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("closed");
-            assertThat(kv.multiGet(Arrays.asList(key, missing)))
+            assertThat(readRawValues(kv, Arrays.asList(key, missing)))
                     .containsExactly(null, new byte[] {20});
         }
     }

@@ -27,6 +27,8 @@ pub use error::*;
 mod server_connection;
 pub use server_connection::*;
 mod convert;
+mod tls;
+pub(crate) use tls::client_config as tls_client_config;
 mod transport;
 
 pub(crate) use convert::*;

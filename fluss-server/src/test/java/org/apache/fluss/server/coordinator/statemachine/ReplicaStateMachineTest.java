@@ -202,7 +202,7 @@ class ReplicaStateMachineTest {
 
         // put the replica to online
         long tableId = 123L;
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH,
                         tableId,
@@ -211,7 +211,6 @@ class ReplicaStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, DATA1_TABLE_PATH);
         TableBucket tableBucket = new TableBucket(tableId, 0);
         List<TableBucketReplica> replicas = new ArrayList<>();
         for (int i = 0; i < 3; i++) {
@@ -250,7 +249,7 @@ class ReplicaStateMachineTest {
 
         // put the replica to online
         long tableId = 1;
-        coordinatorContext.putTableInfo(
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         DATA1_TABLE_PATH,
                         tableId,
@@ -259,7 +258,6 @@ class ReplicaStateMachineTest {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis()));
-        coordinatorContext.putTablePath(tableId, DATA1_TABLE_PATH);
         TableBucket tableBucket = new TableBucket(tableId, 0);
         for (int i = 0; i < 3; i++) {
             TableBucketReplica replica = new TableBucketReplica(tableBucket, i);

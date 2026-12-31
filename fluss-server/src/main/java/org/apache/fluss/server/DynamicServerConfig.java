@@ -22,12 +22,14 @@ import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.ConfigurationUtils;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.cluster.ConfigValidator;
 import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.config.ConfigRedactor;
 import org.apache.fluss.server.config.ConfigRedactors;
+import org.apache.fluss.server.kv.KvManager;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +53,9 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import static org.apache.fluss.config.ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS;
 import static org.apache.fluss.config.ConfigOptions.DATALAKE_FORMAT;
 import static org.apache.fluss.config.ConfigOptions.KV_LEADER_REPLICA_MEMORY_RESERVED;
+import static org.apache.fluss.config.ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA;
+import static org.apache.fluss.config.ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE;
+import static org.apache.fluss.config.ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO;
 import static org.apache.fluss.config.ConfigOptions.KV_SHARED_RATE_LIMITER_BYTES_PER_SEC;
 import static org.apache.fluss.config.ConfigOptions.KV_SNAPSHOT_INTERVAL;
 import static org.apache.fluss.config.ConfigOptions.LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER;
@@ -87,6 +92,9 @@ class DynamicServerConfig {
                             LOG_RETENTION_ROLL_ACTIVE_SEGMENT_ENABLED.key(),
                             LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER.key(),
                             KV_LEADER_REPLICA_MEMORY_RESERVED.key(),
+                            KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key(),
+                            KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(),
+                            KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO.key(),
                             KV_SHARED_RATE_LIMITER_BYTES_PER_SEC.key(),
                             KV_SNAPSHOT_INTERVAL.key(),
                             SERVER_DATA_DISK_WRITE_RECOVER_RATIO.key(),
@@ -260,11 +268,34 @@ class DynamicServerConfig {
         // Apply changes to all registered ServerReconfigurable instances
         applyToServerReconfigurables(newConfig, skipErrorConfig, requester);
 
+        warnIfManagedMemoryIgnored(effectiveChanges);
+
         // Update internal state
         updateInternalState(newConfig, newConfigMap, newDynamicConfigs);
         LOG.info(
                 "Dynamic configs changed: {}",
                 ConfigurationUtils.hideSensitiveValues(effectiveChanges));
+    }
+
+    private void warnIfManagedMemoryIgnored(Map<String, String> changes) {
+        // Reloads include unchanged overrides, so check the previous value as well as the key.
+        if (!serverReconfigures.containsKey(KvManager.class)
+                || changes.entrySet().stream()
+                        .noneMatch(
+                                entry ->
+                                        entry.getKey().startsWith("kv.rocksdb.managed-memory.")
+                                                && !Objects.equals(
+                                                        currentConfigMap.get(entry.getKey()),
+                                                        entry.getValue()))) {
+            return;
+        }
+        String maxSize = initialConfigMap.get(KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key());
+        if (maxSize == null || MemorySize.parse(maxSize).getBytes() == 0) {
+            LOG.warn(
+                    "Ignoring managed RocksDB memory changes because this TabletServer started with managed memory disabled. "
+                            + "Set {} to a positive value in server.yaml and restart the TabletServer to enable it.",
+                    KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key());
+        }
     }
 
     /**

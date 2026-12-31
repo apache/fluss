@@ -33,10 +33,15 @@
 
 #include "fluss.hpp"
 
-#define ASSERT_OK(result) ASSERT_TRUE((result).Ok()) << (result).error_message
-#define EXPECT_OK(result) EXPECT_TRUE((result).Ok()) << (result).error_message
+#define ASSERT_OK(result) ASSERT_PRED_FORMAT1(::fluss_test::IsOk, result)
+#define EXPECT_OK(result) EXPECT_PRED_FORMAT1(::fluss_test::IsOk, result)
 
 namespace fluss_test {
+
+inline ::testing::AssertionResult IsOk(const char* expression, const fluss::Result& result) {
+    if (result.Ok()) return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << expression << ": " << result.error_message;
+}
 
 inline std::string FindCliBinary() {
     const char* env_bin = std::getenv("FLUSS_TEST_CLUSTER_BIN");

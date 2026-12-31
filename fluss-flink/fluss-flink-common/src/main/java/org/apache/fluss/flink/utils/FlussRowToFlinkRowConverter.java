@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.utils;
 
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
@@ -29,6 +30,7 @@ import org.apache.fluss.types.ArrayType;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.MapType;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.GenericArrayData;
@@ -210,6 +212,8 @@ public class FlussRowToFlinkRowConverter {
                     }
                     return flinkRowData;
                 };
+            case VARIANT:
+                return value -> VariantAdapter.toFlink((Variant) value);
             default:
                 throw new UnsupportedOperationException("Unsupported data type: " + flussDataType);
         }

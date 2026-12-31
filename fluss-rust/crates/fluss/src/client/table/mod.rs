@@ -19,31 +19,41 @@ use crate::client::connection::FlussConnection;
 use crate::client::metadata::Metadata;
 use crate::client::schema_getter::ClientSchemaGetter;
 use crate::error::{Error, Result};
-use crate::metadata::{SchemaInfo, TableInfo, TablePath};
+use crate::metadata::{LogFormat, SchemaInfo, TableInfo, TablePath};
 use std::sync::Arc;
 
 pub const EARLIEST_OFFSET: i64 = -2;
+/// Resolve a scanner subscription to the end of the bucket on poll.
+pub const LATEST_OFFSET: i64 = -1;
 
 mod append;
 mod batch_scanner;
+mod current_view;
 #[cfg(feature = "kv-snapshot")]
 mod kv_snapshot;
 mod kv_value_decoder;
 mod lookup;
+mod memory;
 
+mod follow_reader;
 mod log_fetch_buffer;
 mod partition_getter;
 mod read_context_resolver;
 mod reader;
+pub use follow_reader::{FollowLogEvent, FollowLogReader};
 mod remote_log;
 mod scanner;
 mod upsert;
 
 pub use append::{AppendWriter, TableAppend};
 pub use batch_scanner::LimitBatchScanner;
+pub use current_view::DeduplicateCurrentView;
 #[cfg(feature = "kv-snapshot")]
-pub use kv_snapshot::{KvSnapshotLeaseMode, KvSnapshotReader, KvSnapshotReaderOptions};
+pub use kv_snapshot::{
+    KvSnapshotLeaseMode, KvSnapshotReadLease, KvSnapshotReader, KvSnapshotReaderOptions,
+};
 pub use lookup::{LookupResult, Lookuper, PrefixKeyLookuper, TableLookup, TablePrefixLookup};
+pub use memory::{LimitedReadMemoryBudget, ReadMemoryBudget};
 pub use reader::{
     BoundedCollectOutcome, BoundedLogReadRange, RecordBatchLogReader, RecordBatchReadOutcome,
     SyncRecordBatchLogReader,
@@ -51,7 +61,9 @@ pub use reader::{
 pub use remote_log::{
     DEFAULT_REMOTE_FILE_DOWNLOAD_THREAD_NUM, DEFAULT_SCANNER_REMOTE_LOG_PREFETCH_NUM,
 };
-pub use scanner::{LogScanner, RecordBatchLogScanner, TableScan};
+#[doc(hidden)]
+pub use scanner::bindings;
+pub use scanner::{LogScanner, RecordBatchLogScanner, ScanProjection, TableScan};
 pub use upsert::{TableUpsert, UpsertWriter};
 
 #[allow(dead_code)]
@@ -74,6 +86,34 @@ impl<'a> FlussTable<'a> {
         }
     }
 
+    fn check_write_support(&self) -> Result<()> {
+        use crate::metadata::DataType;
+
+        fn contains_variant(ty: &DataType) -> bool {
+            match ty {
+                DataType::Variant(_) => true,
+                DataType::Array(array) => contains_variant(array.get_element_type()),
+                DataType::Map(map) => {
+                    contains_variant(map.key_type()) || contains_variant(map.value_type())
+                }
+                DataType::Row(row) => row.field_types().any(contains_variant),
+                _ => false,
+            }
+        }
+
+        if self
+            .table_info
+            .row_type()
+            .field_types()
+            .any(contains_variant)
+        {
+            return Err(Error::UnsupportedOperation {
+                message: "Writing tables with VARIANT columns is not supported".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn new_append(&self) -> Result<TableAppend> {
         if self.has_primary_key {
             return Err(Error::UnsupportedOperation {
@@ -81,6 +121,16 @@ impl<'a> FlussTable<'a> {
                     .to_string(),
             });
         }
+        let log_format = self.table_info.table_config.get_log_format()?;
+        if log_format != LogFormat::ARROW {
+            return Err(Error::UnsupportedOperation {
+                message: format!(
+                    "Append is only supported for ARROW log format, but table {} uses {log_format} format",
+                    self.table_path
+                ),
+            });
+        }
+        self.check_write_support()?;
         Ok(TableAppend::new(
             self.table_path.clone(),
             Arc::new(self.table_info.clone()),
@@ -161,6 +211,7 @@ impl<'a> FlussTable<'a> {
             });
         }
 
+        self.check_write_support()?;
         Ok(TableUpsert::new(
             self.table_path.clone(),
             self.table_info.clone(),

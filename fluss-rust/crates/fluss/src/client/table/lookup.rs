@@ -634,6 +634,39 @@ mod tests {
     }
 
     #[test]
+    fn compacted_variant_preserves_external_bytes_and_next_column() -> Result<()> {
+        use arrow::array::AsArray;
+        let schema = schema_with_ids(&[
+            (0, "v", DataTypes::variant()),
+            (1, "tail", DataTypes::int()),
+        ]);
+        // Java's COMPACTED field: dictionary length LE, dictionary, DECIMAL4.
+        let field = [3, 0, 0, 0, 17, 0, 0, 32, 10, 1, 0, 0, 0];
+        let mut writer = CompactedRowWriter::new(2);
+        writer.write_bytes(&field);
+        writer.write_int(42);
+        let result = lookup_result_from(
+            vec![make_row_bytes(0, writer.buffer())],
+            &schema,
+            cache_with(&schema, 0, vec![]),
+        );
+        let row = result.get_single_row()?.unwrap();
+        assert_eq!(row.get_variant(0)?.to_json()?, "0.0000000001");
+        assert_eq!(row.get_int(1)?, 42);
+        let batch = result.to_record_batch()?;
+        assert_eq!(
+            batch
+                .column(0)
+                .as_struct()
+                .column(1)
+                .as_binary::<i32>()
+                .value(0),
+            &field[7..]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_to_record_batch_empty() {
         let target = schema_with_ids(&[(0, "id", DataTypes::int())]);
         let result = lookup_result_from(Vec::new(), &target, cache_with(&target, 0, vec![]));

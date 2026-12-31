@@ -26,9 +26,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.TableAlreadyExistException;
-import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DataLakeFormat;
-import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -41,8 +39,10 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -52,6 +52,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -59,7 +60,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import javax.annotation.Nullable;
 
 import java.nio.file.Files;
-import java.time.Duration;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -149,9 +150,109 @@ class CreateTableFromLakeITCase {
     }
 
     @ParameterizedTest
-    @CsvSource({"partial-update,true", "partial-update,false", "aggregation,true"})
-    void testCreatePrimaryKeyTableWithMergeSemantics(String engine, boolean ignoreDelete)
+    @ValueSource(strings = {"main", "rt"})
+    void testRejectBranchOptionBeforeCreatingMetadata(String requestedBranch) throws Exception {
+        TablePath tablePath = TablePath.of("promote_branch_option_" + requestedBranch, "events");
+        createPaimonTable(
+                tablePath,
+                Schema.newBuilder()
+                        .column("id", org.apache.paimon.types.DataTypes.BIGINT())
+                        .column("payload", org.apache.paimon.types.DataTypes.STRING())
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .build());
+        FileStoreTable main = (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
+        main.branchManager().createBranch("rt");
+        Identifier branchIdentifier =
+                new Identifier(tablePath.getDatabaseName(), tablePath.getTableName(), "rt");
+        paimonCatalog.alterTable(
+                branchIdentifier,
+                Collections.singletonList(
+                        SchemaChange.addColumn(
+                                "branch_only", org.apache.paimon.types.DataTypes.INT())),
+                false);
+        FileStoreTable branch = (FileStoreTable) paimonCatalog.getTable(branchIdentifier);
+        BatchWriteBuilder writeBuilder = branch.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1L, BinaryString.fromString("rt"), 42));
+            commit.commit(write.prepareCommit());
+        }
+        Long snapshotId = branch.snapshotManager().latestSnapshotId();
+        assertThat(snapshotId).isNotNull();
+        assertThat(main.snapshotManager().latestSnapshotId()).isNull();
+
+        // Unsupported branch options must not leave Fluss metadata or change either branch.
+        assertThatThrownBy(
+                        () ->
+                                admin.createTableFromLake(
+                                                tablePath,
+                                                Collections.singletonMap(
+                                                        ConfigOptions.TABLE_DATALAKE_BRANCH.key(),
+                                                        requestedBranch))
+                                        .get())
+                .cause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(
+                        ConfigOptions.TABLE_DATALAKE_BRANCH.key(),
+                        "managed by Fluss when creating a table from Paimon");
+        assertThat(admin.databaseExists(tablePath.getDatabaseName()).get()).isFalse();
+        assertThat(main.snapshotManager().latestSnapshotId()).isNull();
+        assertThat(branch.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRejectUnsupportedBulkLoadOptions(boolean sourceMergeEngine, @TempDir Path tempDir)
             throws Exception {
+        String database =
+                "unsupported_bulkload_"
+                        + (sourceMergeEngine ? "source_merge_engine" : "caller_ttl");
+        TablePath tablePath = TablePath.of(database, "source");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", org.apache.paimon.types.DataTypes.BIGINT().notNull())
+                        .column("payload", org.apache.paimon.types.DataTypes.STRING())
+                        .primaryKey("id")
+                        .option(CoreOptions.BUCKET.key(), "3");
+        if (sourceMergeEngine) {
+            schema.option(CoreOptions.MERGE_ENGINE.key(), "first-row")
+                    .option(CoreOptions.IGNORE_DELETE.key(), "true");
+        }
+        createPaimonTable(tablePath, schema.build());
+        FileStoreTable source = (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
+        BatchWriteBuilder writeBuilder = source.newBatchWriteBuilder();
+        try (IOManager ioManager = IOManager.create(tempDir.toString());
+                BatchTableWrite write = writeBuilder.newWrite().withIOManager(ioManager);
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1L, BinaryString.fromString("existing")));
+            commit.commit(write.prepareCommit());
+        }
+        Long snapshotId = source.snapshotManager().latestSnapshotId();
+        assertThat(snapshotId).isNotNull();
+        assertThat(admin.databaseExists(database).get()).isFalse();
+
+        Map<String, String> options =
+                sourceMergeEngine
+                        ? Collections.emptyMap()
+                        : Collections.singletonMap(ConfigOptions.TABLE_KV_TTL.key(), "7 d");
+        assertThatThrownBy(() -> admin.createTableFromLake(tablePath, options).get())
+                .cause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("BulkLoad")
+                .hasMessageContaining(
+                        sourceMergeEngine
+                                ? ConfigOptions.TABLE_MERGE_ENGINE.key()
+                                : ConfigOptions.TABLE_KV_TTL.key());
+        assertThat(admin.databaseExists(database).get()).isFalse();
+        assertThat(admin.tableExists(tablePath).get()).isFalse();
+        FileStoreTable unchanged = (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
+        assertThat(unchanged.schema()).isEqualTo(source.schema());
+        assertThat(unchanged.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"partial-update,true", "partial-update,false", "aggregation,true"})
+    void testRejectPrimaryKeyMergeSemantics(String engine, boolean ignoreDelete) throws Exception {
         TablePath tablePath =
                 TablePath.of(DATABASE, "promote_" + engine.replace('-', '_') + "_" + ignoreDelete);
         boolean aggregation = "aggregation".equals(engine);
@@ -176,26 +277,12 @@ class CreateTableFromLakeITCase {
         }
         createPaimonTable(tablePath, schema.build());
 
-        TableInfo created =
-                admin.createTableFromLake(tablePath, Collections.<String, String>emptyMap()).get();
-        assertThat(created.getTableConfig().getMergeEngineType())
-                .contains(MergeEngineType.AGGREGATION);
-        assertThat(created.getTableConfig().getDeleteBehavior())
-                .contains(ignoreDelete ? DeleteBehavior.IGNORE : DeleteBehavior.ALLOW);
-        assertThat(created.getSchema().getAggFunction("amount"))
-                .contains(
-                        aggregation ? AggFunctions.SUM() : AggFunctions.LAST_VALUE_IGNORE_NULLS());
-        assertThat(created.getSchema().getAggFunction("payload"))
-                .contains(AggFunctions.LAST_VALUE_IGNORE_NULLS());
-        assertThat(created.getTableConfig().isDataLakeEnabled()).isFalse();
-        assertThatThrownBy(
-                        () ->
-                                admin.createTableFromLake(
-                                                tablePath, Collections.<String, String>emptyMap())
-                                        .get())
+        assertThatThrownBy(() -> admin.createTableFromLake(tablePath, Collections.emptyMap()).get())
                 .cause()
-                .isInstanceOf(TableAlreadyExistException.class);
-        // Request the opposite DELETE behavior when reusing the existing Fluss table.
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("BulkLoad");
+        assertThat(admin.tableExists(tablePath).get()).isFalse();
+        // Request the opposite DELETE behavior before creating Fluss metadata.
         // IGNORE and ALLOW are both explicitly derived, so neither can be overridden.
         assertCreateTableFromLakeFails(
                 tablePath,
@@ -303,24 +390,15 @@ class CreateTableFromLakeITCase {
         assertCreateTableFromLakeFails(tablePath, "bucket.num", "8", "uses 4 buckets");
         assertThat(admin.tableExists(tablePath).get()).isFalse();
 
-        TableInfo created =
-                admin.createTableFromLake(
-                                tablePath,
-                                Collections.singletonMap(
-                                        ConfigOptions.TABLE_KV_TTL.key(), "604800000 ms"))
-                        .get();
-        assertThat(created.getTableConfig().getMergeEngineType())
-                .contains(MergeEngineType.VERSIONED);
-        assertThat(created.getProperties().get(ConfigOptions.TABLE_KV_TTL))
-                .isEqualTo(Duration.ofDays(7));
+        assertCreateTableFromLakeFails(
+                tablePath, ConfigOptions.TABLE_KV_TTL.key(), "604800000 ms", "BulkLoad");
+        assertThat(admin.tableExists(tablePath).get()).isFalse();
     }
 
     @ParameterizedTest
-    @CsvSource({", allow", ", ignore", "first_row, ignore", "versioned, ignore"})
-    void testSetPrimaryKeyOptionsNotDerivedFromLake(
-            @Nullable String mergeEngine, String deleteBehavior) throws Exception {
-        TablePath tablePath =
-                TablePath.of(DATABASE, "primary_key_options_" + mergeEngine + "_" + deleteBehavior);
+    @ValueSource(strings = {"allow", "ignore"})
+    void testSetPrimaryKeyDeleteBehavior(String deleteBehavior) throws Exception {
+        TablePath tablePath = TablePath.of(DATABASE, "primary_key_delete_" + deleteBehavior);
         createPaimonTable(
                 tablePath,
                 Schema.newBuilder()
@@ -332,12 +410,6 @@ class CreateTableFromLakeITCase {
 
         Map<String, String> options = new HashMap<>();
         options.put(ConfigOptions.TABLE_DELETE_BEHAVIOR.key(), deleteBehavior);
-        if (mergeEngine != null) {
-            options.put(ConfigOptions.TABLE_MERGE_ENGINE.key(), mergeEngine);
-        }
-        if ("versioned".equals(mergeEngine)) {
-            options.put(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN.key(), "version");
-        }
         TableInfo created = admin.createTableFromLake(tablePath, options).get();
         assertThat(created.getProperties().toMap()).containsAllEntriesOf(options);
     }

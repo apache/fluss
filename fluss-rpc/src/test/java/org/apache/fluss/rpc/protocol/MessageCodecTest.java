@@ -65,18 +65,19 @@ class MessageCodecTest {
     @BeforeEach
     void beforeEach() throws Exception {
         this.responseReceiver = new ResponseReceiver();
-        this.clientHandler = new NettyClientHandler(responseReceiver);
+        this.clientHandler = new NettyClientHandler(responseReceiver, null);
         this.requestChannel = new RequestChannel(100);
         MetricGroup metricGroup = NOPMetricsGroup.newInstance();
+        this.ctx = mockChannelHandlerContext();
         this.serverHandler =
                 new NettyServerHandler(
-                        requestChannel,
+                        requestChannel.newConnection(ctx.channel()),
                         new ApiManager(ServerType.TABLET_SERVER),
                         "FLUSS",
                         true,
                         RequestsMetrics.createCoordinatorServerRequestMetrics(metricGroup),
                         new PlainTextAuthenticationPlugin.PlainTextServerAuthenticator());
-        this.ctx = mockChannelHandlerContext();
+        serverHandler.handlerAdded(ctx);
         serverHandler.channelActive(ctx);
     }
 

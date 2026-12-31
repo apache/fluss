@@ -60,6 +60,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -72,6 +73,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 
 import static org.apache.fluss.cluster.rebalance.RebalanceStatus.CANCELED;
@@ -120,8 +122,8 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * reads {@link #hasActiveRebalance} and enqueues a timeout-check event; the event thread performs
  * the actual timeout and reconciliation work. The dynamic concurrency setting may be updated by a
  * configuration callback, so that scalar is independently volatile. Startup recovery is tracked by
- * {@link #recoveryPending}, which fences new rebalance requests until recovery has finished
- * regardless of when the event loop starts.
+ * {@link #recoveryState}, which fences rebalance requests until recovery succeeds regardless of
+ * when the event loop starts.
  */
 @NotThreadSafe
 public class RebalanceManager implements ServerReconfigurable {
@@ -136,7 +138,7 @@ public class RebalanceManager implements ServerReconfigurable {
     /** Hardcoded upper bound for the exponential reconciliation backoff: 5 minutes. */
     private static final long MAX_RECONCILE_BACKOFF_MS = 5 * 60 * 1000L;
 
-    private final ZooKeeperClient zkClient;
+    private final RebalanceTaskStore rebalanceTaskStore;
     private final RebalanceExecutor rebalanceExecutor;
     private final EventManager eventManager;
     private final Clock clock;
@@ -176,24 +178,28 @@ public class RebalanceManager implements ServerReconfigurable {
     private volatile boolean hasActiveRebalance;
 
     /**
-     * Whether the startup recovery workflow is pending, not whether the recovered rebalance itself
-     * is still running.
+     * State of startup recovery, separate from the status of the recovered rebalance itself.
      *
      * <p>The coordinator event loop may receive a new rebalance request before the persisted task
      * has been loaded and its recovery event has updated this manager. Without this fence, the new
      * request would observe no in-memory rebalance, overwrite the task in ZooKeeper, and then be
-     * replaced locally when the delayed recovery event runs. Keep the flag set until ZooKeeper is
-     * confirmed empty or the recovered task has been fully applied to the in-memory state.
+     * replaced locally when the delayed recovery event runs. Keep requests fenced until ZooKeeper
+     * is confirmed empty or the recovered task has been applied to the in-memory state.
      *
      * <p>Recovery may complete on the startup thread when no task exists, or on the coordinator
      * event thread when a recovery event is applied, hence volatile.
      */
-    private volatile boolean recoveryPending = true;
+    private volatile RecoveryState recoveryState = RecoveryState.PENDING;
 
     private @Nullable ScheduledFuture<?> timeoutCheckTask;
     private long registerTime;
     private @Nullable RebalanceStatus rebalanceStatus;
     private @Nullable String currentRebalanceId;
+
+    /** The started/completed timestamps of {@link #currentRebalanceId}, or -1 if unset. */
+    private long currentStartedAtMs = -1;
+
+    private long currentCompletedAtMs = -1;
 
     /** Pending tasks loaded from ZooKeeper may have started before the coordinator restarted. */
     private boolean recoveredRebalance;
@@ -209,7 +215,8 @@ public class RebalanceManager implements ServerReconfigurable {
             EventManager eventManager,
             Clock clock,
             Configuration conf,
-            Scheduler scheduler) {
+            Scheduler scheduler,
+            Executor ioExecutor) {
         this.targetUnavailableTimeoutMs =
                 getTimeoutMillis(
                         conf, ConfigOptions.COORDINATOR_REBALANCE_TARGET_UNAVAILABLE_TIMEOUT);
@@ -223,9 +230,11 @@ public class RebalanceManager implements ServerReconfigurable {
                 ConfigOptions.COORDINATOR_REBALANCE_MAX_TRACKED_TIMED_OUT_TASKS.key(),
                 maxTrackedTimedOutTasks);
         this.rebalanceExecutor = rebalanceExecutor;
-        this.zkClient = zkClient;
-        this.eventManager = eventManager;
         this.clock = clock == null ? SystemClock.getInstance() : clock;
+        this.rebalanceTaskStore =
+                new RebalanceTaskStore(
+                        zkClient, zkClient.getDefaultRemoteDataDir(), ioExecutor, this.clock);
+        this.eventManager = eventManager;
         this.scheduler = scheduler;
         this.goalOptimizer = new GoalOptimizer();
         validate(conf);
@@ -288,40 +297,73 @@ public class RebalanceManager implements ServerReconfigurable {
 
     private void initialize() {
         try {
-            Optional<RebalanceTask> rebalanceTask = zkClient.getRebalanceTask();
-            if (rebalanceTask.isPresent()) {
-                eventManager.put(new RecoverRebalanceEvent(rebalanceTask.get()));
+            Optional<RebalanceTask> task = loadPersistedRebalanceTask();
+            if (task.isPresent()) {
+                eventManager.put(new RecoverRebalanceEvent(task.get()));
             } else {
-                completeEmptyRecovery();
+                recoveryState = RecoveryState.COMPLETE;
             }
         } catch (Exception e) {
-            // TODO: Retry loading the persisted rebalance task instead of skipping recovery.
-            recoveryPending = false;
+            // Applying a new plan could overwrite a task that still needs recovery.
+            recoveryState = RecoveryState.FAILED;
             LOG.error(
-                    "Failed to get rebalance plan from zookeeper. Skipping recovery and allowing "
-                            + "new rebalance requests; any unfinished task will not be resumed.",
+                    "Failed to load the persisted rebalance task. Rebalance requests stay blocked "
+                            + "until the coordinator recovers the task on restart or failover.",
                     e);
         }
     }
 
-    /** Marks startup recovery complete when ZooKeeper contains no persisted rebalance task. */
-    public void completeEmptyRecovery() {
-        recoveryPending = false;
+    Optional<RebalanceTask> loadPersistedRebalanceTask() throws Exception {
+        return rebalanceTaskStore.load();
     }
 
-    /** Returns whether startup recovery has not yet completed. */
-    public boolean isRecoveryPending() {
-        return recoveryPending;
+    /** Persists a new task or a state update before applying it on the event thread. */
+    public void persistRebalanceTask(RebalanceTask task) throws Exception {
+        checkNotClosed();
+        rebalanceTaskStore.persist(
+                task, rebalanceExecutor.getCoordinatorContext().getCoordinatorZkVersion());
     }
 
-    /** Registers a new rebalance; persisted tasks are handled by {@link #recoverRebalance}. */
+    /** Returns whether startup recovery has completed successfully. */
+    boolean isRecoveryComplete() {
+        return recoveryState == RecoveryState.COMPLETE;
+    }
+
+    /** Rejects rebalance requests until startup recovery has completed. */
+    public void checkRecoveryComplete() {
+        RecoveryState state = recoveryState;
+        if (state == RecoveryState.FAILED) {
+            throw new RebalanceFailureException(
+                    "Rebalance recovery failed. Check the coordinator logs, resolve the cause, "
+                            + "then restart the coordinator or trigger a failover.");
+        }
+        if (state == RecoveryState.PENDING) {
+            throw new RebalanceFailureException(
+                    "Rebalance recovery is still in progress. Please retry later.");
+        }
+    }
+
+    /** Registers a new rebalance started now. Test-only shorthand. */
+    @VisibleForTesting
     public void registerRebalance(
             String rebalanceId, Map<TableBucket, RebalancePlanForBucket> rebalancePlan) {
+        registerRebalance(rebalanceId, rebalancePlan, clock.milliseconds());
+    }
+
+    /**
+     * Registers a new rebalance that started at {@code startedAtMs}; persisted tasks are handled by
+     * {@link #recoverRebalance}.
+     */
+    public void registerRebalance(
+            String rebalanceId,
+            Map<TableBucket, RebalancePlanForBucket> rebalancePlan,
+            long startedAtMs) {
         checkNotClosed();
         checkState(
-                !recoveryPending,
+                isRecoveryComplete(),
                 "Cannot register a rebalance before startup recovery has completed.");
         resetRebalance(rebalanceId, false);
+        currentStartedAtMs = startedAtMs;
         if (rebalancePlan.isEmpty()) {
             finalizeRebalance();
             return;
@@ -338,9 +380,26 @@ public class RebalanceManager implements ServerReconfigurable {
     /** Recovers a persisted task by comparing every bucket plan with current coordinator state. */
     public void recoverRebalance(RebalanceTask rebalanceTask) {
         checkNotClosed();
+        try {
+            applyRecoveredRebalance(rebalanceTask);
+            recoveryState = RecoveryState.COMPLETE;
+        } catch (RuntimeException e) {
+            // Partially recovered attempts may still need timeout reconciliation.
+            hasActiveRebalance =
+                    !runningRebalanceTasks.isEmpty()
+                            || !timedOutRebalanceTasks.isEmpty()
+                            || finalizationPending;
+            recoveryState = RecoveryState.FAILED;
+            throw e;
+        }
+    }
+
+    private void applyRecoveredRebalance(RebalanceTask rebalanceTask) {
         resetRebalance(rebalanceTask.getRebalanceId(), rebalanceTask.isCancelRequested());
         recoveredRebalance = true;
+        currentStartedAtMs = rebalanceTask.getStartedAtMs();
         if (FINAL_STATUSES.contains(rebalanceTask.getRebalanceStatus())) {
+            currentCompletedAtMs = rebalanceTask.getCompletedAtMs();
             for (Map.Entry<TableBucket, RebalancePlanForBucket> entry :
                     rebalanceTask.getExecutePlan().entrySet()) {
                 finishedRebalanceTasks.put(
@@ -350,7 +409,6 @@ public class RebalanceManager implements ServerReconfigurable {
             }
             rebalanceStatus = rebalanceTask.getRebalanceStatus();
             hasActiveRebalance = false;
-            recoveryPending = false;
             return;
         }
 
@@ -384,7 +442,6 @@ public class RebalanceManager implements ServerReconfigurable {
             rebalanceStatus = REBALANCING;
             processNewRebalanceTasks();
         }
-        recoveryPending = false;
     }
 
     public void finishRebalanceTask(TableBucket tableBucket, RebalanceStatus statusForBucket) {
@@ -461,7 +518,12 @@ public class RebalanceManager implements ServerReconfigurable {
         progressForBucketMap.putAll(finishedRebalanceTasks);
         // the progress will be set at client.
         return new RebalanceProgress(
-                currentRebalanceId, rebalanceStatus, 0.0, progressForBucketMap);
+                currentRebalanceId,
+                rebalanceStatus,
+                0.0,
+                progressForBucketMap,
+                currentStartedAtMs,
+                currentCompletedAtMs);
     }
 
     public void cancelRebalance(@Nullable String rebalanceId) {
@@ -502,27 +564,14 @@ public class RebalanceManager implements ServerReconfigurable {
                         REBALANCING,
                         allRebalancePlans(),
                         true,
-                        canceledBuckets);
+                        canceledBuckets,
+                        currentStartedAtMs,
+                        -1);
         try {
-            zkClient.registerRebalanceTask(cancellationTask);
+            persistRebalanceTask(cancellationTask);
         } catch (Exception e) {
-            boolean persisted;
-            try {
-                persisted = isCancellationPersisted(cancellationTask);
-            } catch (Exception verificationFailure) {
-                e.addSuppressed(verificationFailure);
-                throw new RebalanceFailureException(
-                        "Failed to persist rebalance cancellation request.", e);
-            }
-            if (!persisted) {
-                throw new RebalanceFailureException(
-                        "Failed to persist rebalance cancellation request.", e);
-            }
-            LOG.warn(
-                    "Cancellation for rebalance {} was persisted despite the write error. "
-                            + "Continue applying it locally.",
-                    currentRebalanceId,
-                    e);
+            throw new RebalanceFailureException(
+                    "Failed to persist rebalance cancellation request.", e);
         }
 
         cancelRequested = true;
@@ -543,17 +592,6 @@ public class RebalanceManager implements ServerReconfigurable {
                 "Accepted cancellation for rebalance {}. Running and timed-out tasks will be "
                         + "drained before the rebalance becomes canceled.",
                 currentRebalanceId);
-    }
-
-    private boolean isCancellationPersisted(RebalanceTask expected) throws Exception {
-        Optional<RebalanceTask> persisted = zkClient.getRebalanceTask();
-        if (!persisted.isPresent()) {
-            return false;
-        }
-        RebalanceTask persistedTask = persisted.get();
-        return persistedTask.getRebalanceId().equals(expected.getRebalanceId())
-                && persistedTask.isCancelRequested()
-                && persistedTask.getCanceledBuckets().containsAll(expected.getCanceledBuckets());
     }
 
     private Set<TableBucket> findTasksToCancel() {
@@ -596,7 +634,7 @@ public class RebalanceManager implements ServerReconfigurable {
      */
     public boolean hasInProgressRebalance() {
         checkNotClosed();
-        return recoveryPending || finalizationPending || !inProgressRebalanceTasks.isEmpty();
+        return !isRecoveryComplete() || finalizationPending || !inProgressRebalanceTasks.isEmpty();
     }
 
     public RebalanceTask generateRebalanceTask(List<Goal> goalsByPriority) {
@@ -821,14 +859,18 @@ public class RebalanceManager implements ServerReconfigurable {
     private void persistFinalStatus() {
         checkNotClosed();
         RebalanceStatus finalStatus = aggregateFinalStatus();
+        // Taken per attempt: a retried write records the time the final status became durable.
+        long completedAtMs = clock.milliseconds();
         try {
-            zkClient.registerRebalanceTask(
+            persistRebalanceTask(
                     new RebalanceTask(
                             currentRebalanceId,
                             finalStatus,
                             allRebalancePlans(),
                             cancelRequested,
-                            canceledBuckets()));
+                            canceledBuckets(),
+                            currentStartedAtMs,
+                            completedAtMs));
         } catch (Exception e) {
             rebalanceStatus = REBALANCING;
             finalizationPending = true;
@@ -840,6 +882,7 @@ public class RebalanceManager implements ServerReconfigurable {
         }
 
         rebalanceStatus = finalStatus;
+        currentCompletedAtMs = completedAtMs;
         finalizationPending = false;
         inProgressRebalanceTasks.clear();
         pendingRebalanceTasks.clear();
@@ -859,6 +902,8 @@ public class RebalanceManager implements ServerReconfigurable {
     private void resetRebalance(String rebalanceId, boolean cancelRequested) {
         registerTime = System.currentTimeMillis();
         currentRebalanceId = rebalanceId;
+        currentStartedAtMs = -1;
+        currentCompletedAtMs = -1;
         recoveredRebalance = false;
         this.cancelRequested = cancelRequested;
         finalizationPending = false;
@@ -1084,7 +1129,14 @@ public class RebalanceManager implements ServerReconfigurable {
         for (RebalancePlanForBucket rebalancePlanForBucket : rebalancePlanForBuckets) {
             bucketPlan.put(rebalancePlanForBucket.getTableBucket(), rebalancePlanForBucket);
         }
-        return new RebalanceTask(rebalanceId, NOT_STARTED, bucketPlan);
+        return new RebalanceTask(
+                rebalanceId,
+                NOT_STARTED,
+                bucketPlan,
+                false,
+                Collections.emptySet(),
+                clock.milliseconds(),
+                -1);
     }
 
     private boolean isOfflineTagged(ServerTag serverTag) {
@@ -1175,6 +1227,12 @@ public class RebalanceManager implements ServerReconfigurable {
     @VisibleForTesting
     boolean isCancelRequested() {
         return cancelRequested;
+    }
+
+    private enum RecoveryState {
+        PENDING,
+        COMPLETE,
+        FAILED
     }
 
     private static final class RebalanceTaskAttempt {

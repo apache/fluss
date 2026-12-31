@@ -30,6 +30,9 @@ import java.util.Set;
 /** Metadata cache for server. */
 public interface ServerMetadataCache {
 
+    /** Returns the deletion baseline, or empty if this cache has not received one. */
+    Optional<PartitionTombstone> getPartitionTombstone(long tableId);
+
     /**
      * Get the coordinator server node.
      *

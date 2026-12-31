@@ -23,7 +23,7 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.FetchReqInfo;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogIndexCache.Entry;
 import org.apache.fluss.server.replica.Replica;
@@ -143,7 +143,7 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 0L, 1024 * 1024)),
                 null,
                 future::complete);

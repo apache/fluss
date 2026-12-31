@@ -38,14 +38,16 @@ storage-all = ["storage-memory", "storage-fs", "storage-s3", "storage-oss"]
 
 storage-memory = ["opendal/services-memory"]
 storage-fs = ["opendal/services-fs"]
-storage-s3 = ["opendal/services-s3"]
-storage-oss = ["opendal/services-oss"]
+storage-s3 = ["opendal/services-s3", "dep:reqwest"]
+storage-oss = ["opendal/services-oss", "dep:reqwest"]
 integration_tests = []
 kv-snapshot = ["dep:rocksdb"]
 
 [dependencies]
 arrow = { workspace = true }
 arrow-schema = "59.0.0"
+parquet-variant = "59.0.0"
+parquet-variant-json = "59.0.0"
 bitvec = "1"
 byteorder = "1.5"
 futures = "0.3"
@@ -69,6 +71,7 @@ ordered-float = { version = "5", features = ["serde"] }
 parse-display = "0.10"
 jiff = { workspace = true }
 opendal = "0.55.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 url = "2.5.7"
 uuid = { version = "1.10", features = ["v4"] }
 tempfile = "3.23.0"
@@ -78,6 +81,8 @@ delegate = "0.13.5"
 strum = "0.26"
 strum_macros = "0.26"
 rocksdb = { version = "0.24", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 jiff = { workspace = true, features = ["js"] }

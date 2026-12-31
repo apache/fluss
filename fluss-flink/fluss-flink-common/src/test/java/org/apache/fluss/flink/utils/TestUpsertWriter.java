@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.utils;
 
 import org.apache.fluss.client.table.writer.DeleteResult;
+import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.metadata.TableBucket;
@@ -66,6 +67,12 @@ public class TestUpsertWriter implements UpsertWriter {
         lastDeletedRow = record;
         allDeletedRows.add(record);
         return CompletableFuture.completedFuture(new DeleteResult(new TableBucket(1L, 0), 0L));
+    }
+
+    @Override
+    public CompletableFuture<RetractResult> retract(InternalRow record) {
+        throw new UnsupportedOperationException(
+                "retract() is not supported by this UpsertWriter implementation.");
     }
 
     @Override

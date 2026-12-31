@@ -18,8 +18,11 @@
 
 package org.apache.fluss.lake.iceberg.source;
 
+import org.apache.fluss.lake.iceberg.IcebergVersionAdapters;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.utils.InstantiationUtils;
+
+import org.apache.iceberg.IcebergBuild;
 
 import java.io.IOException;
 
@@ -33,7 +36,7 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.toJsonBy
  *
  * <ul>
  *   <li><b>Version 1:</b> Initial version. Java serialization of {@link IcebergSplit}, which can
- *       only be read by the Iceberg version that wrote it.
+ *       only be read by the Iceberg version that wrote it, so newer Iceberg versions reject it.
  *   <li><b>Version 2 (Current):</b> A JSON document written by {@link IcebergSplitJsonSerde}, so
  *       that the split can be read across Iceberg versions.
  * </ul>
@@ -73,6 +76,16 @@ public class IcebergSplitSerializer implements SimpleVersionedSerializer<Iceberg
     }
 
     private IcebergSplit deserializeV1(byte[] serialized) throws IOException {
+        if (!IcebergVersionAdapters.get().canReadJavaSerializedState()) {
+            throw new IOException(
+                    String.format(
+                            "Cannot restore a lake split of serializer version 1 with Iceberg %s, "
+                                    + "because it was written with Java serialization by an earlier Iceberg plugin. "
+                                    + "Restore the job with the Iceberg 1.10 plugin (fluss-lake-iceberg) "
+                                    + "of this Fluss version and take a savepoint, which writes version 2, "
+                                    + "then switch to the Iceberg %s plugin.",
+                            IcebergBuild.version(), IcebergBuild.version()));
+        }
         try {
             return InstantiationUtils.deserializeObject(serialized, getClass().getClassLoader());
         } catch (ClassNotFoundException e) {

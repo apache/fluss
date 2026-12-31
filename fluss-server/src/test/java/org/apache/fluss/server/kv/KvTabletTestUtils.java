@@ -17,9 +17,36 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.memory.TestingMemorySegmentPool;
+import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
+import org.apache.fluss.server.kv.autoinc.TestingSequenceGeneratorFactory;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
+import org.apache.fluss.server.kv.rowmerger.RowMerger;
+import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.log.LogTestUtils;
+import org.apache.fluss.server.metrics.group.TestingMetricGroups;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.concurrent.FlussScheduler;
+
+import javax.annotation.Nullable;
+
+import java.io.File;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
+import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 
 /** Test utilities for {@link KvTablet}. */
@@ -54,5 +81,87 @@ public class KvTabletTestUtils {
         if (cause != null) {
             throw new AssertionError("KV flush failed for " + tablet.getTableBucket(), cause);
         }
+    }
+
+    public static LogTablet createLogTablet(
+            File tempDir, Configuration conf, PhysicalTablePath path) throws Exception {
+        return LogTablet.create(
+                tempDir,
+                path,
+                LogTestUtils.makeRandomLogTabletDir(
+                        tempDir, path.getDatabaseName(), 1L, path.getTableName()),
+                conf,
+                new AtomicBoolean(
+                        conf.get(ConfigOptions.LOG_RETENTION_ROLL_ACTIVE_SEGMENT_ENABLED)),
+                TestingMetricGroups.TABLET_SERVER_METRICS,
+                0,
+                new FlussScheduler(1),
+                LogFormat.ARROW,
+                1,
+                true,
+                SystemClock.getInstance(),
+                true);
+    }
+
+    /** Creates deletion vectors without background tasks, or returns null if the table has none. */
+    @Nullable
+    public static DeletionVectorManager.Factory createDeletionVectorManagerFactory(
+            TableConfig tableConfig, LogTablet log, File kvTabletDir) {
+        if (!tableConfig.isDeletionVectorsEnabled()) {
+            return null;
+        }
+        return (blockCache, writeBufferManager) ->
+                DeletionVectorManager.open(
+                        log.getTableBucket(),
+                        kvTabletDir,
+                        blockCache,
+                        writeBufferManager,
+                        log::getHighWatermark,
+                        null,
+                        null,
+                        null);
+    }
+
+    static KvTablet createKvTablet(
+            File tempDir,
+            Configuration conf,
+            TableInfo info,
+            LogTablet log,
+            KvFlushScheduler scheduler,
+            RootAllocator allocator,
+            Clock clock)
+            throws Exception {
+        TestingSchemaGetter schemas = new TestingSchemaGetter(DEFAULT_SCHEMA_ID, info.getSchema());
+        TableConfig tableConfig = info.getTableConfig();
+        return KvTablet.create(
+                PhysicalTablePath.of(info.getTablePath()),
+                log.getTableBucket(),
+                log,
+                new File(tempDir, "kv"),
+                conf,
+                TestingMetricGroups.TABLET_SERVER_METRICS,
+                allocator,
+                new TestingMemorySegmentPool(10 * 1024),
+                KvFormat.COMPACTED,
+                RowMerger.create(tableConfig, KvFormat.COMPACTED, schemas),
+                DEFAULT_COMPRESSION,
+                schemas,
+                tableConfig.getChangelogImage(),
+                KvManager.getDefaultRateLimiter(),
+                null,
+                null,
+                null,
+                null,
+                scheduler,
+                null,
+                null,
+                new AutoIncrementManager(
+                        schemas,
+                        info.getTablePath(),
+                        tableConfig,
+                        new TestingSequenceGeneratorFactory()),
+                clock,
+                info,
+                null);
     }
 }

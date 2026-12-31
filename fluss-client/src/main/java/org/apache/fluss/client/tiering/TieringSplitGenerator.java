@@ -24,7 +24,17 @@ import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
+import org.apache.fluss.lake.committer.LakeCommitter;
+import org.apache.fluss.lake.lakestorage.LakeCatalog;
+import org.apache.fluss.lake.lakestorage.LakeStorage;
+import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
+import org.apache.fluss.lake.source.DataFileChanges;
+import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.source.LakeSplit;
+import org.apache.fluss.lake.source.SupportsDataFileChangeDetection;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -37,6 +47,7 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -44,6 +55,10 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_NUMBER_OF_SPLITS;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_SPLIT_INDEX;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_TIERING_ROUND_TIMESTAMP;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -59,11 +74,13 @@ public class TieringSplitGenerator {
     }
 
     public List<TieringSplit> generateTableSplits(TableInfo tableInfo) throws Exception {
-        List<PartitionInfo> partitionInfos =
-                tableInfo.isPartitioned()
-                        ? flussAdmin.listPartitionInfos(tableInfo.getTablePath(), true).get()
-                        : Collections.emptyList();
-        return generateTableSplits(tableInfo, partitionInfos);
+        return generateTableSplits(tableInfo, partitions(tableInfo));
+    }
+
+    private List<PartitionInfo> partitions(TableInfo table) throws Exception {
+        return table.isPartitioned()
+                ? flussAdmin.listPartitionInfos(table.getTablePath(), true).get()
+                : Collections.emptyList();
     }
 
     /**
@@ -73,31 +90,228 @@ public class TieringSplitGenerator {
      */
     public List<TieringSplit> generateTableSplits(
             TableInfo tableInfo, List<PartitionInfo> partitionInfos) throws Exception {
-        TablePath tablePath = tableInfo.getTablePath();
-        final BucketOffsetsRetriever bucketOffsetsRetriever =
-                new BucketOffsetsRetrieverImpl(flussAdmin, tablePath);
+        return generateTableSplits(tableInfo, partitionInfos, latestSnapshot(tableInfo));
+    }
 
-        // Get table lake snapshot info of the given table.
-        LakeSnapshot lakeSnapshotInfo;
+    /**
+     * Generates splits for a table with deletion vectors enabled, checking for lake snapshot
+     * changes even when there are no new Fluss logs.
+     */
+    public List<TieringSplit> generateSplitsForDeletionVectorTable(
+            TableInfo table, LakeCommitter<?, ?> committer, LakeStorage storage) throws Exception {
+        LakeSnapshot snapshot = latestSnapshot(table);
+        long baseLakeSnapshotId = snapshot == null ? NO_LAKE_SNAPSHOT_ID : snapshot.getSnapshotId();
+
+        CommittedLakeSnapshot missing =
+                committer.getMissingLakeSnapshot(snapshot == null ? null : baseLakeSnapshotId);
+        if (missing != null) {
+            // A previous Fluss write committed to the lake but was never registered in Fluss.
+            // An empty split lets the committer register the existing offsets and position
+            // index manifest without reindexing the files.
+            return Collections.singletonList(
+                    LakeFileChangeSplit.empty(
+                            table, baseLakeSnapshotId, missing.getLakeSnapshotId()));
+        }
+
+        // The registered snapshot is the base of the position index. An external rewrite
+        // since then may have moved rows, so update their positions before tiering new logs.
+        if (snapshot != null) {
+            long targetLakeSnapshotId = latestLakeSnapshotId(table, storage);
+            if (targetLakeSnapshotId != baseLakeSnapshotId) {
+                return planFileChangeSplits(
+                        table,
+                        snapshot,
+                        targetLakeSnapshotId,
+                        storage.createLakeSource(table.getLakeTablePath(), table.getTableConfig()));
+            }
+        }
+        return generateTableSplits(table, partitions(table), snapshot);
+    }
+
+    private static long latestLakeSnapshotId(TableInfo table, LakeStorage storage)
+            throws Exception {
+        try (LakeCatalog catalog = storage.createLakeCatalog()) {
+            return catalog.getLatestSnapshotId(table.getLakeTablePath())
+                    .orElseThrow(
+                            () ->
+                                    new IllegalStateException(
+                                            "Missing lake snapshot for " + table.getTablePath()));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private <Split extends LakeSplit> List<TieringSplit> planFileChangeSplits(
+            TableInfo table,
+            LakeSnapshot snapshot,
+            long targetLakeSnapshotId,
+            LakeSource<Split> source)
+            throws Exception {
+        checkState(
+                source instanceof SupportsDataFileChangeDetection,
+                "Lake source must implement SupportsDataFileChangeDetection.");
+        long baseLakeSnapshotId = snapshot.getSnapshotId();
+        DataFileChanges<Split> changes =
+                ((SupportsDataFileChangeDetection<Split>) source)
+                        .getDataFileChanges(baseLakeSnapshotId, targetLakeSnapshotId);
+        if (changes != null) {
+            checkState(
+                    changes.getSnapshotId() == targetLakeSnapshotId,
+                    "Expected file changes through snapshot %s.",
+                    targetLakeSnapshotId);
+            List<TieringSplit> splits =
+                    splitByBucket(table, snapshot, changes, source.getSplitSerializer());
+            if (!splits.isEmpty()) {
+                return splits;
+            }
+        }
+        // Register the target even if only delete files or dropped partitions changed.
+        return Collections.singletonList(
+                LakeFileChangeSplit.empty(table, baseLakeSnapshotId, targetLakeSnapshotId));
+    }
+
+    private <Split extends LakeSplit> List<TieringSplit> splitByBucket(
+            TableInfo table,
+            LakeSnapshot snapshot,
+            DataFileChanges<Split> changes,
+            SimpleVersionedSerializer<Split> serializer)
+            throws Exception {
+        // Lake file changes identify partitions by name. Resolve names to Fluss partition IDs
+        // before serializing splits so we can skip files from dropped partitions.
+        Map<String, PartitionInfo> partitionsByName =
+                partitions(table).stream()
+                        .collect(Collectors.toMap(PartitionInfo::getPartitionName, p -> p));
+
+        // Start with removals so a bucket gets a split to update its position index even
+        // when the rewrite leaves it with no replacement files.
+        Map<TableBucket, BucketFiles> filesByBucket = new HashMap<>();
+        Map<String, Map<Integer, List<String>>> removed = changes.getRemovedFiles();
+        for (String partition : removed.keySet()) {
+            for (Map.Entry<Integer, List<String>> entry : removed.get(partition).entrySet()) {
+                TableBucket bucket =
+                        resolveBucket(table, snapshot, partitionsByName, partition, entry.getKey());
+                if (bucket != null) {
+                    filesByBucket.put(bucket, new BucketFiles(partition, entry.getValue()));
+                }
+            }
+        }
+        for (Split split : changes.getAddedFileSplits()) {
+            String partition = partitionName(split);
+            TableBucket bucket =
+                    resolveBucket(table, snapshot, partitionsByName, partition, split.bucket());
+            if (bucket != null) {
+                BucketFiles files =
+                        filesByBucket.computeIfAbsent(
+                                bucket,
+                                ignored -> new BucketFiles(partition, Collections.emptyList()));
+                files.added.add(serializer.serialize(split));
+            }
+        }
+
+        List<TieringSplit> splits = new ArrayList<>(filesByBucket.size());
+        for (Map.Entry<TableBucket, BucketFiles> entry : filesByBucket.entrySet()) {
+            BucketFiles files = entry.getValue();
+            splits.add(
+                    LakeFileChangeSplit.forBucket(
+                            table.getTablePath(),
+                            entry.getKey(),
+                            files.partitionName,
+                            snapshot.getSnapshotId(),
+                            changes.getSnapshotId(),
+                            files.added,
+                            files.removed));
+        }
+        return splits;
+    }
+
+    @Nullable
+    private static String partitionName(LakeSplit split) {
+        List<String> values = split.partition();
+        return values == null || values.isEmpty()
+                ? null
+                : String.join(ResolvedPartitionSpec.PARTITION_SPEC_SEPARATOR, values);
+    }
+
+    private static final class BucketFiles {
+        @Nullable private final String partitionName;
+        private final List<byte[]> added = new ArrayList<>();
+        private final List<String> removed;
+
+        private BucketFiles(@Nullable String partitionName, List<String> removed) {
+            this.partitionName = partitionName;
+            this.removed = removed;
+        }
+    }
+
+    @Nullable
+    private static TableBucket resolveBucket(
+            TableInfo table,
+            LakeSnapshot snapshot,
+            Map<String, PartitionInfo> partitionsByName,
+            @Nullable String partitionName,
+            int bucketId) {
+        checkState(
+                table.isPartitioned() == (partitionName != null),
+                "Unknown partition %s for %s.",
+                partitionName,
+                table.getTablePath());
+
+        Long partitionId = null;
+        int bucketCount = table.getNumBuckets();
+        if (partitionName != null) {
+            PartitionInfo partition = partitionsByName.get(partitionName);
+            if (partition == null) {
+                // The lake can retain files after Fluss drops the partition.
+                return null;
+            }
+            partitionId = partition.getPartitionId();
+            bucketCount = partition.getBucketCount();
+        }
+
+        checkState(
+                bucketId >= 0 && bucketId < bucketCount,
+                "Invalid bucket %s for %s.",
+                bucketId,
+                table.getTablePath());
+        TableBucket bucket = new TableBucket(table.getTableId(), partitionId, bucketId);
+        // FIP-31 forbids reusing dropped partition names because their files stay in the lake.
+        // A rewrite cannot introduce a new bucket into a live partition.
+        checkState(
+                snapshot.getTableBucketsOffset().containsKey(bucket),
+                "Bucket %s did not exist at snapshot %s.",
+                bucket,
+                snapshot.getSnapshotId());
+        return bucket;
+    }
+
+    @Nullable
+    private LakeSnapshot latestSnapshot(TableInfo tableInfo) {
         try {
-            lakeSnapshotInfo = flussAdmin.getLatestLakeSnapshot(tableInfo.getTablePath()).get();
+            LakeSnapshot lakeSnapshotInfo =
+                    flussAdmin.getLatestLakeSnapshot(tableInfo.getTablePath()).get();
             LOG.info(
                     "Last committed lake table snapshot: snapshotId={}, numBucketOffsets={}",
                     lakeSnapshotInfo.getSnapshotId(),
                     lakeSnapshotInfo.getTableBucketsOffset().size());
             LOG.debug("Last committed lake table snapshot detail: {}", lakeSnapshotInfo);
+            return lakeSnapshotInfo;
         } catch (Exception e) {
-            Throwable t = ExceptionUtils.stripExecutionException(e);
-            if (t instanceof LakeTableSnapshotNotExistException) {
-                lakeSnapshotInfo = null;
-            } else {
-                throw new FlussRuntimeException(
-                        String.format(
-                                "Failed to get table snapshot for table %s",
-                                tableInfo.getTablePath()),
-                        ExceptionUtils.stripCompletionException(e));
+            if (ExceptionUtils.stripExecutionException(e)
+                    instanceof LakeTableSnapshotNotExistException) {
+                return null;
             }
+            throw new FlussRuntimeException(
+                    "Failed to get table snapshot for table " + tableInfo.getTablePath(),
+                    ExceptionUtils.stripCompletionException(e));
         }
+    }
+
+    private List<TieringSplit> generateTableSplits(
+            TableInfo tableInfo,
+            List<PartitionInfo> partitionInfos,
+            @Nullable LakeSnapshot lakeSnapshotInfo)
+            throws Exception {
+        final BucketOffsetsRetriever bucketOffsetsRetriever =
+                new BucketOffsetsRetrieverImpl(flussAdmin, tableInfo.getTablePath());
         // partitioned table
         if (tableInfo.isPartitioned()) {
             Map<Long, String> partitionNameById =
@@ -184,11 +398,16 @@ public class TieringSplitGenerator {
             @Nullable LakeSnapshot lakeSnapshotInfo,
             Map<Integer, Long> latestBucketsOffset) {
         List<TieringSplit> splits = new ArrayList<>();
+        long baseLakeSnapshotId =
+                lakeSnapshotInfo != null ? lakeSnapshotInfo.getSnapshotId() : NO_LAKE_SNAPSHOT_ID;
 
         if (tableInfo.hasPrimaryKey()) {
             // it's primary key table
             // Historical partitions have no local KV snapshots and only tier retained WAL.
             boolean historicalPartition = HISTORICAL_PARTITION_VALUE.equals(partitionName);
+            // TODO: read the KV snapshot of tables with deletion vectors too, see
+            // https://github.com/apache/fluss/issues/5717.
+            boolean deletionVectors = tableInfo.getTableConfig().isDeletionVectorsEnabled();
             KvSnapshots latestKvSnapshots =
                     new KvSnapshots(
                             tableInfo.getTableId(),
@@ -206,6 +425,7 @@ public class TieringSplitGenerator {
                 long latestBucketOffset = latestBucketsOffset.get(bucket);
                 boolean needsKvSnapshot =
                         !historicalPartition
+                                && !deletionVectors
                                 && latestBucketOffset > 0
                                 && lastCommittedBucketOffset == null;
                 if (needsKvSnapshot && !kvSnapshotsFetched) {
@@ -221,7 +441,8 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 latestKvSnapshots,
                                 lastCommittedBucketOffset,
-                                latestBucketOffset)
+                                latestBucketOffset,
+                                baseLakeSnapshotId)
                         .ifPresent(splits::add);
             }
 
@@ -240,7 +461,8 @@ public class TieringSplitGenerator {
                                 tableBucket,
                                 partitionName,
                                 lastCommittedOffset,
-                                latestBucketOffset)
+                                latestBucketOffset,
+                                baseLakeSnapshotId)
                         .ifPresent(splits::add);
             }
         }
@@ -274,7 +496,8 @@ public class TieringSplitGenerator {
             @Nullable String partitionName,
             KvSnapshots latestKvSnapshots,
             @Nullable Long lastCommittedBucketOffset,
-            long latestBucketOffset) {
+            long latestBucketOffset,
+            long baseLakeSnapshotId) {
         if (latestBucketOffset <= 0) {
             LOG.debug(
                     "The latestBucketOffset {} is equals or less than 0, skip generating split for bucket {}",
@@ -295,7 +518,11 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 EARLIEST_OFFSET,
                                 latestBucketOffset,
-                                0));
+                                0,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             } else {
                 // bucket with snapshot, read kv to latest snapshotId + latestOffsetOfSnapshot
                 checkState(latestKvSnapshots.getLogOffset(bucket).isPresent());
@@ -306,7 +533,11 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 latestKvSnapshots.getSnapshotId(bucket).getAsLong(),
                                 latestKvSnapshots.getLogOffset(bucket).getAsLong(),
-                                0));
+                                0,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             }
         } else {
             // the bucket has been tiered, read bounded log
@@ -318,7 +549,11 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 lastCommittedBucketOffset,
                                 latestBucketOffset,
-                                0));
+                                0,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             } else {
                 LOG.debug(
                         "The lastCommittedBucketOffset {} is equals or bigger than latestBucketOffset {}, skip generating split for bucket {}",
@@ -335,7 +570,8 @@ public class TieringSplitGenerator {
             TableBucket tableBucket,
             @Nullable String partitionName,
             @Nullable Long lastCommittedBucketOffset,
-            long latestBucketOffset) {
+            long latestBucketOffset,
+            long baseLakeSnapshotId) {
         if (latestBucketOffset <= 0) {
             LOG.debug(
                     "The latestBucketOffset {} is equals or less than 0, skip generating split for bucket {}",
@@ -353,7 +589,12 @@ public class TieringSplitGenerator {
                             tableBucket,
                             partitionName,
                             EARLIEST_OFFSET,
-                            latestBucketOffset));
+                            latestBucketOffset,
+                            UNKNOWN_NUMBER_OF_SPLITS,
+                            false,
+                            UNKNOWN_SPLIT_INDEX,
+                            UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                            baseLakeSnapshotId));
         } else {
             // the bucket has been tiered, scan remain fluss log
             if (lastCommittedBucketOffset < latestBucketOffset) {
@@ -363,7 +604,12 @@ public class TieringSplitGenerator {
                                 tableBucket,
                                 partitionName,
                                 lastCommittedBucketOffset,
-                                latestBucketOffset));
+                                latestBucketOffset,
+                                UNKNOWN_NUMBER_OF_SPLITS,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             }
         }
         LOG.debug(

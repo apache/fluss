@@ -20,7 +20,9 @@ package org.apache.fluss.client.table.scanner.log;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.LogDecodeException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -31,6 +33,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordReadContext;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.row.InternalRow;
@@ -38,18 +41,23 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationMa
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.Projection;
+import org.apache.fluss.utils.crc.Crc32C;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.nio.channels.ClosedChannelException;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -58,6 +66,11 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
+import static org.apache.fluss.record.LogRecordBatchFormat.crcOffset;
+import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize;
+import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.record.TestData.DATA2;
 import static org.apache.fluss.record.TestData.DATA2_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
@@ -67,6 +80,7 @@ import static org.apache.fluss.record.TestData.DATA2_TABLE_INFO;
 import static org.apache.fluss.record.TestData.DATA2_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
+import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.DataTestUtils.genLogFile;
 import static org.apache.fluss.utils.FlussPaths.remoteLogSegmentDir;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +115,41 @@ class RemoteCompletedFetchTest {
             remoteReadContext.close();
             remoteReadContext = null;
         }
+    }
+
+    @Test
+    void testRemoteSegmentCrossesReadBoundary() throws Exception {
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        File path = new File(tempDir, "bounded.log");
+        try (FileLogRecords records = FileLogRecords.open(path, false, 1024, false)) {
+            for (int i = 0; i < 2; i++) {
+                records.append(
+                        createRecordsWithoutBaseLogOffset(
+                                DATA2_ROW_TYPE,
+                                DEFAULT_SCHEMA_ID,
+                                i * DATA2.size(),
+                                0L,
+                                LOG_MAGIC_VALUE_V0,
+                                DATA2,
+                                LogFormat.ARROW,
+                                true));
+            }
+        }
+        RemoteCompletedFetch fetch =
+                new RemoteCompletedFetch(
+                        bucket,
+                        DATA2_TABLE_PATH,
+                        FileLogRecords.open(path, false),
+                        2L * DATA2.size(),
+                        (long) DATA2.size(),
+                        remoteReadContext,
+                        logScannerStatus,
+                        true,
+                        0L,
+                        () -> {});
+        assertThat(fetch.highWatermark).isEqualTo(2L * DATA2.size());
+        assertThat(fetch.fetchRecords(100)).hasSize(DATA2.size());
+        assertThat(fetch.nextFetchOffset()).isEqualTo(DATA2.size());
     }
 
     @Test
@@ -167,6 +216,7 @@ class RemoteCompletedFetchTest {
                             DATA2_TABLE_PATH,
                             file,
                             10L,
+                            null,
                             context,
                             logScannerStatus,
                             checkCrc,
@@ -175,7 +225,13 @@ class RemoteCompletedFetchTest {
             try {
                 if (checkCrc) {
                     assertThatThrownBy(() -> fetch.fetchRecords(10))
-                            .isInstanceOf(FetchException.class)
+                            .isInstanceOfSatisfying(
+                                    LogDecodeException.class,
+                                    e -> {
+                                        assertThat(e.getTableBucket()).isEqualTo(tableBucket);
+                                        assertThat(e.getOffset()).isZero();
+                                        assertThat(e.getNextOffset()).isEmpty();
+                                    })
                             .hasRootCauseInstanceOf(CorruptMessageException.class);
                 } else {
                     List<ScanRecord> records = fetch.fetchRecords(10);
@@ -190,6 +246,51 @@ class RemoteCompletedFetchTest {
                 fetch.drain();
             }
             assertThat(context.getBufferAllocator().getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void testProjectedPayloadDecodeFailureReportsResumeOffset() throws Exception {
+        byte magic = LOG_MAGIC_VALUE_V0;
+        MemoryLogRecords records =
+                createRecordsWithoutBaseLogOffset(
+                        DATA2_ROW_TYPE,
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        magic,
+                        DATA2,
+                        LogFormat.ARROW,
+                        true);
+        byte[] bytes = new byte[records.sizeInBytes()];
+        records.getMemorySegment().get(records.getPosition(), bytes, 0, bytes.length);
+        MemorySegment segment = MemorySegment.wrap(bytes);
+        int arrowOffset = recordBatchHeaderSize(magic);
+        segment.putInt(arrowOffset, bytes.length - arrowOffset);
+        int schemaOffset = schemaIdOffset(magic);
+        long crc = Crc32C.compute(bytes, schemaOffset, bytes.length - schemaOffset);
+        segment.putInt(crcOffset(magic), (int) crc);
+        File path = new File(tempDir, "invalid-arrow-metadata.log");
+        Files.write(path.toPath(), bytes);
+
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        RemoteCompletedFetch fetch =
+                makeCompletedFetch(
+                        bucket, FileLogRecords.open(path, false), 0L, Projection.of(new int[] {0}));
+        try (LogRecordReadContext context = fetch.readContext) {
+            try {
+                assertThatThrownBy(() -> fetch.fetchRecords(10))
+                        .isInstanceOfSatisfying(
+                                LogDecodeException.class,
+                                e -> {
+                                    assertThat(e.getOffset()).isZero();
+                                    assertThat(e.getNextOffset()).hasValue(DATA2.size());
+                                })
+                        .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                        .hasStackTraceContaining("Invalid Arrow metadata length");
+            } finally {
+                fetch.drain();
+            }
         }
     }
 
@@ -224,6 +325,45 @@ class RemoteCompletedFetchTest {
         // no more records can be read
         scanRecords = completedFetch.fetchRecords(8);
         assertThat(scanRecords.size()).isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @EnumSource(FileReadFailure.class)
+    void testRemoteFileReadFailureRemainsAFetchException(FileReadFailure failure) throws Exception {
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        FileLogRecords file =
+                createFileLogRecords(bucket, DATA2_PHYSICAL_TABLE_PATH, DATA2, LogFormat.ARROW);
+        long scanOffset = 3L;
+        RemoteCompletedFetch fetch = makeCompletedFetch(bucket, file, scanOffset, null);
+        try (LogRecordReadContext context = fetch.readContext) {
+            try {
+                if (failure == FileReadFailure.CLOSED_CHANNEL) {
+                    file.closeHandlers();
+                } else {
+                    try (RandomAccessFile writable = new RandomAccessFile(file.file(), "rw")) {
+                        writable.setLength(
+                                failure == FileReadFailure.TRUNCATED_HEADER
+                                        ? LOG_OVERHEAD - 1
+                                        : file.sizeInBytes() - 1);
+                    }
+                }
+                assertThatThrownBy(() -> fetch.fetchRecords(10))
+                        .isExactlyInstanceOf(FetchException.class)
+                        .hasRootCauseInstanceOf(
+                                failure == FileReadFailure.CLOSED_CHANNEL
+                                        ? ClosedChannelException.class
+                                        : EOFException.class);
+                assertThat(fetch.nextFetchOffset()).isEqualTo(scanOffset);
+            } finally {
+                fetch.drain();
+            }
+        }
+    }
+
+    private enum FileReadFailure {
+        CLOSED_CHANNEL,
+        TRUNCATED_HEADER,
+        TRUNCATED_BATCH
     }
 
     @Test
@@ -362,6 +502,7 @@ class RemoteCompletedFetchTest {
                 DATA2_TABLE_PATH,
                 fileLogRecords,
                 10L,
+                null,
                 LogRecordReadContext.createReadContext(
                         tableInfo,
                         true,

@@ -19,7 +19,7 @@
 //!
 //! This module does not open a lake catalog, generate splits or schedule reads.
 
-use crate::error::planning_client_error;
+use crate::error::{is_retriable_client_error, planning_client_error};
 use crate::partition::PartitionScope;
 use crate::{
     FlussLakeError, FlussLakeLogRange, FlussLakePartitionIdentity, FlussLakeReadContext, Result,
@@ -33,6 +33,8 @@ use fluss::predicate::Predicate;
 use fluss::rpc::message::OffsetSpec;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::time::Duration;
 
 /// Freezes live boundaries after applying the requested partition predicate.
 pub(crate) async fn freeze_read_context(
@@ -79,7 +81,9 @@ pub(crate) async fn freeze_read_context(
             .into_iter()
             .map(|partition| {
                 let count = partition_bucket_count(&partition)?;
-                let (id, name, identity) = partition_identity(partition);
+                let id = Some(partition.get_partition_id());
+                let name = Some(partition.get_partition_name());
+                let identity = partition_identity(&partition);
                 Ok(scope
                     .matches(&identity)?
                     .then_some((id, name, identity, count)))
@@ -265,11 +269,13 @@ async fn validate_source_identity(
     let live_table = admin
         .get_table_info(&table_info.table_path)
         .await
-        .map_err(|error| planning_client_error("recheck source table identity", error))?;
+        .map_err(|error| {
+            crate::error::execution_client_error("recheck source table identity", error)
+        })?;
     context.validate_table(&live_table)
 }
 
-fn retain_live_ranges(
+pub(crate) fn retain_live_ranges(
     captured: Vec<(Option<i64>, Result<Vec<FlussLakeLogRange>>)>,
     live_ids: Result<HashSet<i64>>,
 ) -> Result<Vec<FlussLakeLogRange>> {
@@ -293,7 +299,7 @@ fn retain_live_ranges(
 }
 
 /// Admin resolves legacy counts; never substitute the table default here.
-fn partition_bucket_count(partition: &PartitionInfo) -> Result<i32> {
+pub(crate) fn partition_bucket_count(partition: &PartitionInfo) -> Result<i32> {
     let count = partition.get_bucket_count();
     if count <= 0 {
         return Err(FlussLakeError::PlanningFailed(format!(
@@ -304,20 +310,15 @@ fn partition_bucket_count(partition: &PartitionInfo) -> Result<i32> {
     Ok(count)
 }
 
-fn partition_identity(
-    partition_info: PartitionInfo,
-) -> (Option<i64>, Option<String>, FlussLakePartitionIdentity) {
-    let resolved = partition_info.get_resolved_partition_spec();
-    let key_values = resolved
-        .get_partition_keys()
-        .iter()
-        .cloned()
-        .zip(resolved.get_partition_values().iter().cloned())
-        .collect();
-    (
-        Some(partition_info.get_partition_id()),
-        Some(partition_info.get_partition_name()),
-        FlussLakePartitionIdentity::KeyValues(key_values),
+pub(crate) fn partition_identity(partition: &PartitionInfo) -> FlussLakePartitionIdentity {
+    let resolved = partition.get_resolved_partition_spec();
+    FlussLakePartitionIdentity::KeyValues(
+        resolved
+            .get_partition_keys()
+            .iter()
+            .cloned()
+            .zip(resolved.get_partition_values().iter().cloned())
+            .collect(),
     )
 }
 
@@ -354,7 +355,7 @@ fn collect_snapshot_offsets(
     Ok(offsets)
 }
 
-fn collect_kv_snapshots(
+pub(crate) fn collect_kv_snapshots(
     snapshots: LatestKvSnapshots,
     table_id: i64,
     partition_id: Option<i64>,
@@ -389,30 +390,72 @@ fn collect_kv_snapshots(
     Ok(selected)
 }
 
+// Right after a partition is created, its bucket leaders may not serve offsets yet.
+const OFFSETS_ATTEMPTS: usize = 10;
+const OFFSETS_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const OFFSETS_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
 async fn load_server_offsets(
     admin: &FlussAdmin,
     table_path: &TablePath,
     partition_name: Option<&str>,
     bucket_ids: &[i32],
 ) -> Result<(HashMap<i32, i64>, HashMap<i32, i64>)> {
-    let earliest = list_server_offsets(
-        admin,
+    retry_retriable(
         table_path,
-        partition_name,
-        bucket_ids,
-        OffsetSpec::Earliest,
-    );
-    let latest = list_server_offsets(
-        admin,
-        table_path,
-        partition_name,
-        bucket_ids,
-        OffsetSpec::Latest,
-    );
-    futures::try_join!(earliest, latest)
+        OFFSETS_ATTEMPTS,
+        OFFSETS_INITIAL_BACKOFF,
+        OFFSETS_MAX_BACKOFF,
+        || async {
+            let earliest = list_server_offsets(
+                admin,
+                table_path,
+                partition_name,
+                bucket_ids,
+                OffsetSpec::Earliest,
+            );
+            let latest = list_server_offsets(
+                admin,
+                table_path,
+                partition_name,
+                bucket_ids,
+                OffsetSpec::Latest,
+            );
+            futures::try_join!(earliest, latest)
+        },
+    )
+    .await
 }
 
-async fn list_server_offsets(
+/// Runs `op` again after a retriable client error, with a doubling backoff, up to `attempts`
+/// times in all; then returns its last result.
+async fn retry_retriable<T, F, Fut>(
+    table_path: &TablePath,
+    attempts: usize,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut backoff = initial_backoff;
+    let mut attempt = 1;
+    loop {
+        match op().await {
+            Err(e) if attempt < attempts && is_retriable_client_error(&e) => {
+                log::warn!("Capturing the offsets of {table_path} will retry: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(max_backoff);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) async fn list_server_offsets(
     admin: &FlussAdmin,
     table_path: &TablePath,
     partition_name: Option<&str>,
@@ -441,7 +484,7 @@ async fn list_server_offsets(
     })
 }
 
-fn required_offset(
+pub(crate) fn required_offset(
     offsets: &HashMap<i32, i64>,
     table_bucket: &TableBucket,
     offset_name: &str,
@@ -497,6 +540,51 @@ fn freeze_bucket_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluss::error::FlussError;
+    use std::cell::Cell;
+
+    fn client_error(error: FlussError) -> FlussLakeError {
+        planning_client_error("list offsets", error.to_api_error(None).into())
+    }
+
+    #[tokio::test]
+    async fn offsets_are_listed_again_while_a_leader_is_not_ready() {
+        let path = TablePath::new("db", "t");
+        let calls = Cell::new(0);
+        let result = retry_retriable(&path, 3, Duration::ZERO, Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            let call = calls.get();
+            async move {
+                if call < 3 {
+                    Err(client_error(FlussError::NotLeaderOrFollower))
+                } else {
+                    Ok(call)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), 3);
+
+        // the last attempt's error is returned
+        calls.set(0);
+        let result: Result<()> = retry_retriable(&path, 3, Duration::ZERO, Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            async { Err(client_error(FlussError::LeaderNotAvailableException)) }
+        })
+        .await;
+        assert!(is_retriable_client_error(&result.unwrap_err()));
+        assert_eq!(calls.get(), 3);
+
+        // other errors are returned at once
+        calls.set(0);
+        let result: Result<()> = retry_retriable(&path, 3, Duration::ZERO, Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            async { Err(client_error(FlussError::TableNotExist)) }
+        })
+        .await;
+        assert!(!is_retriable_client_error(&result.unwrap_err()));
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn kv_selection_requires_matching_identity_and_seam() {

@@ -18,6 +18,7 @@
 package org.apache.fluss.server.replica;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
@@ -30,15 +31,19 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
+import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for notify replica lakehouse data info. */
 class NotifyReplicaLakeTableOffsetTest extends ReplicaTestBase {
@@ -86,6 +91,24 @@ class NotifyReplicaLakeTableOffsetTest extends ReplicaTestBase {
         assertThat(replica.getLogTablet().getPendingRecordsLag(manualClock.milliseconds()))
                 .isZero();
         assertThat(replica.getLogTablet().getEstimatedPendingStartTimeMs()).isEqualTo(-1L);
+    }
+
+    @Test
+    void testNotifyCompletesEmptyBatchAndFencesStaleCoordinator() {
+        List<NotifyLakeTableOffsetResponse> responses = new ArrayList<>();
+        replicaManager.notifyLakeTableOffset(
+                new NotifyLakeTableOffsetData(
+                        INITIAL_COORDINATOR_EPOCH + 1, Collections.emptyMap()),
+                responses::add);
+        assertThat(responses).hasSize(1);
+        assertThatThrownBy(
+                        () ->
+                                replicaManager.notifyLakeTableOffset(
+                                        new NotifyLakeTableOffsetData(
+                                                INITIAL_COORDINATOR_EPOCH, Collections.emptyMap()),
+                                        responses::add))
+                .isInstanceOf(InvalidCoordinatorException.class);
+        assertThat(responses).hasSize(1);
     }
 
     private void notifyAndVerify(

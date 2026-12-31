@@ -141,6 +141,9 @@ public interface InternalArray extends DataGetters {
                 final int rowFieldCount = ((RowType) fieldType).getFieldCount();
                 elementGetter = (array, pos) -> array.getRow(pos, rowFieldCount);
                 break;
+            case VARIANT:
+                elementGetter = InternalArray::getVariant;
+                break;
             default:
                 String msg =
                         String.format(
@@ -227,7 +230,7 @@ public interface InternalArray extends DataGetters {
                         };
                 break;
             default:
-                // for primitive types, we can directly return the element getter
+                // Scalar getters, including BYTES and VARIANT, do not retain the storage buffer.
                 elementGetter = createElementGetter(fieldType);
         }
         if (!fieldType.isNullable()) {

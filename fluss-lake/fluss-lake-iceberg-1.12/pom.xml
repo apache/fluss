@@ -455,11 +455,7 @@
                                     <!-- Replaced by the Iceberg 1.12 classes of this module. -->
                                     <artifact>org.apache.fluss:fluss-lake-iceberg-common</artifact>
                                     <excludes>
-                                        <exclude>org/apache/fluss/lake/iceberg/IcebergLakeStoragePlugin.class</exclude>
-                                        <exclude>org/apache/fluss/lake/iceberg/source/IcebergSplitSerializer.class</exclude>
-                                        <exclude>org/apache/fluss/lake/iceberg/tiering/writer/TaskWriterFactory.class</exclude>
-                                        <exclude>org/apache/fluss/lake/iceberg/tiering/writer/GenericRecordAppendOnlyWriter*.class</exclude>
-                                        <exclude>org/apache/fluss/lake/iceberg/tiering/writer/GenericRecordDeltaWriter*.class</exclude>
+                                        <exclude>org/apache/fluss/lake/iceberg/tiering/writer/BaseTaskWriterAdapter.class</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
@@ -500,6 +496,23 @@
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+
+        <!-- Run the Flink tests against Flink 2.2 or 2.3 instead of the default Flink version. -->
+        <profile>
+            <id>flink-2.2</id>
+            <properties>
+                <flink.major.version>2.2</flink.major.version>
+                <flink.version>2.2.0</flink.version>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>flink-2.3</id>
+            <properties>
+                <flink.major.version>2.3</flink.major.version>
+                <flink.version>2.3.0</flink.version>
+            </properties>
         </profile>
     </profiles>
 

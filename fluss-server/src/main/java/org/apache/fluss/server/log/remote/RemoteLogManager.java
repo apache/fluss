@@ -34,7 +34,6 @@ import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.storage.LocalDiskManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
-import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
@@ -149,9 +148,9 @@ public class RemoteLogManager implements Closeable {
         TableBucket tableBucket = replica.getTableBucket();
         PhysicalTablePath physicalTablePath = replica.getPhysicalTablePath();
         LogTablet log = replica.getLogTablet();
-        FsPath remoteLogDir = FlussPaths.remoteLogDir(replica.getRemoteDataDir());
         RemoteLogTablet remoteLog =
-                new RemoteLogTablet(physicalTablePath, tableBucket, remoteLogDir);
+                new RemoteLogTablet(
+                        physicalTablePath, tableBucket, replica.getRemoteLogTabletDir());
         Optional<RemoteLogManifestHandle> remoteLogManifestHandleOpt =
                 zkClient.getRemoteLogManifestHandle(tableBucket);
         if (remoteLogManifestHandleOpt.isPresent()) {
@@ -232,16 +231,14 @@ public class RemoteLogManager implements Closeable {
             return;
         }
 
-        PhysicalTablePath physicalTablePath = replica.getPhysicalTablePath();
         TableBucket tb = replica.getTableBucket();
         // stop the log tiering task for the table bucket.
         stopLogTiering(replica);
 
         if (deleteRemote) {
             LOG.info("Deleting the remote log segments for table-bucket: {}", tb);
-            FsPath remoteLogDir = FlussPaths.remoteLogDir(replica.getRemoteDataDir());
             // delete the remote log of the table bucket.
-            deleteRemoteLog(remoteLogDir, physicalTablePath, tb);
+            deleteRemoteLog(replica.getRemoteLogTabletDir(), tb);
         }
     }
 
@@ -249,7 +246,7 @@ public class RemoteLogManager implements Closeable {
     public int lookupPositionForOffset(RemoteLogSegment remoteLogSegment, long offset) {
         return remoteLogIndexCacheForBucket(remoteLogSegment.tableBucket())
                 .lookupPosition(
-                        remoteLogTablet(remoteLogSegment.tableBucket()).getRemoteLogDir(),
+                        remoteLogTablet(remoteLogSegment.tableBucket()).getRemoteLogTabletDir(),
                         remoteLogSegment,
                         offset);
     }
@@ -272,7 +269,7 @@ public class RemoteLogManager implements Closeable {
         for (RemoteLogSegment segment : remoteLogTablet.findSegmentsByTimestamp(timestamp)) {
             long offset =
                     indexCache.lookupOffsetForTimestamp(
-                            remoteLogTablet.getRemoteLogDir(), segment, timestamp);
+                            remoteLogTablet.getRemoteLogTabletDir(), segment, timestamp);
             // The timestamp index covers the complete physical segment, while overlap handling may
             // expose only a clipped logical range. Clamp a result in the hidden prefix to the
             // logical start, and skip a result in the hidden suffix in favor of the next candidate.
@@ -312,12 +309,11 @@ public class RemoteLogManager implements Closeable {
      * <p>Note: the zk path for {@link RemoteLogManifestHandle} will be deleted by coordinator while
      * table delete.
      */
-    private void deleteRemoteLog(
-            FsPath remoteLogDir, PhysicalTablePath physicalTablePath, TableBucket tableBucket) {
+    private void deleteRemoteLog(FsPath remoteLogTabletDir, TableBucket tableBucket) {
         // delete the file in remote storage.
         try {
             // TODO: maybe need to optimize to delete on specific file path
-            remoteLogStorage.deleteTableBucket(remoteLogDir, physicalTablePath, tableBucket);
+            remoteLogStorage.deleteTableBucket(remoteLogTabletDir);
         } catch (RemoteStorageException e) {
             LOG.error(
                     "Error occurred while deleting remote log for table-bucket: {}",

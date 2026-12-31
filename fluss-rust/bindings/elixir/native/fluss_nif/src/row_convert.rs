@@ -69,6 +69,7 @@ fn field_to_term<'a>(
     }
 
     match data_type {
+        DataType::Variant(_) => Err("VARIANT row conversion is not supported".into()),
         DataType::Boolean(_) => {
             let v = getters.get_boolean(pos).map_err(|e| e.to_string())?;
             Ok(v.encode(env))
@@ -429,6 +430,7 @@ fn term_to_datum<'a>(
     }
 
     match data_type {
+        DataType::Variant(_) => Err("VARIANT row conversion is not supported".into()),
         DataType::Boolean(_) => {
             let v: bool = term.decode().map_err(|_| "expected boolean")?;
             Ok(v.into())
@@ -553,6 +555,7 @@ pub fn write_datum_into_array(
 ) -> Result<(), String> {
     match datum {
         Datum::Null => writer.set_null_at(i),
+        Datum::Variant(_) => return Err("VARIANT writes are not supported".into()),
         Datum::Bool(v) => writer.write_boolean(i, v),
         Datum::Int8(v) => writer.write_byte(i, v),
         Datum::Int16(v) => writer.write_short(i, v),

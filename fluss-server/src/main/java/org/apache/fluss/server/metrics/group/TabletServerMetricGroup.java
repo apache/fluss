@@ -30,11 +30,13 @@ import org.apache.fluss.metrics.SimpleCounter;
 import org.apache.fluss.metrics.ThreadSafeSimpleCounter;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.registry.MetricRegistry;
-import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
+import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -45,6 +47,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private static final int WINDOW_SIZE = 1024;
 
     private final Map<TablePath, TableMetricGroup> metricGroupByTable = new ConcurrentHashMap<>();
+    private final Map<Long, TableMetricGroup> metricGroupByIndexTable = new ConcurrentHashMap<>();
 
     protected final String clusterId;
     protected final String rack;
@@ -77,18 +80,24 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private final Counter isrShrinks;
     private final Counter isrExpands;
     private final Counter failedIsrUpdates;
+    private final Counter indexReplicationRetries;
 
     /** Suppliers for shared block cache usage, set by KvManager when shared cache is enabled. */
     private volatile LongSupplier sharedBlockCacheUsageSupplier = () -> 0L;
 
     private volatile LongSupplier sharedBlockCachePinnedUsageSupplier = () -> 0L;
 
-    private volatile long sharedBlockCacheCapacity;
+    private volatile LongSupplier sharedBlockCacheCapacity = () -> 0L;
+
+    private volatile LongSupplier sharedCacheMemoryUsageSupplier =
+            () -> sharedBlockCacheUsageSupplier.getAsLong();
 
     /** Supplier for shared write buffer usage, set by KvManager. */
     private volatile LongSupplier sharedWriteBufferUsageSupplier = () -> 0L;
 
-    private volatile long sharedWriteBufferCapacity;
+    private volatile LongSupplier sharedWriteBufferCapacity = () -> 0L;
+
+    private volatile boolean managedRocksDBMemory;
 
     public TabletServerMetricGroup(
             MetricRegistry registry, String clusterId, String rack, String hostname, int serverId) {
@@ -151,6 +160,8 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         isrShrinks = new SimpleCounter();
         meter(MetricNames.ISR_SHRINKS_RATE, new MeterView(isrShrinks));
         failedIsrUpdates = new SimpleCounter();
+        indexReplicationRetries =
+                counter(MetricNames.INDEX_REPLICATION_RETRIES_TOTAL, new ThreadSafeSimpleCounter());
         meter(MetricNames.FAILED_ISR_UPDATES_RATE, new MeterView(failedIsrUpdates));
 
         // Register server-level RocksDB aggregated metrics
@@ -162,28 +173,38 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
      * all tables.
      */
     private void registerServerRocksDBMetrics() {
-        // Total memory usage across all RocksDB instances in this server.
-        // When shared block cache is enabled, per-tablet stats exclude block cache,
-        // so we add the shared block cache usage once separately.
-        gauge(
-                MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL,
-                () ->
-                        metricGroupByTable.values().stream()
-                                        .flatMap(TableMetricGroup::allRocksDBStatistics)
-                                        .mapToLong(RocksDBStatistics::getTotalMemoryUsage)
-                                        .sum()
-                                + sharedBlockCacheUsageSupplier.getAsLong());
+        gauge(MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL, this::getRocksDBMemoryUsageTotal);
         gauge(
                 MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_USAGE,
                 () -> sharedBlockCacheUsageSupplier.getAsLong());
-        gauge(MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_CAPACITY, () -> sharedBlockCacheCapacity);
+        gauge(
+                MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_CAPACITY,
+                () -> sharedBlockCacheCapacity.getAsLong());
         gauge(
                 MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_PINNED_USAGE,
                 () -> sharedBlockCachePinnedUsageSupplier.getAsLong());
         gauge(
                 MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_USAGE,
                 () -> sharedWriteBufferUsageSupplier.getAsLong());
-        gauge(MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY, () -> sharedWriteBufferCapacity);
+        gauge(
+                MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY,
+                () -> sharedWriteBufferCapacity.getAsLong());
+    }
+
+    private long getRocksDBMemoryUsageTotal() {
+        boolean managed = managedRocksDBMemory;
+        // Count the shared cache once. In managed mode it already includes table readers.
+        return Stream.concat(
+                                metricGroupByTable.values().stream(),
+                                metricGroupByIndexTable.values().stream())
+                        .flatMap(TableMetricGroup::allRocksDBStatistics)
+                        .mapToLong(
+                                stats ->
+                                        managed
+                                                ? stats.getMemTableMemoryUsage()
+                                                : stats.getTotalMemoryUsage())
+                        .sum()
+                + sharedCacheMemoryUsageSupplier.getAsLong();
     }
 
     /**
@@ -201,7 +222,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
                 checkNotNull(pinnedUsageSupplier, "pinnedUsageSupplier must not be null");
         this.sharedBlockCacheUsageSupplier = checkedUsageSupplier;
         this.sharedBlockCachePinnedUsageSupplier = checkedPinnedUsageSupplier;
-        this.sharedBlockCacheCapacity = capacity;
+        this.sharedBlockCacheCapacity = () -> capacity;
     }
 
     /**
@@ -216,7 +237,27 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     public void setSharedWriteBufferMetrics(LongSupplier usageSupplier, long capacity) {
         this.sharedWriteBufferUsageSupplier =
                 checkNotNull(usageSupplier, "usageSupplier must not be null");
-        this.sharedWriteBufferCapacity = capacity;
+        this.sharedWriteBufferCapacity = () -> capacity;
+    }
+
+    /**
+     * Sets live shared metrics. Cache usage includes the write buffer reservation. The cache
+     * contribution to the total memory estimate excludes the reservation.
+     */
+    public void setManagedRocksDBMemoryMetrics(
+            LongSupplier cacheUsage,
+            LongSupplier pinnedUsage,
+            LongSupplier cacheCapacity,
+            LongSupplier writeUsage,
+            LongSupplier writeCapacity,
+            LongSupplier cacheMemoryUsage) {
+        this.managedRocksDBMemory = true;
+        this.sharedBlockCacheUsageSupplier = checkNotNull(cacheUsage);
+        this.sharedBlockCachePinnedUsageSupplier = checkNotNull(pinnedUsage);
+        this.sharedBlockCacheCapacity = checkNotNull(cacheCapacity);
+        this.sharedWriteBufferUsageSupplier = checkNotNull(writeUsage);
+        this.sharedWriteBufferCapacity = checkNotNull(writeCapacity);
+        this.sharedCacheMemoryUsageSupplier = checkNotNull(cacheMemoryUsage);
     }
 
     /**
@@ -317,6 +358,18 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         return failedIsrUpdates;
     }
 
+    /** Returns the node-wide index retry counter. */
+    public Counter indexReplicationRetries() {
+        return indexReplicationRetries;
+    }
+
+    /** Registers gauges backed by live node and replica state. */
+    public void registerIndexReplicationGauges(
+            DoubleSupplier bufferUsageRatio, LongSupplier maxSyncLagOffsets) {
+        gauge(MetricNames.INDEX_REPLICATION_BUFFER_USAGE_RATIO, bufferUsageRatio::getAsDouble);
+        gauge(MetricNames.INDEX_REPLICATION_MAX_SYNC_LAG_OFFSETS, maxSyncLagOffsets::getAsLong);
+    }
+
     // ------------------------------------------------------------------------
     //  table buckets groups
     // ------------------------------------------------------------------------
@@ -330,18 +383,38 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         return tableMetricGroup.addBucketMetricGroup(physicalTablePath.getPartitionName(), bucket);
     }
 
+    /** Index tables share their owner's path but not its metric registry or bucket groups. */
+    public BucketMetricGroup addIndexBucketMetricGroup(
+            TablePath ownerTablePath, TableBucket bucket, boolean isKvTable) {
+        return metricGroupByIndexTable
+                .computeIfAbsent(
+                        bucket.getTableId(),
+                        id ->
+                                new TableMetricGroup(
+                                        NOPMetricRegistry.INSTANCE,
+                                        ownerTablePath,
+                                        isKvTable,
+                                        this))
+                .addBucketMetricGroup(null, bucket);
+    }
+
+    /** Releases the physical index group after its last bucket stops. */
+    public void removeIndexBucketMetricGroup(TableBucket bucket) {
+        removeBucketMetricGroup(metricGroupByIndexTable, bucket.getTableId(), bucket);
+    }
+
     public void removeTableBucketMetricGroup(TablePath tablePath, TableBucket bucket) {
-        // get the metric group of the table
-        TableMetricGroup tableMetricGroup = metricGroupByTable.get(tablePath);
-        // if get the table metric group
+        removeBucketMetricGroup(metricGroupByTable, tablePath, bucket);
+    }
+
+    private static <K> void removeBucketMetricGroup(
+            Map<K, TableMetricGroup> groups, K key, TableBucket bucket) {
+        TableMetricGroup tableMetricGroup = groups.get(key);
         if (tableMetricGroup != null) {
-            // remove the bucket metric group
             tableMetricGroup.removeBucketMetricGroup(bucket);
-            // if no any bucket groups remain in the physical table metrics group,
-            // close and remove the physical table metric group
             if (tableMetricGroup.bucketGroupsCount() == 0) {
                 tableMetricGroup.close();
-                metricGroupByTable.remove(tablePath);
+                groups.remove(key);
             }
         }
     }

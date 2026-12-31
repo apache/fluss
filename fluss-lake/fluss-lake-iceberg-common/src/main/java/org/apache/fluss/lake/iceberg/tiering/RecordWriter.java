@@ -18,31 +18,34 @@
 package org.apache.fluss.lake.iceberg.tiering;
 
 import org.apache.fluss.lake.iceberg.utils.IcebergUtils;
+import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.types.RowType;
 
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.TaskWriter;
-import org.apache.iceberg.io.WriteResult;
 
-/** A base interface to write {@link LogRecord} to Iceberg. */
-public abstract class RecordWriter implements AutoCloseable {
+import java.io.IOException;
+
+/** Base writer for tiering one Fluss bucket to Iceberg. */
+public abstract class RecordWriter implements LakeWriter<IcebergWriteResult> {
 
     protected final TaskWriter<Record> taskWriter;
-    protected final Schema icebergSchema;
+    protected final Table icebergTable;
     protected final int bucket;
     protected final FlussRecordAsIcebergRecord flussRecordAsIcebergRecord;
 
     public RecordWriter(
             TaskWriter<Record> taskWriter,
-            Schema icebergSchema,
+            Table icebergTable,
             RowType flussRowType,
             TableBucket tableBucket) {
         this.taskWriter = taskWriter;
-        this.icebergSchema = icebergSchema;
+        this.icebergTable = icebergTable;
         this.bucket = tableBucket.getBucket();
+        Schema icebergSchema = icebergTable.schema();
         this.flussRecordAsIcebergRecord =
                 new FlussRecordAsIcebergRecord(
                         tableBucket.getBucket(),
@@ -51,15 +54,13 @@ public abstract class RecordWriter implements AutoCloseable {
                         IcebergUtils.isLegacyTable(icebergSchema));
     }
 
-    public abstract void write(LogRecord record) throws Exception;
-
-    public WriteResult complete() throws Exception {
-        // Complete the task writer and get write result
-        return taskWriter.complete();
+    @Override
+    public IcebergWriteResult complete() throws IOException {
+        return new IcebergWriteResult(taskWriter.complete(), icebergTable.specs(), null);
     }
 
     @Override
-    public void close() throws Exception {
+    public void close() throws IOException {
         if (taskWriter != null) {
             taskWriter.close();
         }

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.tiering.source.split;
 
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
 import org.apache.fluss.metadata.TableBucket;
@@ -27,7 +28,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.util.Collections;
 
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_SPLIT_INDEX;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_TIERING_ROUND_TIMESTAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -51,7 +56,8 @@ class TieringSplitSerializerTest {
         TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
         String partitionName = isPartitionedTable ? "1024" : null;
         TieringSnapshotSplit tieringSplit =
-                new TieringSnapshotSplit(path, bucket, partitionName, 0L, 200L, 10);
+                new TieringSnapshotSplit(
+                        path, bucket, partitionName, 0L, 200L, 10, false, 2, 2000L, 7L);
 
         byte[] serialized = serializer.serialize(new FlinkTieringSplit(tieringSplit));
         FlinkTieringSplit deserializedFlinkSplit =
@@ -76,8 +82,8 @@ class TieringSplitSerializerTest {
 
         String expectedSplitString =
                 isPartitionedTable
-                        ? "TieringSnapshotSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1}"
-                        : "TieringSnapshotSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1}";
+                        ? "TieringSnapshotSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}"
+                        : "TieringSnapshotSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}";
         assertThat(new TieringSnapshotSplit(path, bucket, partitionName, 0L, 200L, 30).toString())
                 .isEqualTo(expectedSplitString);
     }
@@ -89,13 +95,35 @@ class TieringSplitSerializerTest {
         TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
         String partitionName = isPartitionedTable ? "1024" : null;
         TieringLogSplit tieringSplit =
-                new TieringLogSplit(path, bucket, partitionName, 100, 200, 40);
+                new TieringLogSplit(path, bucket, partitionName, 100, 200, 40, false, 2, 2000L, 7L);
 
         byte[] serialized = serializer.serialize(new FlinkTieringSplit(tieringSplit));
         FlinkTieringSplit deserializedFlinkSplit =
                 serializer.deserialize(serializer.getVersion(), serialized);
         TieringLogSplit deserializedSplit = deserializedFlinkSplit.unwrap().asTieringLogSplit();
         assertThat(deserializedSplit).isEqualTo(tieringSplit);
+    }
+
+    @Test
+    void testLakeFileChangeSplitSerde() throws Exception {
+        assertThat(serializer.getVersion()).isZero();
+        LakeFileChangeSplit split =
+                new LakeFileChangeSplit(
+                        partitionedTablePath,
+                        partitionedTableBucket,
+                        "1024",
+                        4,
+                        2,
+                        2000,
+                        15,
+                        17,
+                        Collections.singletonList(new byte[100000]),
+                        Collections.singletonList("old.parquet"));
+        byte[] serialized = serializer.serialize(new FlinkTieringSplit(split));
+        LakeFileChangeSplit restored =
+                (LakeFileChangeSplit)
+                        serializer.deserialize(serializer.getVersion(), serialized).unwrap();
+        assertThat(restored).usingRecursiveComparison().isEqualTo(split);
     }
 
     @Test
@@ -125,17 +153,41 @@ class TieringSplitSerializerTest {
 
         String expectedSplitString =
                 isPartitionedTable
-                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1}"
-                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1}";
+                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}"
+                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}";
         assertThat(new TieringLogSplit(path, bucket, partitionName, 100, 200, 2).toString())
                 .isEqualTo(expectedSplitString);
+        assertThat(
+                        new TieringLogSplit(
+                                        path,
+                                        bucket,
+                                        partitionName,
+                                        100,
+                                        200,
+                                        2,
+                                        false,
+                                        0,
+                                        1000L,
+                                        7L)
+                                .toString())
+                .contains("baseLakeSnapshotId=7");
     }
 
     @Test
     void testSkipCurrentRoundSerde() throws Exception {
         // Test TieringSnapshotSplit with skipCurrentRound set at creation
         TieringSnapshotSplit snapshotSplitWithSkipCurrentRound =
-                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10, true);
+                new TieringSnapshotSplit(
+                        tablePath,
+                        tableBucket,
+                        null,
+                        0L,
+                        200L,
+                        10,
+                        true,
+                        UNKNOWN_SPLIT_INDEX,
+                        UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                        NO_LAKE_SNAPSHOT_ID);
         byte[] serialized =
                 serializer.serialize(new FlinkTieringSplit(snapshotSplitWithSkipCurrentRound));
         TieringSnapshotSplit deserializedSnapshotSplit =
@@ -158,7 +210,7 @@ class TieringSplitSerializerTest {
 
         // Test TieringSnapshotSplit with skipCurrentRound set after creation
         TieringSnapshotSplit snapshotSplit =
-                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10, false);
+                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10);
         assertThat(snapshotSplit.shouldSkipCurrentRound()).isFalse();
         snapshotSplit.skipCurrentRound();
         assertThat(snapshotSplit.shouldSkipCurrentRound()).isTrue();
@@ -172,8 +224,7 @@ class TieringSplitSerializerTest {
         assertThat(deserializedSnapshotSplit).isEqualTo(snapshotSplit);
 
         // Test TieringLogSplit with skipCurrentRound set after creation
-        TieringLogSplit logSplit =
-                new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40, false);
+        TieringLogSplit logSplit = new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40);
         assertThat(logSplit.shouldSkipCurrentRound()).isFalse();
         logSplit.skipCurrentRound();
         assertThat(logSplit.shouldSkipCurrentRound()).isTrue();
@@ -190,7 +241,17 @@ class TieringSplitSerializerTest {
     @Test
     void testTieringRoundTimestampSerde() throws Exception {
         TieringSnapshotSplit snapshotSplit =
-                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10, 0, 1000L);
+                new TieringSnapshotSplit(
+                        tablePath,
+                        tableBucket,
+                        null,
+                        0L,
+                        200L,
+                        10,
+                        false,
+                        0,
+                        1000L,
+                        NO_LAKE_SNAPSHOT_ID);
         byte[] serialized = serializer.serialize(new FlinkTieringSplit(snapshotSplit));
         TieringSnapshotSplit deserializedSnapshotSplit =
                 serializer
@@ -202,7 +263,17 @@ class TieringSplitSerializerTest {
         assertThat(deserializedSnapshotSplit.getTieringRoundTimestamp()).isEqualTo(1000L);
 
         TieringLogSplit logSplit =
-                new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40, 2, 2000L);
+                new TieringLogSplit(
+                        tablePath,
+                        tableBucket,
+                        null,
+                        100,
+                        200,
+                        40,
+                        false,
+                        2,
+                        2000L,
+                        NO_LAKE_SNAPSHOT_ID);
         serialized = serializer.serialize(new FlinkTieringSplit(logSplit));
         TieringLogSplit deserializedLogSplit =
                 serializer
@@ -223,7 +294,7 @@ class TieringSplitSerializerTest {
 
         TieringSnapshotSplit snapshotSplit =
                 new TieringSnapshotSplit(
-                        tablePath, tableBucket, null, 1L, 100L, 3, false, 0, 5000L);
+                        tablePath, tableBucket, null, 1L, 100L, 3, false, 0, 5000L, 7L);
         FlinkTieringSplit flinkSnapshotSplit = new FlinkTieringSplit(snapshotSplit);
         assertThat(flinkSnapshotSplit.splitId()).isEqualTo(snapshotSplit.splitId());
         assertThat(flinkSnapshotSplit.unwrap()).isSameAs(snapshotSplit);

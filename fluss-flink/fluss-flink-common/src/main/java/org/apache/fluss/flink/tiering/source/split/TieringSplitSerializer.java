@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.tiering.source.split;
 
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
@@ -30,6 +31,8 @@ import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.apache.fluss.client.tiering.TieringSplit.TIERING_LOG_SPLIT_FLAG;
 import static org.apache.fluss.client.tiering.TieringSplit.TIERING_SNAPSHOT_SPLIT_FLAG;
@@ -93,6 +96,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         // write split metadata for this tiering round
         out.writeInt(split.getSplitIndex());
         out.writeLong(split.getTieringRoundTimestamp());
+        out.writeLong(split.getBaseLakeSnapshotId());
         if (split.isTieringSnapshotSplit()) {
             // Snapshot split
             TieringSnapshotSplit tieringSnapshotSplit = split.asTieringSnapshotSplit();
@@ -100,6 +104,18 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
             out.writeLong(tieringSnapshotSplit.getSnapshotId());
             // write log offset of snapshot
             out.writeLong(tieringSnapshotSplit.getLogOffsetOfSnapshot());
+        } else if (split instanceof LakeFileChangeSplit) {
+            LakeFileChangeSplit fileChangeSplit = (LakeFileChangeSplit) split;
+            out.writeLong(fileChangeSplit.getTargetLakeSnapshotId());
+            out.writeInt(fileChangeSplit.getAddedFileSplits().size());
+            for (byte[] task : fileChangeSplit.getAddedFileSplits()) {
+                out.writeInt(task.length);
+                out.write(task);
+            }
+            out.writeInt(fileChangeSplit.getRemovedFileNames().size());
+            for (String file : fileChangeSplit.getRemovedFileNames()) {
+                out.writeUTF(file);
+            }
         } else {
             // Log split
             TieringLogSplit tieringLogSplit = split.asTieringLogSplit();
@@ -148,6 +164,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         boolean skipCurrentRound = in.readBoolean();
         int splitIndex = in.readInt();
         long tieringRoundTimestamp = in.readLong();
+        long baseLakeSnapshotId = in.readLong();
 
         TieringSplit tieringSplit;
         if (splitKind == TIERING_SNAPSHOT_SPLIT_FLAG) {
@@ -165,11 +182,12 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
                             numberOfSplits,
                             skipCurrentRound,
                             splitIndex,
-                            tieringRoundTimestamp);
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
         } else if (splitKind == TIERING_LOG_SPLIT_FLAG) {
             // deserialize starting offset
             long startingOffset = in.readLong();
-            // deserialize starting offset
+            // deserialize stopping offset
             long stoppingOffset = in.readLong();
             tieringSplit =
                     new TieringLogSplit(
@@ -181,7 +199,34 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
                             numberOfSplits,
                             skipCurrentRound,
                             splitIndex,
-                            tieringRoundTimestamp);
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
+        } else if (splitKind == TieringSplit.LAKE_FILE_CHANGE_SPLIT_FLAG) {
+            long targetLakeSnapshotId = in.readLong();
+            List<byte[]> addedFiles = new ArrayList<>();
+            List<String> removedFiles = new ArrayList<>();
+            int added = in.readInt();
+            for (int i = 0; i < added; i++) {
+                byte[] task = new byte[in.readInt()];
+                in.readFully(task);
+                addedFiles.add(task);
+            }
+            int removed = in.readInt();
+            for (int i = 0; i < removed; i++) {
+                removedFiles.add(in.readUTF());
+            }
+            tieringSplit =
+                    new LakeFileChangeSplit(
+                            tablePath,
+                            tableBucket,
+                            partitionName,
+                            numberOfSplits,
+                            splitIndex,
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId,
+                            targetLakeSnapshotId,
+                            addedFiles,
+                            removedFiles);
         } else {
             throw new IOException("Unknown split kind " + splitKind);
         }

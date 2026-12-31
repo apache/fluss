@@ -23,6 +23,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
@@ -41,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 
+import static org.apache.flink.configuration.Configuration.fromMap;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.validateDistributionModeForMergeEngine;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkRowType;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -80,7 +82,7 @@ public class FlussSinkBuilder<InputT> {
     // Optional list of columns for partial update. When set, upsert will only update these columns.
     // The primary key columns must be fully specified in this list.
     private List<String> partialUpdateColumns;
-    // Optional producer ID for undo recovery. If not set, defaults to the Flink job ID.
+    // Optional producer ID for undo recovery. The default is scoped to the job and target table.
     private String producerId;
 
     /** Set the bootstrap server for the sink. */
@@ -142,11 +144,12 @@ public class FlussSinkBuilder<InputT> {
     }
 
     /**
-     * Set the producer ID for undo recovery. If not set, defaults to the Flink job ID.
+     * Set the producer ID for undo recovery. If not set, the ID is derived from the Flink job ID
+     * and the Fluss target table ID.
      *
      * <p>This option is useful for testing or when you need to maintain the same producer ID across
-     * different job submissions. The producer ID is used to track producer offsets for undo
-     * recovery during checkpoint restoration.
+     * different job submissions. Use distinct IDs for different targets. The producer ID is used to
+     * recover offsets when no Flink checkpoint state is available.
      *
      * @param producerId the producer ID to use
      * @return this builder
@@ -213,6 +216,14 @@ public class FlussSinkBuilder<InputT> {
         MergeEngineType mergeEngineType =
                 tableInfo.getTableConfig().getMergeEngineType().orElse(null);
         boolean enableUndoRecovery = mergeEngineType == MergeEngineType.AGGREGATION;
+        boolean enableRetract =
+                fromMap(configOptions).get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
+        checkArgument(
+                !enableRetract || mergeEngineType == MergeEngineType.AGGREGATION,
+                "sink.enable-retract requires an aggregation table.");
+        checkArgument(
+                !enableRetract || flussConfig.get(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE),
+                "sink.enable-retract requires 'client.writer.enable-idempotence' to be enabled.");
 
         if (isUpsert) {
             // Validate distribution mode for primary key tables with merge engine
@@ -237,7 +248,8 @@ public class FlussSinkBuilder<InputT> {
                             distributionMode,
                             serializationSchema,
                             enableUndoRecovery,
-                            producerId);
+                            producerId,
+                            enableRetract);
         } else {
             LOG.info("Initializing Fluss append sink writer ...");
             writerBuilder =
@@ -250,6 +262,9 @@ public class FlussSinkBuilder<InputT> {
                             partitionKeys,
                             lakeFormat,
                             distributionMode,
+                            tableInfo.getTableConfig().getStatisticsColumns(),
+                            configOptions.get(
+                                    FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS.key()),
                             serializationSchema);
         }
 

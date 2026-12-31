@@ -48,6 +48,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link Cluster}. */
 class ClusterTest {
+    @Test
+    void testIndexRoutingCount() {
+        IndexMetadata index = new IndexMetadata(12L, 1L, TablePath.of("db", "orders"), "idx", 4);
+        Cluster cluster =
+                new Cluster(
+                        Collections.emptyMap(),
+                        null,
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        Collections.singletonMap(12L, index),
+                        Collections.emptyMap());
+        assertThat(cluster.getBucketCount(TableOrPartition.of(12L, null))).contains(4);
+        assertThat(cluster.getBucketCount(TableOrPartition.of(12L, 1L))).isEmpty();
+    }
+
     private static final ServerNode COORDINATOR_SERVER =
             new ServerNode(0, "localhost", 98, ServerType.COORDINATOR);
     private static final ServerNode[] NODES =

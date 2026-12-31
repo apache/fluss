@@ -55,6 +55,11 @@ public class CoordinatorMetadataCache implements ServerMetadataCache {
     }
 
     @Override
+    public Optional<PartitionTombstone> getPartitionTombstone(long tableId) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<ServerNode> getTabletServer(int serverId, String listenerName) {
         Map<Integer, ServerInfo> aliveTabletServers = metadataSnapshot.aliveTabletServers;
         return aliveTabletServers.containsKey(serverId)
@@ -77,8 +82,7 @@ public class CoordinatorMetadataCache implements ServerMetadataCache {
 
     /**
      * Returns the alive tablet servers on the given listener by server id, each carrying its {@link
-     * ServerTag}, or no tag if it has none. The servers and their tags are read from the same
-     * metadata snapshot.
+     * ServerTag} and reported software version when available, from the same metadata snapshot.
      */
     public Map<Integer, ServerNode> getAllAliveTabletServersWithTags(String listenerName) {
         NodeMetadataSnapshot snapshot = metadataSnapshot;
@@ -94,7 +98,8 @@ public class CoordinatorMetadataCache implements ServerMetadataCache {
                                 node.port(),
                                 node.serverType(),
                                 node.rack(),
-                                snapshot.serverTags.get(entry.getKey())));
+                                snapshot.serverTags.get(entry.getKey()),
+                                node.softwareVersion()));
             }
         }
         return serverNodes;

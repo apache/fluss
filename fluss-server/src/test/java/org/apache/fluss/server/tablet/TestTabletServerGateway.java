@@ -46,6 +46,8 @@ import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenRequest;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataRequest;
@@ -97,6 +99,8 @@ import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
+import org.apache.fluss.rpc.messages.PutIndexResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
@@ -205,8 +209,21 @@ public class TestTabletServerGateway implements TabletServerGateway {
     }
 
     @Override
+    public CompletableFuture<PutIndexResponse> putIndex(PutIndexRequest request) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
         CompletableFuture<PutKvResponse> response = new CompletableFuture<>();
+        requests.add(Tuple2.of(request, response));
+        return response;
+    }
+
+    @Override
+    public CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            GetDeletionVectorsRequest request) {
+        CompletableFuture<GetDeletionVectorsResponse> response = new CompletableFuture<>();
         requests.add(Tuple2.of(request, response));
         return response;
     }

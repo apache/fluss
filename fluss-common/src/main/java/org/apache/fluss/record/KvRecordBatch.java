@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.row.decode.RowDecoder;
@@ -61,7 +62,8 @@ public interface KvRecordBatch {
     short schemaId();
 
     /**
-     * Get the record format version of this record batch (i.e its magic value).
+     * Get the base format version of this record batch (i.e. its magic value). Batch attributes
+     * describe optional record fields such as the mutation type.
      *
      * @return the magic byte
      */
@@ -98,6 +100,14 @@ public interface KvRecordBatch {
     int getRecordCount();
 
     /**
+     * Returns whether records in this batch carry explicit {@link MutationType} values.
+     *
+     * @return {@code true} if each record carries an explicit mutation type
+     */
+    @Internal
+    boolean hasMutationType();
+
+    /**
      * Get the iterable of {@link KvRecord} in this batch.
      *
      * @param readContext The context to read records from the record batch
@@ -118,5 +128,14 @@ public interface KvRecordBatch {
          * @param schemaId the schema of the kv records
          */
         RowDecoder getRowDecoder(int schemaId);
+
+        /**
+         * Gets the row decoder for conditional delete records of the given schema, which may carry
+         * nulls in non-sequence NOT NULL columns.
+         *
+         * @param schemaId the schema of the kv records
+         */
+        @Internal
+        RowDecoder getDeleteRowDecoder(int schemaId);
     }
 }

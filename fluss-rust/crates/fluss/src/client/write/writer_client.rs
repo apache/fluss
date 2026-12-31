@@ -20,7 +20,6 @@ use crate::bucketing::BucketingFunction;
 use crate::client::admin::FlussAdmin;
 use crate::client::metadata::Metadata;
 use crate::client::write::IdempotenceManager;
-use crate::client::write::broadcast;
 use crate::client::write::bucket_assigner::{
     BucketAssigner, HashBucketAssigner, RoundRobinBucketAssigner, StickyBucketAssigner,
 };
@@ -282,9 +281,7 @@ impl WriterClient {
                 warn!("Graceful shutdown timed out after {timeout:?}, force closing");
                 join_handle.abort();
                 let _ = join_handle.await; // Wait for cancellation to complete
-                self.accumulate.abort_batches(broadcast::Error::Client {
-                    message: "Writer force closed (shutdown timeout exceeded)".to_string(),
-                });
+                self.accumulate.force_close();
             }
         }
         Ok(())

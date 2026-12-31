@@ -28,7 +28,7 @@ import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandler;
 import java.util.List;
 
 /** A network protocol plugin that provides the server side implementation of a network protocol. */
-public interface NetworkProtocolPlugin extends Plugin {
+public interface NetworkProtocolPlugin extends Plugin, AutoCloseable {
 
     String FLUSS_PROTOCOL_NAME = RequestType.FLUSS.name();
     String KAFKA_PROTOCOL_NAME = RequestType.KAFKA.name();
@@ -54,4 +54,8 @@ public interface NetworkProtocolPlugin extends Plugin {
      * protocol.
      */
     RequestHandler<?> createRequestHandler(RpcGatewayService service);
+
+    /** Releases the resources of the plugin, such as threads, when the server shuts down. */
+    @Override
+    default void close() {}
 }

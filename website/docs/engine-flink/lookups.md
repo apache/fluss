@@ -298,6 +298,18 @@ ON `o`.`o_custkey` = `s`.`cs_custkey` AND `o`.`o_orderstatus` = `s`.`cs_ordersta
 Fluss looks up by the bucket key and the primary key columns that directly follow it among the join keys. The other join keys are filtered after the lookup, so a join on `cs_custkey` and `cs_date` looks up by `cs_custkey` only.
 On legacy tables (`table.kv.format-version` 1) with Paimon as the lake format, Fluss looks up by the bucket key only, and the other join keys are filtered after the lookup.
 
+## Secondary Index Lookup
+
+For a table with secondary indexes, Fluss first tries the complete primary key, then a primary key prefix that includes the bucket and partition keys. Otherwise, the equality conditions must cover every column of an eligible secondary index. A global secondary index can match rows in different partitions without a partition key in the join condition.
+
+For example, given an index on `(user_id, region)`, a join on `region`, `user_id` and `status` looks up the first two columns and filters the returned rows by `status`. A join on `user_id` alone cannot use this index.
+
+By default, only SYNC indexes are eligible. Set `lookup.allow-async-index` to `true` if the application can tolerate missing recent matches. This option controls index visibility independently of `lookup.async`, which controls how Flink issues requests. Both synchronous and asynchronous requests support `NONE` and `PARTIAL` caching. Secondary index lookups do not support `FULL` caching or `lookup.insert-if-not-exists`.
+
+Global index lookups cover only active Fluss partitions and do not fall back to historical partitions in the data lake. In Flink 2.2 and 2.3, the catalog exposes only SYNC secondary indexes to the planner, even when `lookup.allow-async-index` is enabled for runtime lookups.
+
+The server currently rejects creation of tables with secondary indexes.
+
 ## Lookup Shuffle
 
 For Flink 2.2 and later, lookup custom shuffle can be enabled with the standard Flink lookup hint:
@@ -394,7 +406,7 @@ native allocations consume additional memory. These settings are per instance, n
 or a hard process-memory limit. The `rocksdbEstimatedMemoryBytes` gauge estimates memtable,
 table-reader and block-cache memory; it excludes other native overhead and the OS page cache.
 
-Provide sufficient TaskManager disk space under `client.scanner.io.tmpdir` for the cached buckets.
+Provide sufficient TaskManager disk space under `client.io.tmpdir` for the cached buckets.
 When lookup parallelism exceeds the bucket count, a bucket may be cached by more than one subtask;
 increasing parallelism beyond the bucket count does not keep reducing each instance's data size.
 The cache is rebuilt on task restart and removed when the task closes. INFO logs report the absolute

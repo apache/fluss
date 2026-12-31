@@ -28,6 +28,7 @@ import org.apache.fluss.exception.ScannerExpiredException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
@@ -59,6 +60,8 @@ import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -87,6 +90,8 @@ import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
+import org.apache.fluss.rpc.messages.PutIndexResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
@@ -97,9 +102,11 @@ import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.OperationType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.server.DynamicConfigManager;
@@ -116,12 +123,12 @@ import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.UserContext;
+import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.scan.OpenScanResult;
 import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.FetchParamsBuilder;
-import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.MetadataView;
@@ -143,6 +150,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -180,6 +188,7 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getTargetColum
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeCommitConsumerOffsetsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeFetchLogResponse;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetDeletionVectorsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetTableStatsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeInitWriterResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeLimitScanResponse;
@@ -188,12 +197,14 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeLookupResp
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeNotifyLeaderAndIsrResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makePrefixLookupResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeProduceLogResponse;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makePutIndexResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makePutKvResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeStopReplicaResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toHistoricalLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPrefixLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toProduceLogDataForBuckets;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPutIndexDataForBuckets;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPutKvDataForBuckets;
 
 /** An RPC Gateway service for tablet server. */
@@ -349,6 +360,17 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+        if (request.hasReadMode()) {
+            if (currentApiVersion() < ApiKeys.FETCH_LOG_READ_MODE_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Read mode requires FETCH_LOG version "
+                                + ApiKeys.FETCH_LOG_READ_MODE_VERSION
+                                + " or newer.");
+            }
+            if (!isFromClient(request.getFollowerServerId())) {
+                throw new InvalidRequestException("Only consumer fetches support read mode.");
+            }
+        }
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
         Map<TableBucket, FetchLogResultForBucket> errorResponseMap = new HashMap<>();
         if (isFromClient(request.getFollowerServerId())) {
@@ -399,32 +421,40 @@ public final class TabletService extends RpcServiceBase
     }
 
     private static FetchParams getFetchParams(FetchLogRequest request) {
-        FetchParams fetchParams;
-        Map<Long, FilterInfo> tableFilterInfoMap = getTableFilterInfoMap(request);
-        FetchLogReadPreference readPreference =
-                request.hasReadPreference()
-                        ? FetchLogReadPreference.from(request.getReadPreference())
-                        : FetchLogReadPreference.LOCAL_FIRST;
-        if (request.hasMinBytes()) {
-            fetchParams =
-                    new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
-                            .withMinFetchBytes(request.getMinBytes())
-                            .withMaxWaitMs(
-                                    request.hasMaxWaitMs()
-                                            ? request.getMaxWaitMs()
-                                            : DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE)
-                            .withTableFilterInfoMap(tableFilterInfoMap)
-                            .withReadPreference(readPreference)
-                            .build();
-        } else {
-            fetchParams =
-                    new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
-                            .withTableFilterInfoMap(tableFilterInfoMap)
-                            .withReadPreference(readPreference)
-                            .build();
+        FetchParamsBuilder builder =
+                new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
+                        .withTableFilterInfoMap(getTableFilterInfoMap(request));
+        if (request.hasReadPreference()) {
+            builder.withReadPreference(FetchLogReadPreference.from(request.getReadPreference()));
         }
+        if (request.hasReadMode()) {
+            builder.withReadMode(ReadMode.from(request.getReadMode()));
+        }
+        if (request.hasMinBytes()) {
+            builder.withMinFetchBytes(request.getMinBytes())
+                    .withMaxWaitMs(
+                            request.hasMaxWaitMs()
+                                    ? request.getMaxWaitMs()
+                                    : DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE);
+        }
+        return builder.build();
+    }
 
-        return fetchParams;
+    @Override
+    public CompletableFuture<PutIndexResponse> putIndex(PutIndexRequest request) {
+        if (!currentSession().isInternal()) {
+            throw new AuthorizationException(
+                    "PutIndex request is only allowed on internal listener.");
+        }
+        if (request.getTimeoutMs() < 0) {
+            throw new InvalidRequestException("PutIndex timeout must be non-negative.");
+        }
+        CompletableFuture<PutIndexResponse> response = new CompletableFuture<>();
+        replicaManager.putIndexRecords(
+                request.getTimeoutMs(),
+                toPutIndexDataForBuckets(request),
+                results -> response.complete(makePutIndexResponse(results)));
+        return response;
     }
 
     @Override
@@ -560,6 +590,9 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+        if (request.hasMaxCandidates() && request.getMaxCandidates() <= 0) {
+            throw new InvalidRequestException("max_candidates must be positive when specified.");
+        }
         long tableId = request.getTableId();
         Map<TableBucket, List<byte[]>> prefixLookupData = toPrefixLookupData(request);
         Map<TableBucket, PrefixLookupResultForBucket> errorResponseMap = new HashMap<>();
@@ -584,6 +617,7 @@ public final class TabletService extends RpcServiceBase
         CompletableFuture<PrefixLookupResponse> response = new CompletableFuture<>();
         replicaManager.prefixLookups(
                 prefixLookupData,
+                request.hasMaxCandidates() ? request.getMaxCandidates() : 0,
                 currentSession().getApiVersion(),
                 value -> response.complete(makePrefixLookupResponse(value, errorResponseMap)));
         return response;
@@ -980,6 +1014,25 @@ public final class TabletService extends RpcServiceBase
     }
 
     @Override
+    public CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            GetDeletionVectorsRequest request) {
+        authorizeTable(READ, request.getTableId());
+        TableBucket tableBucket =
+                new TableBucket(
+                        request.getTableId(),
+                        request.hasPartitionId() ? request.getPartitionId() : null,
+                        request.getBucketId());
+        BucketDeletionVectors deletionVectors =
+                replicaManager
+                        .getReplicaOrException(tableBucket)
+                        .getDeletionVectors(
+                                request.hasRequestedSnapshotId()
+                                        ? request.getRequestedSnapshotId()
+                                        : null);
+        return CompletableFuture.completedFuture(makeGetDeletionVectorsResponse(deletionVectors));
+    }
+
+    @Override
     public CompletableFuture<ScanKvResponse> scanKv(ScanKvRequest request) {
         ScanKvResponse response = new ScanKvResponse();
         ScannerContext openedContext = null;
@@ -1133,11 +1186,7 @@ public final class TabletService extends RpcServiceBase
             boolean appendedAny = false;
             while (context.isValid()
                     && (!appendedAny || builder.sizeInBytes() < effectiveBatchSize)) {
-                byte[] value = context.currentValue();
-                builder.append(
-                        value,
-                        context.getKvValueLayout().valueBodyOffset(),
-                        context.getKvValueLayout().valueBodyLength(value.length));
+                context.appendCurrentValue(builder);
                 context.advance();
                 appendedAny = true;
             }
@@ -1232,7 +1281,7 @@ public final class TabletService extends RpcServiceBase
                                     + "metadata cache in the server is not updated yet.",
                             serviceName, tableId));
         }
-        return metadataManager.getTable(tablePath);
+        return metadataManager.resolvePhysicalTableInfo(tablePath, tableId);
     }
 
     private void authorizeAnyTable(OperationType operationType, List<TablePath> tablePaths) {
@@ -1270,7 +1319,7 @@ public final class TabletService extends RpcServiceBase
             return requestData;
         }
 
-        Map<TableBucket, T> interesting = new HashMap<>();
+        Map<TableBucket, T> interesting = new LinkedHashMap<>();
         Set<Long> filteredTableIds = filterAuthorizedTables(requestData.keySet(), operationType);
         requestData.forEach(
                 (tableBucket, bucketData) -> {

@@ -31,6 +31,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.RowType;
 
+import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -46,12 +47,14 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -121,13 +124,13 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
      * The producer ID used for producer offset snapshot management.
      *
      * <p>This is used by {@link RecoveryOffsetManager} to register and retrieve producer offsets
-     * for pre-checkpoint failure recovery. If null at construction time, it will be resolved to the
-     * Flink job ID during initialization.
+     * for pre-checkpoint failure recovery. If null at construction time, it will be derived from
+     * the Flink job ID and the Fluss target table ID during initialization.
      */
     @Nullable private final String configuredProducerId;
 
     /**
-     * The resolved producer ID (either configured or defaulted to Flink job ID).
+     * The configured producer ID or the generated ID for this job and target table.
      *
      * <p>This is set during {@link #initializeState} and used for all producer offset operations.
      */
@@ -211,7 +214,8 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
      * @param targetColumnIndexes target column indexes for partial update (null for full row)
      * @param numBuckets the number of buckets in the table
      * @param isPartitioned whether the table is partitioned
-     * @param producerId the producer ID for producer offset management (null to use Flink job ID)
+     * @param producerId the producer ID for offset management (null to generate it for this job and
+     *     target table)
      * @param producerOffsetsPollIntervalMs the polling interval for producer offsets
      * @param maxPollTimeoutMs the maximum total time to poll for producer offsets
      * @param reporterGroupId the ID shared by reporter instances created from the same factory
@@ -265,20 +269,6 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         restoredFromCheckpoint = context.isRestored();
         resolvedTableId = null;
 
-        // Resolve producerId: use configured value or default to Flink job ID
-        resolvedProducerId = configuredProducerId;
-        if (resolvedProducerId == null) {
-            resolvedProducerId = RuntimeContextAdapter.getJobId(getRuntimeContext()).toString();
-            LOG.info("Using Flink job ID as producerId: {}", resolvedProducerId);
-        }
-
-        LOG.info(
-                "Initializing UndoRecoveryOperator for table {} (subtask {}/{}, producerId={})",
-                tablePath,
-                subtaskIndex,
-                parallelism,
-                resolvedProducerId);
-
         // Step 1: Get Union List State
         // Union List State ensures each subtask receives a complete copy of all states during
         // recovery
@@ -318,6 +308,21 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         }
 
         TableInfo tableInfo = table.getTableInfo();
+        // Each sink registers offsets for only its own target. The default ID must distinguish
+        // targets while remaining stable across subtasks and retries of the same job.
+        resolvedProducerId =
+                configuredProducerId != null
+                        ? configuredProducerId
+                        : defaultProducerId(
+                                RuntimeContextAdapter.getJobId(runtimeContext),
+                                tableInfo.getTableId());
+        LOG.info(
+                "Initializing UndoRecoveryOperator for table {} (subtask {}/{}, producerId={})",
+                tablePath,
+                subtaskIndex,
+                parallelism,
+                resolvedProducerId);
+
         RecoveryOffsetManager offsetManager =
                 new RecoveryOffsetManager(
                         connection.getAdmin(),
@@ -369,6 +374,10 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
                 bucketOffsets.size());
     }
 
+    static String defaultProducerId(JobID jobId, long tableId) {
+        return jobId + "-" + tableId;
+    }
+
     /**
      * Initializes the Fluss connection lazily.
      *
@@ -405,7 +414,9 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         // Reuse UndoRecoveryManager for actual recovery
         // UndoOffsets already contains both checkpointOffset and logEndOffset,
         // so no additional listOffset call is needed
-        UndoRecoveryManager recoveryManager = new UndoRecoveryManager(table, targetColumnIndexes);
+        UndoRecoveryManager recoveryManager =
+                new UndoRecoveryManager(
+                        table, targetColumnIndexes, Paths.get(flussConfig.get(CLIENT_IO_TMP_DIR)));
         Map<TableBucket, Long> recoveredOffsets =
                 recoveryManager.performUndoRecovery(undoOffsets, subtaskIndex, parallelism);
 

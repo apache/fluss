@@ -39,6 +39,8 @@ import org.apache.fluss.server.coordinator.event.RebalanceEvent;
 import org.apache.fluss.server.coordinator.event.ReconcileRebalanceTaskEvent;
 import org.apache.fluss.server.coordinator.event.RetryOfflineLeaderEvent;
 import org.apache.fluss.server.coordinator.rebalance.RebalanceExecutionKey;
+import org.apache.fluss.server.coordinator.rebalance.RebalanceManager;
+import org.apache.fluss.server.coordinator.rebalance.RebalanceTaskStore;
 import org.apache.fluss.server.coordinator.rebalance.goal.ReplicaDistributionGoal;
 import org.apache.fluss.server.coordinator.statemachine.ReplicaLeaderElection.ReassignmentLeaderElection;
 import org.apache.fluss.server.coordinator.statemachine.TableBucketStateMachine;
@@ -53,6 +55,7 @@ import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.ManualClock;
 import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.function.ThrowingRunnable;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -68,6 +71,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
 
@@ -465,7 +469,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
         assertThat(zookeeperClient.getTableAssignment(tableId).get().getBucketAssignment(0))
                 .isEqualTo(new BucketAssignment(intermediateAssignment));
         assertThat(rebalanceStatus(tableBucket)).isEqualTo(RebalanceStatus.REBALANCING);
-        assertThat(zookeeperClient.getRebalanceTask()).hasValue(persistedTask);
+        assertThat(loadPersistedRebalanceTask()).hasValue(persistedTask);
 
         retry(
                 Duration.ofMinutes(1),
@@ -522,7 +526,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 Arrays.asList(oldContext, oldEpochContext)) {
             notifyLeaderResponse(tableBucket, current.leader(), staleContext);
             assertThat(rebalanceStatus(tableBucket)).isEqualTo(RebalanceStatus.TIMEOUT);
-            assertThat(zookeeperClient.getRebalanceTask()).hasValue(persistedTask);
+            assertThat(loadPersistedRebalanceTask()).hasValue(persistedTask);
         }
 
         retry(
@@ -530,10 +534,9 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 () -> {
                     drainPendingNotifyTriggers(recoveredResponses);
                     assertThat(hasInProgressRebalance()).isFalse();
-                    assertThat(zookeeperClient.getRebalanceTask())
-                            .hasValue(
-                                    new RebalanceTask(
-                                            rebalanceId, RebalanceStatus.COMPLETED, plan));
+                    RebalanceTask finalTask = loadPersistedRebalanceTask().get();
+                    assertThat(finalTask.getRebalanceStatus()).isEqualTo(RebalanceStatus.COMPLETED);
+                    assertThat(finalTask.getExecutePlan()).isEqualTo(plan);
                 });
         assertThat(rebalanceStatus(tableBucket)).isEqualTo(RebalanceStatus.COMPLETED);
         List<Integer> assignment = fromCtx(ctx -> ctx.getAssignment(tableBucket));
@@ -584,7 +587,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 Duration.ofMinutes(1),
                 () -> assertThat(rebalanceStatus(bucket)).isEqualTo(RebalanceStatus.FAILED));
         assertThat(hasInProgressRebalance()).isFalse();
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+        assertThat(loadPersistedRebalanceTask().get().getRebalanceStatus())
                 .isEqualTo(RebalanceStatus.FAILED);
         assertThat(
                         zookeeperClient
@@ -611,7 +614,13 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 () -> {
                     assertThat(rebalanceStatus(bucket)).isEqualTo(RebalanceStatus.COMPLETED);
                     assertThat(hasInProgressRebalance()).isFalse();
-                    assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+                    assertThat(
+                                    zookeeperClient
+                                            .getRebalanceTaskDataWithVersion()
+                                            .get()
+                                            .data()
+                                            .getRemoteTaskHandle()
+                                            .getStatus())
                             .isEqualTo(RebalanceStatus.COMPLETED);
                 });
         assertThat(zookeeperClient.getTableAssignment(tableId).get().getBucketAssignment(0))
@@ -654,7 +663,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                     return null;
                 });
         assertThat(rebalanceStatus(pending)).isEqualTo(RebalanceStatus.CANCELED);
-        assertThat(zookeeperClient.getRebalanceTask().get().isCancelRequested()).isTrue();
+        assertThat(loadPersistedRebalanceTask().get().isCancelRequested()).isTrue();
         assertThat(hasInProgressRebalance()).isTrue();
 
         restartCoordinator(recoveredResponses);
@@ -680,7 +689,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                     drainPendingNotifyTriggers(recoveredResponses);
                     assertThat(hasInProgressRebalance()).isFalse();
                 });
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+        assertThat(loadPersistedRebalanceTask().get().getRebalanceStatus())
                 .isEqualTo(RebalanceStatus.CANCELED);
         assertThat(zookeeperClient.getTableAssignment(tableId).get().getBucketAssignment(1))
                 .isEqualTo(new BucketAssignment(origin));
@@ -761,7 +770,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                     drainPendingNotifyTriggers(recoveredResponses);
                     assertThat(hasInProgressRebalance()).isFalse();
                 });
-        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+        assertThat(loadPersistedRebalanceTask().get().getRebalanceStatus())
                 .isEqualTo(RebalanceStatus.CANCELED);
         for (TableBucket bucket : plans.keySet()) {
             assertThat(rebalanceStatus(bucket)).isEqualTo(RebalanceStatus.COMPLETED);
@@ -1012,7 +1021,7 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                 "AFTER_ASSIGNMENT_UPDATE",
                 "WRONG_FINAL_LEADER"
             })
-    void testRestartCombinedMoveAtPhaseBBoundary(String boundary) throws Exception {
+    void testRestartLegacyInlineCombinedMoveAtPhaseBBoundary(String boundary) throws Exception {
         registerTabletServer(3);
         initCoordinatorChannel();
         List<Integer> origin = Arrays.asList(0, 1, 3);
@@ -1076,6 +1085,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
                     drainPendingNotifyTriggers(recoveredResponses);
                     assertThat(rebalanceStatus(bucket)).isEqualTo(RebalanceStatus.COMPLETED);
                 });
+        assertThat(zookeeperClient.getRebalanceTask().get().getRebalanceStatus())
+                .isEqualTo(RebalanceStatus.COMPLETED);
         assertThat(zookeeperClient.getTableAssignment(tableId).get().getBucketAssignment(0))
                 .isEqualTo(new BucketAssignment(target));
     }
@@ -1341,13 +1352,21 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
 
     private void registerRebalance(String id, Map<TableBucket, RebalancePlanForBucket> plans)
             throws Exception {
-        zookeeperClient.registerRebalanceTask(
-                new RebalanceTask(id, RebalanceStatus.NOT_STARTED, plans));
+        RebalanceTask task = new RebalanceTask(id, RebalanceStatus.NOT_STARTED, plans);
         fromCtx(
                 ctx -> {
-                    eventProcessor.getRebalanceManager().registerRebalance(id, plans);
+                    RebalanceManager manager = eventProcessor.getRebalanceManager();
+                    ThrowingRunnable.unchecked(() -> manager.persistRebalanceTask(task)).run();
+                    manager.registerRebalance(id, plans);
                     return null;
                 });
+        assertThat(zookeeperClient.getRebalanceTaskDataWithVersion().get().data().isInline())
+                .isFalse();
+    }
+
+    private Optional<RebalanceTask> loadPersistedRebalanceTask() throws Exception {
+        return new RebalanceTaskStore(zookeeperClient, remoteDataDir, Runnable::run, testClock)
+                .load();
     }
 
     private void restartCoordinator(@Nullable ConcurrentLinkedDeque<PendingNotify> responses)

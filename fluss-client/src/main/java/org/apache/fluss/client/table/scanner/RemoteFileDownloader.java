@@ -29,6 +29,7 @@ import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -61,12 +62,11 @@ public class RemoteFileDownloader implements Closeable {
     }
 
     /**
-     * Downloads the file from the given remote file path to the target directory asynchronously,
-     * returns a Future object of the number of downloaded bytes. The Future will fail if the
-     * download fails after retrying for RETRY_COUNT times.
+     * Downloads from the given byte position to the end of the remote file asynchronously and
+     * returns the number of bytes downloaded.
      */
     public CompletableFuture<Long> downloadFileAsync(
-            FsPathAndFileName fsPathAndFileName, Path targetDirectory) {
+            FsPathAndFileName fsPathAndFileName, Path targetDirectory, long startPosition) {
         CompletableFuture<Long> future = new CompletableFuture<>();
         downloadThreadPool.submit(
                 () -> {
@@ -74,7 +74,8 @@ public class RemoteFileDownloader implements Closeable {
                         Path targetFilePath =
                                 targetDirectory.resolve(fsPathAndFileName.getFileName());
                         FsPath remoteFilePath = fsPathAndFileName.getPath();
-                        long downloadBytes = downloadFile(targetFilePath, remoteFilePath);
+                        long downloadBytes =
+                                downloadFile(targetFilePath, remoteFilePath, startPosition);
                         future.complete(downloadBytes);
                     } catch (Throwable t) {
                         future.completeExceptionally(t);
@@ -83,11 +84,9 @@ public class RemoteFileDownloader implements Closeable {
         return future;
     }
 
-    /**
-     * Copies the file from a remote file path to the given target file path, returns the number of
-     * downloaded bytes.
-     */
-    protected long downloadFile(Path targetFilePath, FsPath remoteFilePath) throws IOException {
+    /** Copies the remote file starting at the given byte position and returns the bytes copied. */
+    protected long downloadFile(Path targetFilePath, FsPath remoteFilePath, long startPosition)
+            throws IOException {
         Path temporaryFile = null;
         try {
             Files.createDirectories(targetFilePath.getParent());
@@ -98,7 +97,15 @@ public class RemoteFileDownloader implements Closeable {
             long downloadBytes;
             try (FSDataInputStream inputStream = fileSystem.open(remoteFilePath);
                     OutputStream outputStream = Files.newOutputStream(temporaryFile)) {
+                if (startPosition > 0) {
+                    inputStream.seek(startPosition);
+                }
                 downloadBytes = IOUtils.copyBytes(inputStream, outputStream, false);
+                // Some file systems allow seeking past EOF. An indexed batch must contain data.
+                if (startPosition > 0 && downloadBytes == 0) {
+                    throw new EOFException(
+                            "No data at position " + startPosition + " in " + remoteFilePath);
+                }
             }
 
             FileUtils.atomicMoveWithFallback(temporaryFile, targetFilePath, false);

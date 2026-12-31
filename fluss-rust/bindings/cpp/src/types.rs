@@ -46,6 +46,23 @@ pub const DATA_TYPE_BINARY: i32 = 16;
 pub const DATA_TYPE_ARRAY: i32 = 17;
 pub const DATA_TYPE_MAP: i32 = 18;
 pub const DATA_TYPE_ROW: i32 = 19;
+pub const DATA_TYPE_VARIANT: i32 = 20;
+
+pub(super) fn scan_projection(
+    selection: &ffi::FfiScanProjection,
+) -> Result<fcore::client::ScanProjection<'_>> {
+    use fcore::client::ScanProjection;
+    let column = &selection.column;
+    let field = &selection.field;
+    Ok(if !selection.is_field {
+        ScanProjection::column(column)
+    } else if selection.target.is_empty() {
+        ScanProjection::variant_field(column, field)
+    } else {
+        let ty = nodes_to_data_type(&selection.target, &mut 0)?;
+        ScanProjection::variant_field_as(column, field, ty)
+    })
+}
 
 fn ffi_column_to_core_data_type(col: &ffi::FfiColumn) -> Result<DataType> {
     let mut cursor = 0usize;
@@ -128,10 +145,13 @@ fn scalar_to_core(data_type: i32, precision: u32, scale: u32, nullable: bool) ->
         DATA_TYPE_DOUBLE => DataTypes::double(),
         DATA_TYPE_STRING => DataTypes::string(),
         DATA_TYPE_BYTES => DataTypes::bytes(),
+        DATA_TYPE_VARIANT => DataTypes::variant(),
         DATA_TYPE_DATE => DataTypes::date(),
-        DATA_TYPE_TIME => DataTypes::time_with_precision(precision),
-        DATA_TYPE_TIMESTAMP => DataTypes::timestamp_with_precision(precision),
-        DATA_TYPE_TIMESTAMP_LTZ => DataTypes::timestamp_ltz_with_precision(precision),
+        DATA_TYPE_TIME => DataType::Time(fcore::metadata::TimeType::new(precision)?),
+        DATA_TYPE_TIMESTAMP => DataType::Timestamp(fcore::metadata::TimestampType::new(precision)?),
+        DATA_TYPE_TIMESTAMP_LTZ => {
+            DataType::TimestampLTz(fcore::metadata::TimestampLTzType::new(precision)?)
+        }
         DATA_TYPE_DECIMAL => DataType::Decimal(DecimalType::new(precision, scale)?),
         DATA_TYPE_CHAR => DataTypes::char(precision),
         DATA_TYPE_BINARY => DataTypes::binary(precision as usize),
@@ -217,6 +237,7 @@ pub fn core_data_type_to_ffi(dt: &DataType) -> i32 {
         DataType::Array(_) => DATA_TYPE_ARRAY,
         DataType::Map(_) => DATA_TYPE_MAP,
         DataType::Row(_) => DATA_TYPE_ROW,
+        DataType::Variant(_) => DATA_TYPE_VARIANT,
     }
 }
 
@@ -524,6 +545,73 @@ pub fn resolve_dense_row_types<'a>(
     Ok(Cow::Owned(dense))
 }
 
+/// Resolve and strictly validate a lookup key before accepting an asynchronous
+/// request. Lookup keys cannot contain nulls or values incompatible with their
+/// schema types.
+pub fn resolve_dense_lookup_key_types<'a>(
+    row: &'a fcore::row::GenericRow<'a>,
+    schema: &fcore::metadata::Schema,
+    indices: &[usize],
+) -> Result<Cow<'a, fcore::row::GenericRow<'a>>> {
+    for (dense_idx, &schema_idx) in indices.iter().enumerate() {
+        let datum = row
+            .values
+            .get(schema_idx)
+            .ok_or_else(|| anyhow!("Lookup key field {dense_idx} is missing"))?;
+        let target = schema
+            .columns()
+            .get(schema_idx)
+            .map(|column| column.data_type())
+            .ok_or_else(|| anyhow!("Lookup key field {schema_idx} is out of range"))?;
+        validate_lookup_datum(datum, target, dense_idx)?;
+    }
+    resolve_dense_row_types(row, Some(schema), indices)
+}
+
+fn validate_lookup_datum(
+    datum: &fcore::row::Datum<'_>,
+    target: &fcore::metadata::DataType,
+    index: usize,
+) -> Result<()> {
+    let valid = match (datum, target) {
+        (Datum::Null, _) => false,
+        (Datum::Bool(_), DataType::Boolean(_)) => true,
+        (Datum::Int8(_), DataType::TinyInt(_)) => true,
+        (Datum::Int16(_), DataType::SmallInt(_)) => true,
+        (Datum::Int32(_), DataType::TinyInt(_) | DataType::SmallInt(_) | DataType::Int(_)) => true,
+        (Datum::Int64(_), DataType::BigInt(_)) => true,
+        (Datum::Float32(_), DataType::Float(_)) => true,
+        (Datum::Float64(_), DataType::Double(_)) => true,
+        (Datum::String(_), DataType::Char(_) | DataType::String(_) | DataType::Decimal(_)) => true,
+        (Datum::Blob(_), DataType::Bytes(_) | DataType::Binary(_)) => true,
+        (Datum::Decimal(_), DataType::Decimal(_)) => true,
+        (Datum::Date(_), DataType::Date(_)) => true,
+        (Datum::Time(_), DataType::Time(_)) => true,
+        (Datum::TimestampNtz(_), DataType::Timestamp(_)) => true,
+        (Datum::TimestampLtz(_), DataType::TimestampLTz(_)) => true,
+        (Datum::Array(_), DataType::Array(_)) => true,
+        (Datum::Map(_), DataType::Map(_)) => true,
+        (Datum::Row(row), DataType::Row(row_type)) => {
+            row.values.len() == row_type.fields().len()
+                && row
+                    .values
+                    .iter()
+                    .zip(row_type.fields())
+                    .all(|(value, field)| {
+                        validate_lookup_datum(value, field.data_type(), index).is_ok()
+                    })
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "Lookup key field {index} has an incompatible value for type {target}"
+        ))
+    }
+}
+
 /// Whether any field of the row would be changed by `resolve_row_types`:
 /// an Int32 targeted at a narrower integer type, or a String targeted at a
 /// Decimal column (recursively through nested rows).
@@ -605,6 +693,10 @@ fn resolve_datum<'a>(
             _ => Datum::String(Cow::Borrowed(cow.as_ref())),
         },
         Datum::Blob(cow) => Datum::Blob(Cow::Borrowed(cow.as_ref())),
+        Datum::Variant(v) => Datum::Variant(fcore::row::Variant {
+            metadata: v.metadata.as_ref().into(),
+            value: v.value.as_ref().into(),
+        }),
         Datum::Decimal(d) => Datum::Decimal(d.clone()),
         Datum::Date(d) => Datum::Date(*d),
         Datum::Time(t) => Datum::Time(*t),
@@ -656,8 +748,8 @@ pub fn field_to_owned_datum(
     if row.is_null_at(field)? {
         return Ok(Datum::Null);
     }
-
     Ok(match col.data_type() {
+        DataType::Variant(_) => Datum::Variant(row.get_variant(field)?).into_owned(),
         fcore::metadata::DataType::Boolean(_) => Datum::Bool(row.get_boolean(field)?),
         fcore::metadata::DataType::TinyInt(_) => Datum::Int8(row.get_byte(field)?),
         fcore::metadata::DataType::SmallInt(_) => Datum::Int16(row.get_short(field)?),
@@ -730,18 +822,37 @@ pub fn core_lake_snapshot_to_ffi(snapshot: &fcore::metadata::LakeSnapshot) -> ff
     }
 }
 
+fn export_batch_array(batch: &arrow::record_batch::RecordBatch) -> FFI_ArrowArray {
+    let data = arrow::array::StructArray::from(batch.clone()).into_data();
+    FFI_ArrowArray::new(&data)
+}
+
+#[cfg(feature = "union_read")]
+pub(super) fn export_record_batch(
+    batch: &arrow::record_batch::RecordBatch,
+) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), String> {
+    Ok((
+        export_batch_array(batch),
+        FFI_ArrowSchema::try_from(batch.schema().as_ref()).map_err(|e| e.to_string())?,
+    ))
+}
+
 pub fn core_scan_batches_to_ffi(
     batches: &[fcore::record::ScanBatch],
 ) -> Result<ffi::FfiArrowRecordBatches, String> {
-    let mut ffi_batches = Vec::new();
-    for batch in batches {
+    // Schema export can fail. Complete it before transferring any array ownership to C++.
+    let schemas = batches
+        .iter()
+        .map(|batch| {
+            FFI_ArrowSchema::try_from(batch.batch().schema().as_ref())
+                .map(Box::new)
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ffi_batches = Vec::with_capacity(batches.len());
+    for (batch, ffi_schema) in batches.iter().zip(schemas) {
         let record_batch = batch.batch();
-        // Convert RecordBatch to StructArray first, then get the data
-        let struct_array = arrow::array::StructArray::from(record_batch.clone());
-        let ffi_array = Box::new(FFI_ArrowArray::new(&struct_array.into_data()));
-        let ffi_schema = Box::new(
-            FFI_ArrowSchema::try_from(record_batch.schema().as_ref()).map_err(|e| e.to_string())?,
-        );
+        let ffi_array = Box::new(export_batch_array(record_batch));
         // Export as raw pointers
         ffi_batches.push(ffi::FfiArrowRecordBatch {
             array_ptr: Box::into_raw(ffi_array) as usize,

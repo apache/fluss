@@ -23,6 +23,8 @@ import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.testutils.CountingSource;
@@ -30,6 +32,7 @@ import org.apache.fluss.flink.sink.testutils.FailingCountingSource;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.JobID;
@@ -50,6 +53,7 @@ import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.test.util.MiniClusterWithClientResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,7 +66,11 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.flink.FlinkConnectorOptions.BOOTSTRAP_SERVERS;
@@ -79,8 +87,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <h3>Checkpoint Failover Tests (use FailingCountingSource)</h3>
  *
  * <p>These tests simulate real job failures by injecting exceptions and relying on Flink's
- * automatic checkpoint-based recovery. All failover tests use the default producerId (Flink Job ID)
- * to match production usage:
+ * automatic checkpoint-based recovery. All failover tests use the default producer ID scoped to the
+ * Flink job and target table:
  *
  * <ul>
  *   <li><b>Checkpoint Failover Recovery</b>: {@link #testCheckpointFailoverRecovery()} - Tests
@@ -175,6 +183,77 @@ abstract class UndoRecoveryITCase {
 
     // ==================== Test Methods ====================
 
+    /** Tests that two sinks in one job preserve each target's preexisting aggregation data. */
+    @Test
+    @MultiVersionTest
+    void testMultiTableStatementSetPreservesExistingData() throws Exception {
+        TestTableNames names = new TestTableNames();
+        TablePath source = names.tablePath(DEFAULT_DB, "undo_multi_table_source");
+        TablePath first = names.tablePath(DEFAULT_DB, "undo_multi_table_first");
+        TablePath second = names.tablePath(DEFAULT_DB, "undo_multi_table_second");
+        StreamTableEnvironment tEnv = initTableEnvironment(null, false);
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + source.getTableName()
+                        + " (id BIGINT NOT NULL, sum_val BIGINT) "
+                        + "WITH ('bucket.num' = '1', 'scan.startup.mode' = 'earliest')");
+        tEnv.executeSql(createAggTableDDL(first.getTableName()));
+        tEnv.executeSql(createAggTableDDL(second.getTableName()));
+
+        for (TablePath tablePath : new TablePath[] {source, first, second}) {
+            FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tablePath);
+        }
+        for (TablePath target : new TablePath[] {first, second}) {
+            try (Connection seedConnection = ConnectionFactory.createConnection(clientConf);
+                    Table targetTable = seedConnection.getTable(target)) {
+                UpsertWriter writer = targetTable.newUpsert().createWriter();
+                CompletableFuture<?> write =
+                        writer.upsert(row(1L, target.equals(first) ? 10L : 20L));
+                writer.flush();
+                write.get(30, TimeUnit.SECONDS);
+            }
+        }
+        assertThat(lookupSum(first, 1L)).isEqualTo(10L);
+        assertThat(lookupSum(second, 1L)).isEqualTo(20L);
+
+        // The unbounded source and disabled checkpoints keep both producer snapshots alive until
+        // both sinks have initialized, regardless of which sink starts first.
+        JobClient job =
+                tEnv.createStatementSet()
+                        .addInsertSql(
+                                "INSERT INTO "
+                                        + first.getTableName()
+                                        + " SELECT id, sum_val FROM "
+                                        + source.getTableName())
+                        .addInsertSql(
+                                "INSERT INTO "
+                                        + second.getTableName()
+                                        + " SELECT id, sum_val FROM "
+                                        + source.getTableName())
+                        .execute()
+                        .getJobClient()
+                        .orElseThrow(() -> new IllegalStateException("JobClient not available"));
+        try (Table sourceTable = conn.getTable(source)) {
+            AppendWriter writer = sourceTable.newAppend().createWriter();
+            CompletableFuture<?> append = writer.append(row(2L, 7L));
+            writer.flush();
+            append.get(30, TimeUnit.SECONDS);
+            retry(
+                    DEFAULT_TIMEOUT,
+                    () -> {
+                        assertThat(lookupSum(first, 2L)).isEqualTo(7L);
+                        assertThat(lookupSum(second, 2L)).isEqualTo(7L);
+                    });
+            assertThat(lookupSum(first, 1L)).isEqualTo(10L);
+            assertThat(lookupSum(second, 1L)).isEqualTo(20L);
+        } finally {
+            if (!job.getJobStatus().get(30, TimeUnit.SECONDS).isTerminalState()) {
+                job.cancel().get(30, TimeUnit.SECONDS);
+            }
+            waitForJobTermination(job, DEFAULT_TIMEOUT);
+        }
+    }
+
     /**
      * Tests checkpoint-based failover recovery.
      *
@@ -205,7 +284,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 10;
         int recordsAfterFailure = 3;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource (default producerId scoped to job and target table)
         JobClient job =
                 startFailoverJob(
                         tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
@@ -248,7 +327,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 10;
         int recordsAfterFailure = 3;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource (default producerId scoped to job and target table)
         TableResult tableResult =
                 startFailoverSqlJob(
                         tablePath,
@@ -291,6 +370,102 @@ abstract class UndoRecoveryITCase {
                 .isEqualTo(expectedFinalSum);
     }
 
+    @Test
+    @MultiVersionTest
+    void testRetractAfterFailover() throws Exception {
+        TestTableNames names = new TestTableNames();
+        String source = names.tableName("retract_recovery_source");
+        String target = names.tableName("retract_recovery_target");
+        TablePath sourcePath = TablePath.of(DEFAULT_DB, source);
+        TablePath targetPath = TablePath.of(DEFAULT_DB, target);
+        File failMarker1 = new File(failureMarkerDir, names.tableName("retract-recovery-1"));
+        File failMarker2 = new File(failureMarkerDir, names.tableName("retract-recovery-2"));
+        StreamTableEnvironment tEnv = initTableEnvironment(null, Duration.ofMinutes(10));
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
+        tEnv.createTemporarySystemFunction(
+                "fail_on_key_once", new FailOnKeyOnce(failMarker1, failMarker2));
+        String schema =
+                " (id BIGINT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (id) NOT ENFORCED)";
+        tEnv.executeSql("CREATE TABLE " + source + schema + " WITH ('bucket.num' = '1')");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + schema
+                        + " WITH ('bucket.num' = '1', 'table.merge-engine' = 'aggregation', "
+                        + "'sink.enable-retract' = 'true', 'fields.total.agg' = 'sum')");
+        JobClient job =
+                tEnv.executeSql(
+                                "INSERT INTO "
+                                        + target
+                                        + " SELECT id, total FROM "
+                                        + source
+                                        + " WHERE fail_on_key_once(id)")
+                        .getJobClient()
+                        .get();
+        try (Table sourceTable = conn.getTable(sourcePath)) {
+            UpsertWriter writer = sourceTable.newUpsert().createWriter();
+            writer.upsert(row(1L, 30L)).get();
+            writer.upsert(row(3L, 10L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L));
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isEqualTo(10L));
+            miniCluster
+                    .getMiniCluster()
+                    .triggerCheckpoint(job.getJobID())
+                    .get(60, TimeUnit.SECONDS);
+
+            writer.delete(row(3L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isZero());
+            writer.upsert(row(99L, 1L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
+            assertThat(failMarker1).exists();
+            assertThat(lookupSum(targetPath, 3L)).isZero();
+            assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L);
+
+            writer.delete(row(1L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isZero());
+            miniCluster
+                    .getMiniCluster()
+                    .triggerCheckpoint(job.getJobID())
+                    .get(60, TimeUnit.SECONDS);
+            writer.upsert(row(98L, 1L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 98L)).isEqualTo(1L));
+            assertThat(failMarker2).exists();
+            assertThat(lookupSum(targetPath, 1L)).isZero();
+            assertThat(lookupSum(targetPath, 3L)).isZero();
+        } finally {
+            try {
+                if (!job.getJobStatus().get(30, TimeUnit.SECONDS).isTerminalState()) {
+                    job.cancel().get(30, TimeUnit.SECONDS);
+                }
+                waitForJobTermination(job, DEFAULT_TIMEOUT);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                LOG.warn("Could not clean up retract recovery job", e);
+            }
+        }
+    }
+
+    /** Injects one task failure for each marker key. */
+    public static class FailOnKeyOnce extends ScalarFunction {
+        private final String markerPath1;
+        private final String markerPath2;
+
+        public FailOnKeyOnce(File marker1, File marker2) {
+            this.markerPath1 = marker1.getAbsolutePath();
+            this.markerPath2 = marker2.getAbsolutePath();
+        }
+
+        public boolean eval(long key) throws IOException {
+            String markerPath = key == 99L ? markerPath1 : key == 98L ? markerPath2 : null;
+            if (markerPath != null && !Files.exists(Paths.get(markerPath))) {
+                Files.createFile(Paths.get(markerPath));
+                throw new IllegalStateException("Injected failure after checkpoint");
+            }
+            return true;
+        }
+    }
+
     /**
      * Tests undo recovery with multiple keys using checkpoint-based failover.
      *
@@ -320,8 +495,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailurePerKey = 10;
         int recordsAfterFailurePerKey = 3;
 
-        // Start job with FailingCountingSource in multi-key mode (default producerId = Flink Job
-        // ID)
+        // Start job with FailingCountingSource in multi-key mode and the default producer ID.
         JobClient job =
                 startFailoverJob(
                         tablePath,
@@ -406,7 +580,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 2;
         int recordsAfterFailure = 5;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource (default producerId scoped to job and target table)
         JobClient job =
                 startFailoverJob(
                         tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
@@ -786,7 +960,8 @@ abstract class UndoRecoveryITCase {
      * Unified method to start a bounded streaming job.
      *
      * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use default (Flink Job ID)
+     * @param producerId producer ID for undo recovery, or null to use default (Flink job and target
+     *     table)
      * @param savepointPath savepoint to restore from, or null
      * @param maxRecords max records to emit (per key if multiKey)
      * @param parallelism job parallelism
@@ -846,7 +1021,8 @@ abstract class UndoRecoveryITCase {
      * </ol>
      *
      * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use default (Flink Job ID)
+     * @param producerId producer ID for undo recovery, or null to use default (Flink job and target
+     *     table)
      * @param recordsBeforeFailure records to emit before triggering failure
      * @param recordsAfterFailure records to emit after recovery
      * @param parallelism job parallelism
@@ -1028,6 +1204,12 @@ abstract class UndoRecoveryITCase {
 
     protected StreamTableEnvironment initTableEnvironment(
             @Nullable String savepointPath, boolean enableCheckpointing) {
+        return initTableEnvironment(
+                savepointPath, enableCheckpointing ? Duration.ofSeconds(1) : null);
+    }
+
+    private StreamTableEnvironment initTableEnvironment(
+            @Nullable String savepointPath, @Nullable Duration checkpointInterval) {
         Configuration conf = new Configuration();
         if (savepointPath != null) {
             conf.setString("execution.savepoint.path", savepointPath);
@@ -1036,8 +1218,8 @@ abstract class UndoRecoveryITCase {
         StreamExecutionEnvironment execEnv =
                 StreamExecutionEnvironment.getExecutionEnvironment(conf);
         execEnv.setParallelism(1);
-        if (enableCheckpointing) {
-            execEnv.enableCheckpointing(1000);
+        if (checkpointInterval != null) {
+            execEnv.enableCheckpointing(checkpointInterval.toMillis());
         }
 
         StreamTableEnvironment tEnv =

@@ -49,6 +49,7 @@ impl DataType {
             DataType::Timestamp(_) => "TIMESTAMP_WITHOUT_TIME_ZONE",
             DataType::TimestampLTz(_) => "TIMESTAMP_WITH_LOCAL_TIME_ZONE",
             DataType::Bytes(_) => "BYTES",
+            DataType::Variant(_) => "VARIANT",
             DataType::Binary(_) => "BINARY",
             DataType::Array(_) => "ARRAY",
             DataType::Map(_) => "MAP",
@@ -102,6 +103,7 @@ impl JsonSerde for DataType {
             | DataType::Double(_)
             | DataType::String(_)
             | DataType::Bytes(_)
+            | DataType::Variant(_)
             | DataType::Date(_) => {
                 // do nothing
             }
@@ -246,6 +248,7 @@ impl JsonSerde for DataType {
                 )?)
             }
             "BYTES" => DataTypes::bytes(),
+            "VARIANT" => DataTypes::variant(),
             "BINARY" => {
                 let length = node
                     .get(Self::FIELD_NAME_LENGTH)

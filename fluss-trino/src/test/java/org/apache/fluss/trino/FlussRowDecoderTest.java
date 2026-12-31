@@ -162,7 +162,8 @@ final class FlussRowDecoderTest {
 
         PageBuilder builder = new PageBuilder(decoder.getTypes());
 
-        decoder.append(GenericRow.of(42L, BinaryString.fromString("世界")), builder);
+        assertThat(decoder.getProjectedColumns()).containsExactly(1, 0);
+        decoder.append(GenericRow.of(BinaryString.fromString("世界"), 42L), builder);
         decoder.append(GenericRow.of(null, null), builder);
 
         Page page = builder.build();

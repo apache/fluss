@@ -19,16 +19,26 @@ package org.apache.fluss.client.utils;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.IllegalConfigurationException;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.PartitionUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** Utils for Fluss Client. */
 public final class ClientUtils {
@@ -39,6 +49,30 @@ public final class ClientUtils {
             Pattern.compile(".*?\\[?([0-9a-zA-Z\\-%._:]*)\\]?:([0-9]+)");
 
     private ClientUtils() {}
+
+    /**
+     * Filters regular partitions by typed values, optionally retaining the shared historical
+     * partition.
+     */
+    public static List<PartitionInfo> filterPartitionInfos(
+            List<PartitionInfo> partitions,
+            RowType partitionRowType,
+            Predicate predicate,
+            boolean includeSystemPartitions) {
+        return partitions.stream()
+                .filter(
+                        partition ->
+                                PartitionUtils.HISTORICAL_PARTITION_VALUE.equals(
+                                                partition.getPartitionName())
+                                        ? includeSystemPartitions
+                                        : predicate.test(
+                                                PartitionUtils.toPartitionRow(
+                                                        partition
+                                                                .getResolvedPartitionSpec()
+                                                                .getPartitionValues(),
+                                                        partitionRowType)))
+                .collect(Collectors.toList());
+    }
 
     // todo: may add DnsLookup
     public static List<InetSocketAddress> parseAndValidateAddresses(List<String> urls) {
@@ -124,5 +158,22 @@ public final class ClientUtils {
                             + "; refusing to fall back to the table-level count.");
         }
         return tableInfo.getNumBuckets();
+    }
+
+    /**
+     * Checks that a bucket of a lake snapshot is within the bucket count of its partition in Fluss,
+     * as a union read would silently skip the lake data of any other bucket.
+     */
+    public static void checkLakeBucket(
+            TablePath tablePath, @Nullable String partitionName, int bucket, int bucketCount) {
+        checkState(
+                bucket >= 0 && bucket < bucketCount,
+                "Lake snapshot of table %s partition %s contains bucket %s outside the enumerated "
+                        + "range [0, %s); refusing to generate union-read splits that would "
+                        + "silently drop lake data.",
+                tablePath,
+                partitionName,
+                bucket,
+                bucketCount);
     }
 }

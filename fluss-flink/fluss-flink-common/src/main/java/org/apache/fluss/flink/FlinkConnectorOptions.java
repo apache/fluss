@@ -108,6 +108,14 @@ public class FlinkConnectorOptions {
                     .defaultValue(true)
                     .withDescription("Whether to set async lookup. Default is true.");
 
+    public static final ConfigOption<Boolean> LOOKUP_ALLOW_ASYNC_INDEX =
+            ConfigOptions.key("lookup.allow-async-index")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Allow lookups to use asynchronously maintained secondary indexes. "
+                                    + "Results may omit recent changes.");
+
     public static final ConfigOption<Boolean> LOOKUP_INSERT_IF_NOT_EXISTS =
             ConfigOptions.key("lookup.insert-if-not-exists")
                     .booleanType()
@@ -162,6 +170,17 @@ public class FlinkConnectorOptions {
     // Scan specific options
     // --------------------------------------------------------------------------------------------
 
+    /** Visibility boundary for Fluss scans. */
+    public static final ConfigOption<ScanReadMode> SCAN_READ_MODE =
+            ConfigOptions.key("scan.read-mode")
+                    .enumType(ScanReadMode.class)
+                    .defaultValue(ScanReadMode.AUTO)
+                    .withDescription(
+                            "'auto' waits for SYNC secondary indexes on streaming primary-key full scans (excluding lake union reads and single-row/limit/count pushdowns). "
+                                    + "Other scans, including non-full startup modes, $changelog, and $binlog, use 'high-watermark'. "
+                                    + "Explicit 'sync-index-watermark' also waits on non-full startup modes, $changelog, and $binlog, "
+                                    + "but is unsupported for batch scans, log tables, $lake, and lake union reads.");
+
     public static final ConfigOption<ScanStartupMode> SCAN_STARTUP_MODE =
             ConfigOptions.key("scan.startup.mode")
                     .enumType(ScanStartupMode.class)
@@ -179,6 +198,21 @@ public class FlinkConnectorOptions {
                             "Optional timestamp for Fluss source in case of startup mode is timestamp. "
                                     + "The format is 'timestamp' or 'yyyy-MM-dd HH:mm:ss'. "
                                     + "Like '1678883047356' or '2023-12-09 23:09:12'.");
+
+    public static final ConfigOption<Boolean> SCAN_COMMIT_OFFSET_ON_CHECKPOINT =
+            ConfigOptions.key("scan.commit-offset-on-checkpoint")
+                    .booleanType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Whether to commit consumed offsets to the Fluss consumer group"
+                                    + " on checkpoint completion. Defaults to true when"
+                                    + " 'client.consumer.group.id' is configured, and false"
+                                    + " otherwise. When enabled, the client's periodic auto-commit"
+                                    + " is disabled automatically unless it is configured"
+                                    + " explicitly, and offsets are committed when a checkpoint"
+                                    + " completes. If checkpointing is disabled, no offsets are"
+                                    + " committed. Requires a valid consumer group id"
+                                    + " ('client.consumer.group.id') to be configured.");
 
     public static final ConfigOption<ScanBoundedMode> SCAN_BOUNDED_MODE =
             ConfigOptions.key("scan.bounded.mode")
@@ -234,8 +268,9 @@ public class FlinkConnectorOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Skip complete update pairs with equal projected values when scanning a subset of "
-                                    + "a primary-key table's columns. Skipped updates do not advance watermarks.");
+                            "Skip complete update pairs when all columns read from a primary-key table "
+                                    + "are unchanged, including when reading the full row. "
+                                    + "Skipped updates do not advance watermarks.");
 
     public static final ConfigOption<Integer> SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE =
             ConfigOptions.key("scan.split.assignment.batch-size")
@@ -252,14 +287,25 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription("Whether to ignore retract（-U/-D) record.");
 
+    public static final ConfigOption<Boolean> SINK_ENABLE_RETRACT =
+            ConfigOptions.key("sink.enable-retract")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable field retraction for aggregation sinks. UPDATE_BEFORE and "
+                                    + "DELETE retract their input contributions. Cannot be enabled "
+                                    + "together with sink.ignore-delete. When false, changelog "
+                                    + "negotiation and deletion retain their existing behavior.");
+
     public static final ConfigOption<String> SINK_PRODUCER_ID =
             ConfigOptions.key("sink.producer-id")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "The producer ID for undo recovery. If not set, defaults to the Flink job ID. "
-                                    + "This option is useful for testing or when you need to maintain the same producer ID "
-                                    + "across different job submissions.");
+                            "The producer ID for undo recovery. If not set, it is derived from the "
+                                    + "Flink job ID and the Fluss target table ID. Configure this option "
+                                    + "to reuse the same producer ID across job submissions for a table. "
+                                    + "Use different IDs for different target tables.");
 
     @Deprecated
     public static final ConfigOption<Boolean> SINK_BUCKET_SHUFFLE =
@@ -305,7 +351,21 @@ public class FlinkConnectorOptions {
                                     + "This mode monitors data distribution and adjusts the shuffle behavior to balance the load. "
                                     + "It is only supported for partitioned Log Tables, not for Primary Key tables now. "
                                     + "Use this mode when data is highly skewed across partitions or when there are many partitions. "
-                                    + "Note: This mode has overhead costs including data statistics collection and additional shuffle operations.");
+                                    + "Note: This mode has overhead costs including data statistics collection and additional shuffle operations.\n"
+                                    + "- ADAPTIVE_RANGE: Clusters Log Table records by key range and splits hot keys across writers. "
+                                    + "Enable checkpointing to adapt ranges to observed traffic. Without checkpoints writers receive records in round-robin order. "
+                                    + "Memory and network costs grow with the number of distinct keys.");
+
+    public static final ConfigOption<String> SINK_RANGE_DISTRIBUTION_COLUMNS =
+            ConfigOptions.key("sink.range-distribution.columns")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Comma-separated columns in key order for ADAPTIVE_RANGE. "
+                                    + "Partition columns always come first and are included once. "
+                                    + "Defaults to the named columns in table.statistics.columns. "
+                                    + "Specify this list when table.statistics.columns is '*' or when "
+                                    + "the table has neither partition columns nor statistics columns.");
 
     // --------------------------------------------------------------------------------------------
     // table storage specific options
@@ -324,6 +384,8 @@ public class FlinkConnectorOptions {
     // --------------------------------------------------------------------------------------------
     // modification disallowed connector options
     // --------------------------------------------------------------------------------------------
+
+    public static final String SECONDARY_INDEX_PREFIX = "secondary-index.";
 
     public static final List<String> ALTER_DISALLOW_OPTIONS =
             Arrays.asList(
@@ -398,6 +460,12 @@ public class FlinkConnectorOptions {
                     .withDescription(
                             "The serialized base64 bytes of refresh handler of materialized table.");
 
+    /** The $changelog schema omits the primary key of the base table. */
+    public static final ConfigOption<Boolean> INTERNAL_CHANGELOG_HAS_PRIMARY_KEY =
+            ConfigOptions.key("_internal.changelog.has-primary-key")
+                    .booleanType()
+                    .defaultValue(false);
+
     /** Internal option to indicate whether the base table is partitioned for $binlog sources. */
     public static final ConfigOption<Boolean> INTERNAL_BINLOG_IS_PARTITIONED =
             ConfigOptions.key("_internal.binlog.is-partitioned")
@@ -405,6 +473,34 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Internal option: indicates whether the base table is partitioned for $binlog virtual tables. Not part of public API.");
+
+    /** Read mode for {@link #SCAN_READ_MODE}. */
+    public enum ScanReadMode implements DescribedEnum {
+        AUTO("auto", text("Choose the visibility boundary from the scan and table indexes.")),
+        HIGH_WATERMARK(
+                "high-watermark", text("Read committed records without waiting for indexes.")),
+        SYNC_INDEX_WATERMARK(
+                "sync-index-watermark",
+                text("Wait for SYNC secondary indexes to cover the records being read."));
+
+        private final String value;
+        private final InlineElement description;
+
+        ScanReadMode(String value, InlineElement description) {
+            this.value = value;
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public InlineElement getDescription() {
+            return description;
+        }
+    }
 
     /** Startup mode for the fluss scanner, see {@link #SCAN_STARTUP_MODE}. */
     public enum ScanStartupMode implements DescribedEnum {
@@ -419,7 +515,14 @@ public class FlinkConnectorOptions {
                                 + "materializes all changes on the table.")),
         EARLIEST("earliest", text("Start reading logs from the earliest offset.")),
         LATEST("latest", text("Start reading logs from the latest offset.")),
-        TIMESTAMP("timestamp", text("Start reading logs from user-supplied timestamp."));
+        TIMESTAMP("timestamp", text("Start reading logs from user-supplied timestamp.")),
+        GROUP_OFFSETS(
+                "group-offsets",
+                text(
+                        "Start reading logs from the consumer group's last committed offsets."
+                                + " Buckets without a committed offset follow"
+                                + " 'client.consumer.auto-offset-reset'. Requires"
+                                + " 'client.consumer.group.id' to be configured."));
 
         private final String value;
         private final InlineElement description;

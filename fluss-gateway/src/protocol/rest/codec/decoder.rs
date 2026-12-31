@@ -263,6 +263,9 @@ fn validate_data_type(data_type: &DataType, depth: usize) -> Result<(), GatewayE
             validate_data_type(data_type.value_type(), depth + 1)
         }
         DataType::Row(row_type) => validate_row_type(row_type, depth + 1),
+        DataType::Variant(_) => Err(GatewayError::unsupported(
+            "JSON rows do not support VARIANT",
+        )),
         _ => Ok(()),
     }
 }
@@ -790,6 +793,7 @@ fn decode_scalar(
             decode_decimal(path, value, data_type.precision(), data_type.scale())
         }
         DataType::Bytes(_) => decode_binary(path, value, None),
+        DataType::Variant(_) => Err(path.invalid("VARIANT writes are not supported")),
         DataType::Binary(data_type) => decode_binary(path, value, Some(data_type.length())),
         DataType::Date(_) => decode_date(path, value),
         DataType::Time(data_type) => decode_time(path, value, data_type.precision()),
@@ -1529,6 +1533,7 @@ fn write_element(
         },
         Datum::Array(value) => writer.write_array(index, &value),
         Datum::Map(value) => writer.write_map(index, &value),
+        Datum::Variant(_) => return Err("VARIANT writes are not supported".into()),
         Datum::Row(value) => writer
             .write_row(index, value.as_ref())
             .map_err(|error| format!("could not be encoded as a nested ROW: {error}"))?,

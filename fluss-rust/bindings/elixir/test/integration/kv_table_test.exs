@@ -551,35 +551,4 @@ defmodule Fluss.Integration.KvTableTest do
   defp cleanup_table(admin, table_name) do
     Fluss.Admin.drop_table(admin, @database, table_name, ignore_if_not_exists: true)
   end
-
-  defp poll_records(scanner, expected_count, timeout_ms \\ 10_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_poll(scanner, expected_count, deadline, [])
-  end
-
-  defp do_poll(_scanner, expected_count, _deadline, acc) when length(acc) >= expected_count do
-    acc
-  end
-
-  defp do_poll(scanner, expected_count, deadline, acc) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      acc
-    else
-      :ok = Fluss.LogScanner.poll(scanner, min(5_000, remaining))
-
-      receive do
-        {:fluss_records, records} ->
-          do_poll(scanner, expected_count, deadline, acc ++ records)
-
-        {:fluss_poll_error, reason} ->
-          IO.warn("poll error during test: #{inspect(reason)}")
-          do_poll(scanner, expected_count, deadline, acc)
-      after
-        min(6_000, remaining) ->
-          acc
-      end
-    end
-  end
 end

@@ -131,6 +131,31 @@
             <version>${project.version}</version>
         </dependency>
 
+        <!-- TestSslUtils (from the fluss-rpc test-jar) generates certificates with Netty's
+             SelfSignedCertificate, which needs BouncyCastle from JDK 16 on. Test-scoped
+             dependencies do not come along with a test-jar, so they are repeated here;
+             see fluss-rpc/pom.xml for why bcutil and bcprov are pinned. -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcutil-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+            <scope>test</scope>
+        </dependency>
+
         <!-- for curator TestingServer  -->
         <dependency>
             <groupId>org.apache.curator</groupId>
@@ -242,10 +267,17 @@
                                 <filter>
                                     <artifact>org.apache.fluss:fluss-flink-common</artifact>
                                     <excludes>
-                                        <exclude>org/apache/fluss/flink/action/**</exclude>
+                                        <exclude>org/apache/fluss/flink/action/orphan/**</exclude>
+                                        <!-- Use the local service file without the unsupported orphan cleanup action. -->
+                                        <exclude>META-INF/services/org.apache.fluss.flink.action.ActionFactory</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
+                            <transformers combine.children="append">
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>org.apache.fluss.flink.action.FlussActionEntrypoint</mainClass>
+                                </transformer>
+                            </transformers>
                         </configuration>
                     </execution>
                 </executions>

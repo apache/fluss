@@ -52,7 +52,6 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
@@ -635,8 +634,7 @@ class KvBatchScannerTest {
                     .isInstanceOf(IOException.class)
                     .hasCauseInstanceOf(NotLeaderOrFollowerException.class);
 
-            // open + post-error refresh
-            assertThat(meta.metadataRefreshes.get()).isEqualTo(2);
+            assertThat(meta.refreshedTable).isEqualTo(DATA1_TABLE_INFO_PK.getTablePath());
             assertThat(scanner.isClosed()).isTrue();
         }
     }
@@ -803,7 +801,7 @@ class KvBatchScannerTest {
 
     private static final class TestMetadataUpdater extends MetadataUpdater {
         private final TabletServerGateway gateway;
-        final AtomicInteger metadataRefreshes = new AtomicInteger();
+        @Nullable private TablePath refreshedTable;
 
         TestMetadataUpdater(TabletServerGateway gateway) {
             super(null, new Configuration(), Cluster.empty());
@@ -811,8 +809,12 @@ class KvBatchScannerTest {
         }
 
         @Override
-        public void checkAndUpdateMetadata(TablePath tablePath, TableBucket tableBucket) {
-            metadataRefreshes.incrementAndGet();
+        public void checkAndUpdateMetadata(TablePath tablePath, TableBucket tableBucket) {}
+
+        @Override
+        public void updateTableOrPartitionMetadata(
+                TablePath tablePath, @Nullable Long partitionId) {
+            refreshedTable = tablePath;
         }
 
         @Override

@@ -50,7 +50,9 @@ class SerializedTaskResultTest extends AnyFunSuite {
       new WriteResult("files"),
       123L,
       456L,
-      3)
+      3,
+      null,
+      42L)
     val serialized = SerializedTaskResult.fromWriteResult(result, serializer)
     val bytes = InstantiationUtils.serializeObject(serialized)
     val transported =
@@ -63,6 +65,7 @@ class SerializedTaskResultTest extends AnyFunSuite {
     assertThat(restored.logEndOffset()).isEqualTo(123L)
     assertThat(restored.maxTimestamp()).isEqualTo(456L)
     assertThat(restored.numberOfWriteResults()).isEqualTo(3)
+    assertThat(restored.baseLakeSnapshotId()).isEqualTo(42L)
   }
 
   test("empty write results preserve tiered offsets without invoking the plugin serializer") {
@@ -73,11 +76,14 @@ class SerializedTaskResultTest extends AnyFunSuite {
       null,
       10L,
       -1L,
-      1)
+      1,
+      null,
+      43L)
     val restored =
       SerializedTaskResult.fromWriteResult(result, serializer).toWriteResult(serializer)
     assertThat(restored.writeResult()).isNull()
     assertThat(restored.partitionName()).isNull()
     assertThat(restored.logEndOffset()).isEqualTo(10L)
+    assertThat(restored.baseLakeSnapshotId()).isEqualTo(43L)
   }
 }

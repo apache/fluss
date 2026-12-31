@@ -25,8 +25,8 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * A lookuper performs key-based lookups against a primary key table, using either the full primary
- * key or a prefix of the primary key (when configured via {@code Lookup#lookupBy}).
+ * A lookuper reads a primary key table by full primary key, primary key prefix, or declared
+ * secondary index.
  *
  * <p>Usage examples:
  *
@@ -45,9 +45,8 @@ public interface Lookuper {
     /**
      * Lookups certain row from the given lookup key.
      *
-     * <p>The lookup key must be a primary key if the lookuper is a Primary Key Lookuper (created by
-     * {@code table.newLookup().createLookuper()}), or be the prefix key if the lookuper is a Prefix
-     * Key Lookuper (created by {@code table.newLookup().lookupBy(prefixKeys).createLookuper()}).
+     * <p>Supply the full primary key in primary key order by default. For a primary key prefix or
+     * declared secondary index, supply fields in the order specified by {@code Lookup.lookupBy}.
      *
      * @param lookupKey the lookup key
      * @return the result of lookup.

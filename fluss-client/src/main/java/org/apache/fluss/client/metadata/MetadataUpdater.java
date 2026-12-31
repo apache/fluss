@@ -21,17 +21,21 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.utils.ClientUtils;
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StaleMetadataException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.GatewayClientProxy;
@@ -51,15 +55,20 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildCluster;
+import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildClusterAsync;
 import static org.apache.fluss.utils.ExceptionUtils.stripExecutionException;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** The updater to initialize and update client metadata. */
 public class MetadataUpdater {
@@ -124,7 +133,7 @@ public class MetadataUpdater {
             }
 
             if (serverNode == null) {
-                throw new FlussRuntimeException(
+                throw new LeaderNotAvailableException(
                         "Leader not found after retry  "
                                 + MAX_RETRY_TIMES
                                 + " times for table bucket: "
@@ -153,14 +162,40 @@ public class MetadataUpdater {
                 this::getRandomTabletServer, rpcClient, TabletServerGateway.class);
     }
 
-    public @Nullable TabletServerGateway newTabletServerClientForNode(int serverId) {
-        @Nullable final ServerNode serverNode = getTabletServer(serverId);
-        if (serverNode == null) {
-            return null;
-        } else {
-            return GatewayClientProxy.createGatewayProxy(
-                    () -> serverNode, rpcClient, TabletServerGateway.class);
+    /**
+     * Returns a client for the leader of {@code tableBucket}, looking the leader up if it is not
+     * cached.
+     *
+     * @throws LeaderNotAvailableException if the leader is unknown or not in the metadata
+     */
+    public TabletServerGateway newTabletServerClientForLeader(
+            TablePath tablePath, TableBucket tableBucket) {
+        int leader = leaderFor(tablePath, tableBucket);
+        TabletServerGateway gateway = newTabletServerClientForNode(leader);
+        if (gateway == null) {
+            invalidBucketMeta(tablePath, tableBucket);
+            throw new LeaderNotAvailableException(
+                    "The leader of bucket " + tableBucket + " is not in the metadata.");
         }
+        return gateway;
+    }
+
+    public @Nullable TabletServerGateway newTabletServerClientForNode(int serverId) {
+        ServerNode serverNode = getTabletServer(serverId);
+        return serverNode == null ? null : newTabletServerClientForNode(serverNode);
+    }
+
+    /**
+     * Creates a tablet server gateway using the given node's endpoint without consulting cached
+     * metadata.
+     *
+     * @param serverNode the tablet server node to connect to
+     * @return a gateway for the supplied node
+     */
+    public TabletServerGateway newTabletServerClientForNode(ServerNode serverNode) {
+        checkNotNull(serverNode, "serverNode must not be null");
+        return GatewayClientProxy.createGatewayProxy(
+                () -> serverNode, rpcClient, TabletServerGateway.class);
     }
 
     public void checkAndUpdateTableMetadata(Set<TablePath> tablePaths) {
@@ -226,6 +261,54 @@ public class MetadataUpdater {
         updateMetadata(Collections.singleton(tablePath), null, partitionIds);
     }
 
+    /**
+     * Returns the bucket count of the table or partition at {@code physicalTablePath} from the
+     * coordinator, which reads it from ZooKeeper rather than from a tablet server's cache. Empty if
+     * the path no longer resolves to {@code tableId} and {@code partitionId}, e.g. because it was
+     * dropped and re-created. The cached cluster is not updated. The future may never complete, as
+     * RpcClient has no request timeout.
+     */
+    public CompletableFuture<OptionalInt> getBucketCountFromCoordinator(
+            PhysicalTablePath physicalTablePath, long tableId, @Nullable Long partitionId) {
+        TablePath tablePath = physicalTablePath.getTablePath();
+        boolean partitioned = physicalTablePath.getPartitionName() != null;
+        return sendMetadataRequestAndRebuildClusterAsync(
+                        newCoordinatorServerClient(),
+                        true,
+                        cluster,
+                        Collections.singleton(tablePath),
+                        partitioned ? Collections.singleton(physicalTablePath) : null,
+                        null)
+                .thenApply(
+                        coordinatorCluster ->
+                                bucketCount(
+                                        coordinatorCluster,
+                                        physicalTablePath,
+                                        tableId,
+                                        partitionId));
+    }
+
+    private static OptionalInt bucketCount(
+            Cluster coordinatorCluster,
+            PhysicalTablePath physicalTablePath,
+            long tableId,
+            @Nullable Long partitionId) {
+        TablePath tablePath = physicalTablePath.getTablePath();
+        boolean partitioned = physicalTablePath.getPartitionName() != null;
+        Long currentPartitionId =
+                partitioned
+                        ? coordinatorCluster.getPartitionId(physicalTablePath).orElse(null)
+                        : null;
+        if (!coordinatorCluster.getTableId(tablePath).equals(Optional.of(tableId))
+                || !Objects.equals(currentPartitionId, partitionId)) {
+            return OptionalInt.empty();
+        }
+        return coordinatorCluster
+                .getBucketCount(TableOrPartition.of(tableId, partitionId))
+                .map(OptionalInt::of)
+                .orElse(OptionalInt.empty());
+    }
+
     /** Update the table or partition metadata info. */
     public void updatePhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
         Set<TablePath> updateTablePaths = new HashSet<>();
@@ -240,12 +323,33 @@ public class MetadataUpdater {
         updateMetadata(updateTablePaths, updatePartitionPath, null);
     }
 
+    /** Resolves an index by its owning table generation and name. */
+    public IndexMetadata resolveIndexMetadata(
+            TablePath mainTablePath, long mainTableId, String indexName) {
+        Optional<IndexMetadata> cached = cluster.getIndexMetadata(mainTableId, indexName);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        updateMetadata(Collections.singleton(mainTablePath), null, null);
+        return cluster.getIndexMetadata(mainTableId, indexName)
+                .orElseThrow(
+                        () ->
+                                new StaleMetadataException(
+                                        "Index "
+                                                + indexName
+                                                + " is not registered on "
+                                                + mainTablePath
+                                                + " ("
+                                                + mainTableId
+                                                + ")"));
+    }
+
     @VisibleForTesting
     public void updateMetadata(
             @Nullable Set<TablePath> tablePaths,
             @Nullable Collection<PhysicalTablePath> tablePartitionNames,
             @Nullable Collection<Long> tablePartitionIds)
-            throws PartitionNotExistException {
+            throws PartitionNotExistException, TableNotExistException {
         ServerNode serverNode =
                 getOneAvailableTabletServerNode(cluster, unavailableTabletServerIds);
         try {
@@ -287,6 +391,9 @@ public class MetadataUpdater {
             } else if (t instanceof PartitionNotExistException) {
                 LOG.debug("Failed to update metadata because the partition does not exist", t);
                 throw (PartitionNotExistException) t;
+            } else if (t instanceof TableNotExistException) {
+                LOG.debug("Failed to update metadata because the table does not exist", t);
+                throw (TableNotExistException) t;
             } else {
                 throw new FlussRuntimeException("Failed to update metadata", t);
             }
@@ -467,6 +574,22 @@ public class MetadataUpdater {
         }
     }
 
+    /**
+     * Drops the cached bucket metadata of the table or partition of {@code tableBucket}, so the
+     * next request looks its leaders up again.
+     */
+    public void invalidBucketMeta(TablePath tablePath, TableBucket tableBucket) {
+        Long partitionId = tableBucket.getPartitionId();
+        invalidPhysicalTableBucketMeta(
+                partitionId == null
+                        ? Collections.singleton(PhysicalTablePath.of(tablePath))
+                        : getPhysicalTablePathByIds(
+                                null,
+                                Collections.singleton(
+                                        new TablePartition(
+                                                tableBucket.getTableId(), partitionId))));
+    }
+
     /** Invalid the bucket metadata and partition ID mappings for the given physical table paths. */
     public void invalidPhysicalTableBucketAndPartitionMeta(
             Set<PhysicalTablePath> physicalTablesToInvalid) {
@@ -481,11 +604,15 @@ public class MetadataUpdater {
             @Nullable Collection<TablePartition> tablePartitions) {
         Set<PhysicalTablePath> physicalTablePaths = new HashSet<>();
         if (tableId != null) {
-            tableId.forEach(
-                    id ->
-                            cluster.getTablePath(id)
-                                    .ifPresent(
-                                            p -> physicalTablePaths.add(PhysicalTablePath.of(p))));
+            Cluster snapshot = cluster;
+            for (long id : tableId) {
+                snapshot.getTablePath(id)
+                        .map(PhysicalTablePath::of)
+                        .ifPresent(physicalTablePaths::add);
+                snapshot.getIndexMetadata(id)
+                        .map(index -> new PhysicalTablePath.IndexPath(index.getMainTablePath(), id))
+                        .ifPresent(physicalTablePaths::add);
+            }
         }
 
         if (tablePartitions != null) {

@@ -17,6 +17,9 @@
 
 package org.apache.fluss.utils;
 
+import org.apache.fluss.row.GenericArray;
+import org.apache.fluss.row.GenericMap;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.BigIntVector;
@@ -34,21 +37,26 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VarBinaryVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VarCharVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorUnloader;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.WriteChannel;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowBlock;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.MessageSerializer;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Field;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.util.Text;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.commons.lang3.RandomUtils;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
@@ -56,6 +64,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static org.apache.fluss.row.BinaryString.fromString;
 import static org.apache.fluss.shaded.arrow.org.apache.arrow.vector.compression.NoCompressionCodec.DEFAULT_BODY_COMPRESSION;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -76,6 +85,44 @@ class ArrowUtilsTest {
                     DataTypes.DATE(),
                     DataTypes.TIME(),
                     DataTypes.TIMESTAMP());
+
+    @Test
+    void testVariantIpcSchema() throws IOException {
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD("id", DataTypes.INT()),
+                        DataTypes.FIELD("payload", DataTypes.VARIANT()),
+                        DataTypes.FIELD("required", DataTypes.VARIANT().copy(false)));
+        Schema schema = ArrowUtils.toArrowSchema(rowType);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (WriteChannel channel = new WriteChannel(Channels.newChannel(out))) {
+            MessageSerializer.serialize(channel, schema);
+        }
+        try (ReadChannel channel =
+                new ReadChannel(Channels.newChannel(new ByteArrayInputStream(out.toByteArray())))) {
+            Schema decoded = MessageSerializer.deserializeSchema(channel);
+            assertThat(decoded).isEqualTo(schema);
+            assertThat(decoded.getFields().get(0).getType()).isEqualTo(new ArrowType.Int(32, true));
+            assertThat(decoded.getFields().get(1).isNullable()).isTrue();
+            assertThat(decoded.getFields().get(2).isNullable()).isFalse();
+            for (Field field : decoded.getFields().subList(1, 3)) {
+                assertThat(field.getType()).isEqualTo(ArrowType.Struct.INSTANCE);
+                assertThat(field.getMetadata())
+                        .hasSize(2)
+                        .containsEntry("ARROW:extension:name", "arrow.parquet.variant")
+                        .containsEntry("ARROW:extension:metadata", "");
+                assertThat(field.getChildren())
+                        .extracting(Field::getName)
+                        .containsExactly("metadata", "value");
+                Field metadata = field.getChildren().get(0);
+                Field value = field.getChildren().get(1);
+                assertThat(metadata.getType()).isEqualTo(ArrowType.Binary.INSTANCE);
+                assertThat(metadata.isNullable()).isFalse();
+                assertThat(value.getType()).isEqualTo(ArrowType.Binary.INSTANCE);
+                assertThat(value.isNullable()).isTrue();
+            }
+        }
+    }
 
     @Test
     void testEstimateArrowMetadataSizeInBytes() throws IOException {
@@ -110,6 +157,40 @@ class ArrowUtilsTest {
                 assertThat(metadataSize).isEqualTo(block.getMetadataLength());
                 assertThat(bufferSize).isEqualTo(block.getBodyLength());
                 assertThat(metadataSize + bufferSize).isEqualTo(out.toByteArray().length);
+            }
+        }
+    }
+
+    @Test
+    void testEstimateNestedArrowBodySizeInBytes() throws IOException {
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.INT(),
+                        DataTypes.ROW(DataTypes.ARRAY(DataTypes.VARIANT())),
+                        DataTypes.MAP(DataTypes.STRING(), DataTypes.VARIANT()));
+        GenericRow row =
+                GenericRow.of(
+                        42,
+                        GenericRow.of(
+                                GenericArray.of(Variant.ofString("abc"), null, Variant.ofNull())),
+                        GenericMap.of(fromString("key"), Variant.ofString("xy")));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (BufferAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root =
+                        VectorSchemaRoot.create(ArrowUtils.toArrowSchema(rowType), allocator);
+                WriteChannel channel = new WriteChannel(Channels.newChannel(out))) {
+            root.allocateNew();
+            for (int i = 0; i < rowType.getFieldCount(); i++) {
+                ArrowUtils.createArrowFieldWriter(root.getVector(i), rowType.getTypeAt(i))
+                        .write(0, row, i, true);
+            }
+            root.setRowCount(1);
+            long estimatedBodySize = ArrowUtils.estimateArrowBodyLength(root);
+            try (ArrowRecordBatch batch = new VectorUnloader(root).getRecordBatch()) {
+                ArrowBlock block = MessageSerializer.serialize(channel, batch);
+                assertThat(estimatedBodySize).isEqualTo(block.getBodyLength());
+                assertThat(block.getMetadataLength() + estimatedBodySize)
+                        .isEqualTo(out.toByteArray().length);
             }
         }
     }

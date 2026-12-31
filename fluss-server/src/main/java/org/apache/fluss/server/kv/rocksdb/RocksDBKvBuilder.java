@@ -69,6 +69,8 @@ public class RocksDBKvBuilder {
      */
     private int flussL0SlowdownTrigger = Integer.MAX_VALUE;
 
+    private Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier;
+
     /** The number of (re)tries for loading the RocksDB JNI library. */
     private static final int ROCKSDB_LIB_LOADING_ATTEMPTS = 3;
 
@@ -97,13 +99,15 @@ public class RocksDBKvBuilder {
         return this;
     }
 
-    /**
-     * Sets the compaction filter factory and transfers its ownership to this builder.
-     *
-     * <p>The factory is closed with the built {@link RocksDBKv}, or when setup or building fails.
-     */
+    /** Defers native factory allocation until RocksDB is opened. */
+    public RocksDBKvBuilder setCompactionFilterFactorySupplier(
+            Supplier<AbstractCompactionFilterFactory<?>> supplier) {
+        compactionFilterFactorySupplier = supplier;
+        return this;
+    }
+
     @SuppressWarnings("rawtypes")
-    public RocksDBKvBuilder setCompactionFilterFactory(
+    private void setCompactionFilterFactory(
             AbstractCompactionFilterFactory<? extends AbstractCompactionFilter<?>> factory) {
         try {
             columnFamilyOptions.setCompactionFilterFactory(
@@ -113,7 +117,6 @@ public class RocksDBKvBuilder {
             IOUtils.closeQuietly(factory);
             throw e;
         }
-        return this;
     }
 
     public RocksDBKv build() throws KvBuildingException {
@@ -124,6 +127,9 @@ public class RocksDBKvBuilder {
 
         try {
             ensureRocksDBIsLoaded(System.getProperty("java.io.tmpdir"));
+            if (compactionFilterFactorySupplier != null) {
+                setCompactionFilterFactory(compactionFilterFactorySupplier.get());
+            }
             prepareDirectories();
             rocksDBHandle =
                     new RocksDBHandle(

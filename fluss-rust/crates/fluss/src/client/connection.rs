@@ -17,6 +17,7 @@
 
 use crate::client::WriterClient;
 use crate::client::admin::FlussAdmin;
+use crate::client::credentials::SecurityTokenManager;
 use crate::client::lookup::LookupClient;
 use crate::client::metadata::Metadata;
 use crate::client::table::FlussTable;
@@ -34,6 +35,7 @@ use std::time::Duration;
 pub struct FlussConnection {
     metadata: Arc<Metadata>,
     network_connects: Arc<RpcClient>,
+    security_token_manager: Arc<SecurityTokenManager>,
     args: Config,
     writer_client: RwLock<Option<Arc<WriterClient>>>,
     admin_client: RwLock<Option<Arc<FlussAdmin>>>,
@@ -47,9 +49,14 @@ pub struct FlussConnection {
 impl FlussConnection {
     #[cfg(test)]
     pub(crate) fn new_for_test(metadata: Arc<Metadata>) -> Self {
+        let network_connects = Arc::new(RpcClient::new());
         Self {
+            security_token_manager: Arc::new(SecurityTokenManager::new(
+                Arc::clone(&network_connects),
+                Arc::clone(&metadata),
+            )),
             metadata,
-            network_connects: Arc::new(RpcClient::new()),
+            network_connects,
             args: Config::default(),
             writer_client: Default::default(),
             admin_client: RwLock::new(None),
@@ -78,18 +85,37 @@ impl FlussConnection {
         let mut connections = RpcClient::new()
             .with_timeout(timeout)
             .with_max_idle_time(Duration::from_millis(arg.connection_max_idle_time_ms));
+        if arg.security_ssl_enabled {
+            // Reading the certificate files and the system trust store blocks.
+            let tls_arg = arg.clone();
+            let tls = tokio::task::spawn_blocking(move || crate::rpc::tls_client_config(&tls_arg))
+                .await
+                .map_err(|e| Error::UnexpectedError {
+                    message: "Failed to build the TLS settings".to_string(),
+                    source: Some(Box::new(e)),
+                })??;
+            connections = connections.with_tls(tls);
+        }
         if arg.is_sasl_enabled() {
-            connections = connections.with_sasl(
+            connections = connections.with_sasl_and_authorization_id(
                 arg.security_sasl_username.clone(),
                 arg.security_sasl_password.clone(),
+                arg.security_sasl_authorization_id.clone(),
             );
+        } else if arg.is_mtls_enabled() {
+            connections = connections.with_mutual_tls();
         }
         let connections = Arc::new(connections);
-        let metadata = Metadata::new(arg.bootstrap_servers.as_str(), connections.clone()).await?;
+        let metadata =
+            Arc::new(Metadata::new(arg.bootstrap_servers.as_str(), connections.clone()).await?);
 
         Ok(FlussConnection {
-            metadata: Arc::new(metadata),
-            network_connects: connections.clone(),
+            security_token_manager: Arc::new(
+                SecurityTokenManager::new(Arc::clone(&connections), Arc::clone(&metadata))
+                    .with_config(&arg),
+            ),
+            metadata,
+            network_connects: connections,
             args: arg.clone(),
             writer_client: Default::default(),
             admin_client: RwLock::new(None),
@@ -102,12 +128,13 @@ impl FlussConnection {
         })
     }
 
-    /// Gracefully shut down the connection, draining any pending write batches.
+    /// Stop token refresh and drain any pending write batches.
     ///
     /// If a writer client has been created, this method will signal it to drain
     /// its buffers and wait for the background sender task to complete, bounded
     /// by the provided timeout.
     pub async fn close(&self, timeout: Duration) -> Result<()> {
+        self.security_token_manager.close();
         let writer_client = self.writer_client.write().take();
         if let Some(client) = writer_client {
             client.close(timeout).await?;
@@ -125,6 +152,10 @@ impl FlussConnection {
 
     pub fn config(&self) -> &Config {
         &self.args
+    }
+
+    pub(super) fn security_token_manager(&self) -> Arc<SecurityTokenManager> {
+        Arc::clone(&self.security_token_manager)
     }
 
     #[cfg(feature = "kv-snapshot")]
@@ -153,6 +184,22 @@ impl FlussConnection {
         ));
         *admin_guard = Some(admin.clone());
         Ok(admin)
+    }
+
+    /// Creates an Admin handle with a deadline for consumer offset and group management calls.
+    /// Other Admin handles and operations keep their configured behavior.
+    pub fn get_admin_with_request_timeout(
+        &self,
+        request_timeout: Duration,
+    ) -> Result<Arc<FlussAdmin>> {
+        if request_timeout.is_zero() {
+            return Err(Error::IllegalArgument {
+                message: "Offset request timeout must be positive".into(),
+            });
+        }
+        let mut admin = FlussAdmin::new(self.network_connects.clone(), self.metadata.clone());
+        admin.offset_request_timeout = request_timeout;
+        Ok(Arc::new(admin))
     }
 
     pub fn get_or_create_writer_client(&self) -> Result<Arc<WriterClient>> {

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.tiering;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -34,21 +35,7 @@ public class TieringLogSplit extends TieringSplit {
     private final long startingOffset;
     private final long stoppingOffset;
 
-    public TieringLogSplit(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long startingOffset,
-            long stoppingOffset) {
-        this(
-                tablePath,
-                tableBucket,
-                partitionName,
-                startingOffset,
-                stoppingOffset,
-                UNKNOWN_NUMBER_OF_SPLITS);
-    }
-
+    @VisibleForTesting
     public TieringLogSplit(
             TablePath tablePath,
             TableBucket tableBucket,
@@ -73,27 +60,6 @@ public class TieringLogSplit extends TieringSplit {
             long startingOffset,
             long stoppingOffset,
             int numberOfSplits,
-            int splitIndex,
-            long tieringRoundTimestamp) {
-        this(
-                tablePath,
-                tableBucket,
-                partitionName,
-                startingOffset,
-                stoppingOffset,
-                numberOfSplits,
-                false,
-                splitIndex,
-                tieringRoundTimestamp);
-    }
-
-    public TieringLogSplit(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long startingOffset,
-            long stoppingOffset,
-            int numberOfSplits,
             boolean skipCurrentRound) {
         this(
                 tablePath,
@@ -104,7 +70,8 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 UNKNOWN_SPLIT_INDEX,
-                UNKNOWN_TIERING_ROUND_TIMESTAMP);
+                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringLogSplit(
@@ -116,7 +83,8 @@ public class TieringLogSplit extends TieringSplit {
             int numberOfSplits,
             boolean skipCurrentRound,
             int splitIndex,
-            long tieringRoundTimestamp) {
+            long tieringRoundTimestamp,
+            long baseLakeSnapshotId) {
         super(
                 tablePath,
                 tableBucket,
@@ -124,7 +92,8 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                baseLakeSnapshotId);
         this.startingOffset = startingOffset;
         this.stoppingOffset = stoppingOffset;
     }
@@ -164,6 +133,8 @@ public class TieringLogSplit extends TieringSplit {
                 + splitIndex
                 + ", tieringRoundTimestamp="
                 + tieringRoundTimestamp
+                + ", baseLakeSnapshotId="
+                + baseLakeSnapshotId
                 + '}';
     }
 
@@ -178,7 +149,8 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                baseLakeSnapshotId);
     }
 
     @Override

@@ -30,6 +30,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshotLegacyJsonSerde;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -53,6 +54,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Test for {@link FlussTableLakeSnapshotCommitter}. */
 class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
 
+    private final TestTableNames tableNames = new TestTableNames();
+
     private FlussTableLakeSnapshotCommitter flussTableLakeSnapshotCommitter;
 
     @BeforeEach
@@ -69,11 +72,27 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
         }
     }
 
+    @Test
+    void testCommitLakeSnapshotOffsets() throws Exception {
+        TablePath path = tableNames.tablePath("fluss", "initial_snapshot_offsets");
+        long tableId = createTable(path, false).f0;
+        Map<TableBucket, Long> offsets = Collections.singletonMap(new TableBucket(tableId, 0), 73L);
+        flussTableLakeSnapshotCommitter.commitLakeSnapshot(tableId, path, 1L, offsets);
+        assertThat(admin.getReadableLakeSnapshot(path).get().getTableBucketsOffset())
+                .isEqualTo(offsets);
+
+        // The explicit map describes the complete source snapshot, including an empty selection.
+        flussTableLakeSnapshotCommitter.commitLakeSnapshot(
+                tableId, path, 2L, Collections.emptyMap());
+        assertThat(admin.getReadableLakeSnapshot(path).get().getTableBucketsOffset()).isEmpty();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testCommit(boolean isPartitioned) throws Exception {
         TablePath tablePath =
-                TablePath.of("fluss", "test_commit" + (isPartitioned ? "_partitioned" : ""));
+                tableNames.tablePath(
+                        "fluss", "test_commit" + (isPartitioned ? "_partitioned" : ""));
         Tuple2<Long, Collection<Long>> tableIdAndPartitions = createTable(tablePath, isPartitioned);
         long tableId = tableIdAndPartitions.f0;
         Collection<Long> partitions = tableIdAndPartitions.f1;
@@ -92,6 +111,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 snapshotId1,
                 lakeSnapshotFilePath1,
                 // don't care readable snapshot and offsets,
+                null,
                 null,
                 // don't care end offsets, maxTieredTimestamps
                 Collections.emptyMap(),
@@ -122,6 +142,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 lakeSnapshotFilePath2,
                 // make readable file path is same to lakeSnapshotFilePath
                 lakeSnapshotFilePath2,
+                null,
                 // don't care end offsets, maxTieredTimestamps
                 Collections.emptyMap(),
                 Collections.emptyMap(),
@@ -148,6 +169,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 lakeSnapshotFilePath3,
                 // make readable file path null
                 null,
+                null,
                 // don't care end offsets, maxTieredTimestamps
                 Collections.emptyMap(),
                 Collections.emptyMap(),
@@ -173,8 +195,11 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testCommitCurrentCompactWithSeparateReadableOffsets() throws Exception {
-        TablePath tablePath = TablePath.of("fluss", "test_current_compact_readable");
+        TablePath tablePath = tableNames.tablePath("fluss", "test_current_compact_readable");
         long tableId = createTable(tablePath, DATA1_TABLE_DESCRIPTOR, true);
+        // The coordinator learns about the new table asynchronously; committing before it does
+        // fails with TableNotExistException.
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
         TableBucket bucket = new TableBucket(tableId, 0);
         long previousSnapshotId = 1L;
         long compactSnapshotId = 2L;
@@ -239,7 +264,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
     void testCompatibilityWithOldCommitter(boolean isPartitioned) throws Exception {
         // test commit lake snapshot with old behavior
         TablePath tablePath =
-                TablePath.of(
+                tableNames.tablePath(
                         "fluss",
                         "test_legacy_version_commit" + (isPartitioned ? "_partitioned" : ""));
         Tuple2<Long, Collection<Long>> tableIdAndPartitions = createTable(tablePath, isPartitioned);
@@ -276,7 +301,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testPrepareLakeSnapshotSurfacesServerError() throws Exception {
-        TablePath tablePath = TablePath.of("fluss", "test_prepare_error");
+        TablePath tablePath = tableNames.tablePath("fluss", "test_prepare_error");
         Tuple2<Long, Collection<Long>> tableIdAndPartitions = createTable(tablePath, false);
         long tableId = tableIdAndPartitions.f0;
         Map<TableBucket, Long> offsets = mockLogEndOffsets(tableId, tableIdAndPartitions.f1);
@@ -287,6 +312,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 tableId,
                 1L,
                 offsetsPath,
+                null,
                 null,
                 Collections.emptyMap(),
                 Collections.emptyMap(),

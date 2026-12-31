@@ -80,3 +80,12 @@ SELECT * FROM T;
 | 3  | 3.0 | t3 |
 +----+-----+----+
 ```
+
+## Sequence Groups
+
+For both full-row and partial-column writes, the default merge engine compares each sequence group independently.
+A group with an older incoming sequence keeps its stored values while other groups can still advance.
+On delete, each accepted group clears its protected columns and retains the incoming sequence by default, or
+removes the entire row when `sequence-group.<name>.remove-record-on-delete` is set to `true`.
+See [Sequence Groups](../table-types/pk-table.md#sequence-groups) and
+[Delete Behavior](../table-types/pk-table.md#delete-behavior) for syntax, options, and validation rules.

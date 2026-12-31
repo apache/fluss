@@ -182,11 +182,12 @@ public class RemoteLogIndexCache implements Closeable {
     }
 
     /** Get the position of the given offset in the remote log segment. */
-    public int lookupPosition(FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, long offset) {
+    public int lookupPosition(
+            FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment, long offset) {
         return inReadLock(
                 lock,
                 () ->
-                        getIndexEntry(remoteLogDir, remoteLogSegment)
+                        getIndexEntry(remoteLogTabletDir, remoteLogSegment)
                                 .lookupOffset(offset)
                                 .getPosition());
     }
@@ -197,16 +198,16 @@ public class RemoteLogIndexCache implements Closeable {
      * remoteLogStartOffset.
      */
     public long lookupOffsetForTimestamp(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, long timestamp) {
+            FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment, long timestamp) {
         return inReadLock(
                 lock,
                 () ->
-                        getIndexEntry(remoteLogDir, remoteLogSegment)
+                        getIndexEntry(remoteLogTabletDir, remoteLogSegment)
                                 .lookupTimestamp(timestamp)
                                 .getOffset());
     }
 
-    Entry getIndexEntry(FsPath remoteLogDir, RemoteLogSegment remoteLogSegment) {
+    Entry getIndexEntry(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment) {
         if (isRemoteIndexCacheClosed.get()) {
             throw new IllegalStateException(
                     "Unable to fetch index for "
@@ -228,11 +229,11 @@ public class RemoteLogIndexCache implements Closeable {
                     }
                     return internalCache.get(
                             remoteLogSegment.remoteLogSegmentId(),
-                            id -> createCacheEntry(remoteLogDir, remoteLogSegment));
+                            id -> createCacheEntry(remoteLogTabletDir, remoteLogSegment));
                 });
     }
 
-    private Entry createCacheEntry(FsPath remoteLogDir, RemoteLogSegment remoteLogSegment) {
+    private Entry createCacheEntry(FsPath remoteLogTabletDir, RemoteLogSegment remoteLogSegment) {
         long startOffset = remoteLogSegment.remoteLogStartOffset();
         try {
             File offsetIndexFile = remoteOffsetIndexCacheFile(cacheDir, remoteLogSegment);
@@ -243,7 +244,7 @@ public class RemoteLogIndexCache implements Closeable {
                             metadata -> {
                                 try {
                                     return remoteLogStorage.fetchIndex(
-                                            remoteLogDir,
+                                            remoteLogTabletDir,
                                             remoteLogSegment,
                                             RemoteLogStorage.IndexType.OFFSET);
                                 } catch (RemoteStorageException e) {
@@ -269,7 +270,7 @@ public class RemoteLogIndexCache implements Closeable {
                             metadata -> {
                                 try {
                                     return remoteLogStorage.fetchIndex(
-                                            remoteLogDir,
+                                            remoteLogTabletDir,
                                             remoteLogSegment,
                                             RemoteLogStorage.IndexType.TIMESTAMP);
                                 } catch (RemoteStorageException e) {

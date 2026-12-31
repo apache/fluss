@@ -331,7 +331,15 @@ impl Cluster {
             table_info_by_path.extend(origin.get_table_info_by_path().clone());
             table_id_by_path.extend(origin.get_table_id_by_path().clone());
             partitions_id_by_path.extend(origin.partitions_id_by_path.clone());
-            tmp_available_locations_by_path.extend(origin.available_locations_by_path.clone());
+            tmp_available_locations_by_path = origin.available_locations_by_path.clone();
+            if servers != origin.alive_tablet_servers_by_id {
+                // A node list gives new endpoints but doesn't confirm bucket leadership there.
+                for location in tmp_available_locations_by_path.values_mut().flatten() {
+                    location
+                        .leader
+                        .take_if(|leader| servers.get(&leader.id()) != Some(leader));
+                }
+            }
             bucket_count_by_table_or_partition
                 .extend(origin.bucket_count_by_table_or_partition.clone());
         }
@@ -556,6 +564,17 @@ impl Cluster {
         self.alive_tablet_servers
             .iter()
             .filter(|server| !unavailable_server_ids.contains(&server.id()))
+            .choose(&mut rand::rng())
+    }
+
+    pub(crate) fn get_one_available_server_excluding_address(
+        &self,
+        host: &str,
+        port: u32,
+    ) -> Option<&ServerNode> {
+        self.alive_tablet_servers
+            .iter()
+            .filter(|server| server.host() != host || server.port() != port)
             .choose(&mut rand::rng())
     }
 
@@ -977,6 +996,82 @@ mod tests {
         assert!(nodes.is_empty());
     }
 
+    #[test]
+    fn get_one_available_server_excluding_address_filters_by_host_and_port() {
+        let empty = Cluster::default();
+        assert!(
+            empty
+                .get_one_available_server_excluding_address("ts1-host", 9124)
+                .is_none()
+        );
+
+        let moved_id_1 = ServerNode::new(1, "ts1-host".to_string(), 9999, ServerType::TabletServer);
+        let other_id_same_addr =
+            ServerNode::new(2, "ts1-host".to_string(), 9124, ServerType::TabletServer);
+        let cluster = Cluster::new(
+            None,
+            HashMap::from([
+                (moved_id_1.id(), moved_id_1.clone()),
+                (other_id_same_addr.id(), other_id_same_addr.clone()),
+            ]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert_eq!(
+            cluster.get_one_available_server_excluding_address("ts1-host", 9124),
+            Some(&moved_id_1)
+        );
+        assert_eq!(
+            cluster.get_one_available_server_excluding_address("ts1-host", 9999),
+            Some(&other_id_same_addr)
+        );
+
+        let different_host_same_port =
+            ServerNode::new(3, "ts2-host".to_string(), 9124, ServerType::TabletServer);
+        let host_cluster = Cluster::new(
+            None,
+            HashMap::from([
+                (other_id_same_addr.id(), other_id_same_addr.clone()),
+                (
+                    different_host_same_port.id(),
+                    different_host_same_port.clone(),
+                ),
+            ]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert_eq!(
+            host_cluster.get_one_available_server_excluding_address("ts1-host", 9124),
+            Some(&different_host_same_port)
+        );
+
+        let same_addr_other_id =
+            ServerNode::new(4, "ts1-host".to_string(), 9124, ServerType::TabletServer);
+        let only_excluded_addr = Cluster::new(
+            None,
+            HashMap::from([
+                (other_id_same_addr.id(), other_id_same_addr),
+                (same_addr_other_id.id(), same_addr_other_id),
+            ]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert!(
+            only_excluded_addr
+                .get_one_available_server_excluding_address("ts1-host", 9124)
+                .is_none()
+        );
+    }
+
     fn partitioned_table_info(num_buckets: i32, bucket_count_epoch: i64) -> TableInfo {
         let descriptor = TableDescriptor::builder()
             .schema(
@@ -1056,9 +1151,7 @@ mod tests {
                 node_id: 1,
                 host: "ts1".to_string(),
                 port: 9123,
-                listeners: None,
-                rack: None,
-                server_tag: None,
+                ..Default::default()
             }],
             table_metadata: vec![PbTableMetadata {
                 table_path: PbTablePath {
@@ -1074,6 +1167,9 @@ mod tests {
                 remote_data_dir: None,
                 bucket_count_epoch: None,
                 bucket_count: None,
+                deleted: None,
+                deleted_partition_ids_bitmap: None,
+                index_metadata: vec![],
             }],
             partition_metadata: vec![PbPartitionMetadata {
                 table_id,
@@ -1127,9 +1223,7 @@ mod tests {
             node_id: 1,
             host: "ts1".to_string(),
             port: 9123,
-            listeners: None,
-            rack: None,
-            server_tag: None,
+            ..Default::default()
         };
         let table_response = MetadataResponse {
             coordinator_server: None,
@@ -1148,6 +1242,9 @@ mod tests {
                 remote_data_dir: None,
                 bucket_count_epoch: Some(2),
                 bucket_count: None,
+                deleted: None,
+                deleted_partition_ids_bitmap: None,
+                index_metadata: vec![],
             }],
             partition_metadata: vec![],
         };

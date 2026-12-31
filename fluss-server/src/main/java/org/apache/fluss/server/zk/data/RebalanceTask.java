@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * The generated rebalance task for this cluster.
@@ -61,6 +62,12 @@ public class RebalanceTask {
     private final Map<TablePartition, List<RebalancePlanForBucket>>
             planForBucketsOfPartitionedTable;
 
+    /** The time when this rebalance task was started, or {@code -1} if unset. */
+    private final long startedAtMs;
+
+    /** The time when this rebalance task reached a final status, or {@code -1} if unset. */
+    private final long completedAtMs;
+
     public RebalanceTask(
             String rebalanceId,
             RebalanceStatus rebalanceStatus,
@@ -82,12 +89,27 @@ public class RebalanceTask {
             Map<TableBucket, RebalancePlanForBucket> bucketPlan,
             boolean cancelRequested,
             Set<TableBucket> canceledBuckets) {
-        this.rebalanceId = rebalanceId;
-        this.rebalanceStatus = rebalanceStatus;
-        this.cancelRequested = cancelRequested;
-        this.canceledBuckets = new HashSet<>(canceledBuckets);
-        this.planForBuckets = new HashMap<>();
-        this.planForBucketsOfPartitionedTable = new HashMap<>();
+        this(rebalanceId, rebalanceStatus, bucketPlan, cancelRequested, canceledBuckets, -1, -1);
+    }
+
+    /** Creates a task with the started and completed timestamps, -1 if unset. */
+    public RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            Map<TableBucket, RebalancePlanForBucket> bucketPlan,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs) {
+        this(
+                rebalanceId,
+                rebalanceStatus,
+                cancelRequested,
+                canceledBuckets,
+                startedAtMs,
+                completedAtMs,
+                new HashMap<>(),
+                new HashMap<>());
 
         for (Map.Entry<TableBucket, RebalancePlanForBucket> entry : bucketPlan.entrySet()) {
             TableBucket tableBucket = entry.getKey();
@@ -106,6 +128,43 @@ public class RebalanceTask {
         }
     }
 
+    private RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs,
+            Map<Long, List<RebalancePlanForBucket>> planForBuckets,
+            Map<TablePartition, List<RebalancePlanForBucket>> planForBucketsOfPartitionedTable) {
+        this.rebalanceId = rebalanceId;
+        this.rebalanceStatus = rebalanceStatus;
+        this.cancelRequested = cancelRequested;
+        this.canceledBuckets = new HashSet<>(canceledBuckets);
+        this.startedAtMs = startedAtMs;
+        this.completedAtMs = completedAtMs;
+        this.planForBuckets = planForBuckets;
+        this.planForBucketsOfPartitionedTable = planForBucketsOfPartitionedTable;
+    }
+
+    /** Returns a task with updated execution state and the same grouped plan. */
+    public RebalanceTask withState(
+            RebalanceStatus status,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs) {
+        return new RebalanceTask(
+                rebalanceId,
+                status,
+                cancelRequested,
+                canceledBuckets,
+                startedAtMs,
+                completedAtMs,
+                planForBuckets,
+                planForBucketsOfPartitionedTable);
+    }
+
     public String getRebalanceId() {
         return rebalanceId;
     }
@@ -122,31 +181,36 @@ public class RebalanceTask {
         return Collections.unmodifiableSet(canceledBuckets);
     }
 
-    public Map<Long, List<RebalancePlanForBucket>> getPlanForBuckets() {
+    /** The time when this rebalance task was started, in epoch milliseconds. -1 if unset. */
+    public long getStartedAtMs() {
+        return startedAtMs;
+    }
+
+    /**
+     * The time when this rebalance task reached a final status, in epoch milliseconds. -1 if unset.
+     */
+    public long getCompletedAtMs() {
+        return completedAtMs;
+    }
+
+    // The serde reads these groups without mutating them; state copies share the same maps.
+    Map<Long, List<RebalancePlanForBucket>> getPlanForBuckets() {
         return planForBuckets;
     }
 
-    public Map<TablePartition, List<RebalancePlanForBucket>> getPlanForBucketsOfPartitionedTable() {
+    Map<TablePartition, List<RebalancePlanForBucket>> getPlanForBucketsOfPartitionedTable() {
         return planForBucketsOfPartitionedTable;
+    }
+
+    /** Visits all bucket plans without flattening the grouped plan into a map. */
+    public void forEachBucketPlan(Consumer<RebalancePlanForBucket> consumer) {
+        planForBuckets.values().forEach(plans -> plans.forEach(consumer));
+        planForBucketsOfPartitionedTable.values().forEach(plans -> plans.forEach(consumer));
     }
 
     public Map<TableBucket, RebalancePlanForBucket> getExecutePlan() {
         Map<TableBucket, RebalancePlanForBucket> executePlan = new HashMap<>();
-        planForBuckets.forEach(
-                (tableId, rebalancePlanForBuckets) ->
-                        rebalancePlanForBuckets.forEach(
-                                rebalancePlanForBucket ->
-                                        executePlan.put(
-                                                rebalancePlanForBucket.getTableBucket(),
-                                                rebalancePlanForBucket)));
-
-        planForBucketsOfPartitionedTable.forEach(
-                (tablePartition, rebalancePlanForBuckets) ->
-                        rebalancePlanForBuckets.forEach(
-                                rebalancePlanForBucket ->
-                                        executePlan.put(
-                                                rebalancePlanForBucket.getTableBucket(),
-                                                rebalancePlanForBucket)));
+        forEachBucketPlan(plan -> executePlan.put(plan.getTableBucket(), plan));
         return executePlan;
     }
 
@@ -165,6 +229,10 @@ public class RebalanceTask {
                 + planForBuckets
                 + ", planForBucketsOfPartitionedTable="
                 + planForBucketsOfPartitionedTable
+                + ", startedAtMs="
+                + startedAtMs
+                + ", completedAtMs="
+                + completedAtMs
                 + '}';
     }
 
@@ -179,6 +247,8 @@ public class RebalanceTask {
 
         RebalanceTask that = (RebalanceTask) o;
         return cancelRequested == that.cancelRequested
+                && startedAtMs == that.startedAtMs
+                && completedAtMs == that.completedAtMs
                 && rebalanceStatus == that.rebalanceStatus
                 && Objects.equals(rebalanceId, that.rebalanceId)
                 && Objects.equals(canceledBuckets, that.canceledBuckets)
@@ -195,6 +265,8 @@ public class RebalanceTask {
                 cancelRequested,
                 canceledBuckets,
                 planForBuckets,
-                planForBucketsOfPartitionedTable);
+                planForBucketsOfPartitionedTable,
+                startedAtMs,
+                completedAtMs);
     }
 }

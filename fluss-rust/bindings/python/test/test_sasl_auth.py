@@ -95,6 +95,40 @@ async def test_sasl_connect_with_unknown_user(sasl_bootstrap_servers):
     assert exc_info.value.error_code == fluss.ErrorCode.AUTHENTICATE_EXCEPTION
 
 
+async def test_sasl_authorization_id_of_authenticated_user(sasl_bootstrap_servers):
+    """Verify that an empty or own authorization ID keeps the authenticated user."""
+    for authorization_id in ["", "admin"]:
+        config = fluss.Config({
+            "bootstrap.servers": sasl_bootstrap_servers,
+            "security.protocol": "sasl",
+            "security.sasl.mechanism": "PLAIN",
+            "security.sasl.username": "admin",
+            "security.sasl.password": "admin-secret",
+            "security.sasl.authorization-id": authorization_id,
+        })
+        conn = await fluss.FlussConnection.create(config)
+        admin = conn.get_admin()
+
+        assert not await admin.database_exists("some_nonexistent_db_authorization_id")
+        await conn.close()
+
+
+async def test_sasl_authorization_id_without_proxy_grant(sasl_bootstrap_servers):
+    """Verify that acting as another user without a proxy grant is rejected."""
+    config = fluss.Config({
+        "bootstrap.servers": sasl_bootstrap_servers,
+        "security.protocol": "sasl",
+        "security.sasl.mechanism": "PLAIN",
+        "security.sasl.username": "admin",
+        "security.sasl.password": "admin-secret",
+        "security.sasl.authorization-id": "alice",
+    })
+    with pytest.raises(fluss.FlussError) as exc_info:
+        await fluss.FlussConnection.create(config)
+
+    assert exc_info.value.error_code == fluss.ErrorCode.AUTHENTICATE_EXCEPTION
+
+
 async def test_sasl_client_to_plaintext_server(plaintext_bootstrap_servers):
     """Verify that a SASL-configured client fails when connecting to a plaintext server."""
     config = fluss.Config({

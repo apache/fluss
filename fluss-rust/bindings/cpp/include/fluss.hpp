@@ -19,9 +19,11 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -31,6 +33,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // Forward declare Arrow classes to avoid including heavy Arrow headers in header
@@ -48,6 +51,7 @@ struct Admin;
 struct Table;
 struct AppendWriter;
 struct WriteResult;
+struct UnionReader;
 class WriteCallback;
 class WriteCallbackCapacity;
 struct LogScanner;
@@ -58,6 +62,8 @@ struct Lookuper;
 struct PrefixLookuper;
 struct PendingLookup;
 struct PendingPrefixLookup;
+struct LookupCompletion;
+struct PrefixLookupCompletion;
 struct ScanResultInner;
 struct GenericRowInner;
 struct LookupResultInner;
@@ -72,13 +78,16 @@ enum class FfiPredicateLeafFunction : int32_t;
 /// Named constants for Fluss API error codes.
 ///
 /// Server API errors have error_code > 0 or == -1.
-/// Client-side errors have error_code == CLIENT_ERROR (-2).
+/// Client-side errors have error_code == CLIENT_ERROR (-2), except for
+/// admission failures reported as QUEUE_FULL (-3).
 /// These constants match the Rust core FlussError enum and are stable across protocol versions.
 /// New server error codes work automatically (error_code is a raw int, not a closed enum) —
 /// these constants are convenience names, not an exhaustive list.
 struct ErrorCode {
     /// Client-side error (not from server API protocol). Check error_message for details.
     static constexpr int CLIENT_ERROR = -2;
+    /// The client-side asynchronous lookup capacity is full.
+    static constexpr int QUEUE_FULL = -3;
     /// No error.
     static constexpr int NONE = 0;
     /// The server experienced an unexpected error when processing the request.
@@ -231,20 +240,26 @@ struct ErrorCode {
     static constexpr int HISTORICAL_PARTITION_THROTTLED = 73;
     /// The request's bucket routing is missing or stale; refresh metadata and rebuild it.
     static constexpr int INVALID_BUCKET_ROUTING = 74;
+    static constexpr int INVALID_CONSUMER_GROUP_ID = 75;
+    static constexpr int CONSUMER_GROUP_OWNER_LOADING = 76;
+    static constexpr int CONSUMER_GROUP_OWNER_NOT_AVAILABLE = 77;
+    static constexpr int NOT_CONSUMER_GROUP_OWNER = 78;
+    static constexpr int CONSUMER_GROUP_ID_NOT_FOUND = 79;
+    static constexpr int CONSUMER_OFFSET_METADATA_TOO_LARGE = 80;
 
     /// Returns true if retrying the request may succeed. Mirrors Java's RetriableException hierarchy.
     static constexpr bool IsRetriable(int32_t code) {
-        return code == NETWORK_EXCEPTION || code == CORRUPT_MESSAGE ||
+        return code == QUEUE_FULL || code == NETWORK_EXCEPTION || code == CORRUPT_MESSAGE ||
                code == SCHEMA_NOT_EXIST || code == LOG_STORAGE_EXCEPTION ||
                code == KV_STORAGE_EXCEPTION || code == NOT_LEADER_OR_FOLLOWER ||
                code == CORRUPT_RECORD_EXCEPTION ||
                code == UNKNOWN_TABLE_OR_BUCKET_EXCEPTION || code == REQUEST_TIME_OUT ||
-               code == STORAGE_EXCEPTION ||
-               code == NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION ||
+               code == STORAGE_EXCEPTION || code == NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION ||
                code == NOT_ENOUGH_REPLICAS_EXCEPTION || code == LEADER_NOT_AVAILABLE_EXCEPTION ||
-               code == NOT_COORDINATOR_LEADER_EXCEPTION ||
-               code == STORAGE_BACKPRESSURE_EXCEPTION || code == DISK_WRITE_LOCKED ||
-               code == HISTORICAL_PARTITION_THROTTLED;
+               code == NOT_COORDINATOR_LEADER_EXCEPTION || code == STORAGE_BACKPRESSURE_EXCEPTION ||
+               code == DISK_WRITE_LOCKED || code == HISTORICAL_PARTITION_THROTTLED ||
+               code == CONSUMER_GROUP_OWNER_LOADING || code == CONSUMER_GROUP_OWNER_NOT_AVAILABLE ||
+               code == NOT_CONSUMER_GROUP_OWNER;
     }
 };
 
@@ -443,6 +458,7 @@ enum class TypeId {
     Array = 17,
     Map = 18,
     Row = 19,
+    Variant = 20,
 };
 
 class DataType {
@@ -459,6 +475,7 @@ class DataType {
     static DataType Double() { return DataType(TypeId::Double); }
     static DataType String() { return DataType(TypeId::String); }
     static DataType Bytes() { return DataType(TypeId::Bytes); }
+    static DataType Variant() { return DataType(TypeId::Variant); }
     static DataType Date() { return DataType(TypeId::Date); }
     static DataType Time(int32_t precision = 0) { return DataType(TypeId::Time, precision, 0); }
     static DataType Timestamp(int32_t precision = 6) {
@@ -544,6 +561,8 @@ inline DataType DataType::Row(std::vector<std::pair<std::string, DataType>> fiel
 }
 
 constexpr int64_t EARLIEST_OFFSET = -2;
+/// Resolve the bucket end during poll.
+constexpr int64_t LATEST_OFFSET = -1;
 
 enum class OffsetType {
     Earliest = 0,
@@ -568,7 +587,7 @@ struct Result {
 
     /// Returns true if retrying the request may succeed. Does not guarantee that a failed
     /// write had no effect or that application resubmission is duplicate-safe.
-    /// Client-side errors always return false.
+    /// Client-side errors return false, except QUEUE_FULL.
     bool IsRetriable() const { return ErrorCode::IsRetriable(error_code); }
 };
 
@@ -769,6 +788,7 @@ struct TableInfo {
 
 namespace detail {
 struct ColumnInfo {
+    static constexpr size_t kAmbiguousIndex = std::numeric_limits<size_t>::max();
     size_t index;
     TypeId type_id;
 };
@@ -778,6 +798,9 @@ inline size_t ResolveColumn(const ColumnMap& map, const std::string& name) {
     auto it = map.find(name);
     if (it == map.end()) {
         throw std::runtime_error("Unknown column '" + name + "'");
+    }
+    if (it->second.index == ColumnInfo::kAmbiguousIndex) {
+        throw std::runtime_error("Ambiguous column '" + name + "'; use a column index");
     }
     return it->second.index;
 }
@@ -806,6 +829,7 @@ struct NamedGetters {
     std::pair<const uint8_t*, size_t> GetBytes(const std::string& n) const {
         return Self().GetBytes(Self().Resolve(n));
     }
+    auto GetVariant(const std::string& n) const { return Self().GetVariant(Self().Resolve(n)); }
     fluss::Date GetDate(const std::string& n) const { return Self().GetDate(Self().Resolve(n)); }
     fluss::Time GetTime(const std::string& n) const { return Self().GetTime(Self().Resolve(n)); }
     fluss::Timestamp GetTimestamp(const std::string& n) const {
@@ -844,6 +868,32 @@ struct PrefixData {
 };
 }  // namespace detail
 
+struct Variant;
+
+/// Borrowed Parquet Variant bytes. Both fields are binary and may contain zero bytes.
+struct VariantView {
+    std::string_view metadata;
+    std::string_view value;
+
+    /// Return an owned child. A missing key or a non-object yields std::nullopt;
+    /// a JSON null is a present value. Invalid encodings throw.
+    std::optional<Variant> GetField(std::string_view name) const;
+    /// Non-arrays and out-of-bounds indices yield std::nullopt.
+    std::optional<Variant> GetElement(size_t index) const;
+    /// Serialize a complete Variant; throws for an invalid encoding.
+    std::string ToJson() const;
+};
+
+/// An owned Parquet Variant. Use IsNull on the row for SQL NULL.
+struct Variant {
+    std::string metadata;
+    std::string value;
+
+    VariantView View() const& { return {metadata, value}; }
+    VariantView View() const&& = delete;
+    std::string ToJson() const { return View().ToJson(); }
+};
+
 /// One recursive handle for reading a complex (ARRAY / MAP / ROW) column value.
 /// `Navigate` with At/KeyAt/ValueAt/Field — each returns a child `Value`; read a
 /// leaf with the Get* methods (no index — the handle points at one value).
@@ -868,6 +918,9 @@ class Value {
     double GetFloat64() const;
     std::string GetString() const;
     std::vector<uint8_t> GetBytes() const;
+    /// Borrows both buffers from this Value. Check IsNull() for SQL NULL first.
+    VariantView GetVariant() const&;
+    VariantView GetVariant() const&& = delete;
     fluss::Date GetDate() const;
     fluss::Time GetTime() const;
     fluss::Timestamp GetTimestamp() const;
@@ -1136,6 +1189,9 @@ class RowView : public detail::NamedGetters<RowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows from the scan data retained by this row. Check IsNull first;
+    /// JSON null is a valid encoded value. Throws on SQL NULL or a type mismatch.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1155,6 +1211,7 @@ class RowView : public detail::NamedGetters<RowView> {
     using detail::NamedGetters<RowView>::GetFloat64;
     using detail::NamedGetters<RowView>::GetString;
     using detail::NamedGetters<RowView>::GetBytes;
+    using detail::NamedGetters<RowView>::GetVariant;
     using detail::NamedGetters<RowView>::GetDate;
     using detail::NamedGetters<RowView>::GetTime;
     using detail::NamedGetters<RowView>::GetTimestamp;
@@ -1195,6 +1252,8 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1214,6 +1273,7 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     using detail::NamedGetters<PrefixRowView>::GetFloat64;
     using detail::NamedGetters<PrefixRowView>::GetString;
     using detail::NamedGetters<PrefixRowView>::GetBytes;
+    using detail::NamedGetters<PrefixRowView>::GetVariant;
     using detail::NamedGetters<PrefixRowView>::GetDate;
     using detail::NamedGetters<PrefixRowView>::GetTime;
     using detail::NamedGetters<PrefixRowView>::GetTimestamp;
@@ -1271,6 +1331,66 @@ struct TableBucket {
     }
 
     bool operator!=(const TableBucket& other) const { return !(*this == other); }
+};
+
+/// Persisted next offset, with null metadata distinct from an empty string.
+struct OffsetAndMetadata {
+    int64_t offset;
+    std::optional<std::string> metadata;
+};
+
+struct ConsumerGroupOptions {
+    std::string group_id;
+    uint64_t timeout_ms{30000};
+};
+
+/// Options for restoring and committing offsets on a group scanner.
+struct ConsumerOffsetOptions {
+    bool auto_commit_enabled{false};
+    /// Must be positive when enabled; ignored when disabled.
+    uint64_t auto_commit_interval_ms{5000};
+    /// Start for buckets without a commit: earliest, latest or none (poll error).
+    std::string auto_offset_reset{"earliest"};
+};
+
+struct ConsumerOffset {
+    TableBucket bucket;
+    OffsetAndMetadata value;
+};
+
+struct CommittedOffset {
+    TableBucket bucket;
+    /// Absent means this group currently has no saved offset for the bucket.
+    std::optional<OffsetAndMetadata> value;
+};
+
+struct BucketOffsetCommitResult {
+    TableBucket bucket;
+    Result result;
+    bool outcome_unknown{false};
+};
+
+/// Inspect both the request result and every bucket outcome.
+struct OffsetCommitResult {
+    Result result;
+    bool outcome_unknown{false};
+    std::vector<BucketOffsetCommitResult> buckets;
+
+    bool Ok() const {
+        if (!result.Ok() || outcome_unknown) return false;
+        for (const auto& bucket : buckets) {
+            if (!bucket.result.Ok() || bucket.outcome_unknown) return false;
+        }
+        return true;
+    }
+};
+
+using OffsetCommitCallback = std::function<void(const OffsetCommitResult&)>;
+
+struct ConsumerGroupDeleteResult {
+    std::string group_id;
+    Result result;
+    bool outcome_unknown{false};
 };
 
 /// A single scan record. Contains metadata and a RowView for field access.
@@ -1572,6 +1692,8 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1591,6 +1713,7 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     using detail::NamedGetters<LookupResult>::GetFloat64;
     using detail::NamedGetters<LookupResult>::GetString;
     using detail::NamedGetters<LookupResult>::GetBytes;
+    using detail::NamedGetters<LookupResult>::GetVariant;
     using detail::NamedGetters<LookupResult>::GetDate;
     using detail::NamedGetters<LookupResult>::GetTime;
     using detail::NamedGetters<LookupResult>::GetTimestamp;
@@ -1666,6 +1789,8 @@ struct Configuration {
     int32_t scanner_log_fetch_wait_max_time_ms{500};
     // Maximum bytes per fetch response per bucket for LogScanner (1 MB)
     int32_t scanner_log_fetch_max_bytes_for_bucket{1024 * 1024};
+    // Whether to check the CRC of fetched log batches
+    bool scanner_log_check_crc{true};
     int64_t writer_batch_timeout_ms{100};
     // Whether to enable idempotent writes
     bool writer_enable_idempotence{true};
@@ -1702,6 +1827,8 @@ struct Configuration {
     // Each bucket also holds up to this many lookups while waiting for a leader.
     // Additional lookups for that bucket fail immediately with a buffer exhaustion error
     size_t lookup_queue_size{25600};
+    // Maximum number of async lookups per lookuper not yet returned by Poll
+    size_t lookup_max_pending_operations{25600};
     // Maximum batch size of merging lookup operations to one lookup request
     size_t lookup_max_batch_size{128};
     // Maximum time to wait for the lookup batch to fill (in milliseconds)
@@ -1718,6 +1845,9 @@ struct Configuration {
     // Cap (ms) for the delays of lookup_retry_backoff_ms after exponential growth, before +/-20%
     // jitter; must be >= lookup_retry_backoff_ms
     uint64_t lookup_retry_max_backoff_ms{1000};
+    // Positive retry delay (ms) for failed filesystem token renewals, capped at 5000 ms
+    // until the first token is obtained.
+    uint64_t filesystem_security_token_renewal_backoff_ms{30000};
 };
 
 class Connection {
@@ -1735,9 +1865,12 @@ class Connection {
     bool Available() const;
 
     Result GetAdmin(Admin& out);
+    /// Creates a handle with a positive deadline for consumer offset and group operations.
+    Result GetAdmin(uint64_t request_timeout_ms, Admin& out);
     Result GetTable(const TablePath& table_path, Table& out);
 
    private:
+    Result GetAdminImpl(uint64_t request_timeout_ms, Admin& out);
     void Destroy() noexcept;
     ffi::Connection* conn_{nullptr};
 };
@@ -1763,6 +1896,24 @@ class Admin {
     Result DropTable(const TablePath& table_path, bool ignore_if_not_exists = false);
 
     Result GetTableInfo(const TablePath& table_path, TableInfo& out);
+
+    /// Queries all visible saved offsets; unauthorized source tables are omitted.
+    Result ListConsumerGroupOffsets(const std::string& group_id, std::vector<CommittedOffset>& out);
+    /// Stop consumers before altering/deleting offsets; unknown outcomes must not be retried
+    /// blindly.
+    OffsetCommitResult AlterConsumerGroupOffsets(const std::string& group_id,
+                                                 const std::vector<ConsumerOffset>& offsets);
+    /// Any bucket failure fails the aggregate result; buckets retains every individual outcome.
+    OffsetCommitResult DeleteConsumerGroupOffsets(const std::string& group_id,
+                                                  const std::vector<TableBucket>& buckets);
+    Result ListConsumerGroups(std::vector<std::string>& out);
+    /// Returns an error if any group fails; out retains the individual group results.
+    Result DeleteConsumerGroups(const std::vector<std::string>& groups,
+                                std::vector<ConsumerGroupDeleteResult>& out);
+    /// Queries saved next offsets across tables without moving a scanner. Missing commits
+    /// have no value. Any bucket error fails the query; the Admin timeout includes retries (default 30 seconds).
+    Result GetConsumerOffsets(const std::string& group_id, const std::vector<TableBucket>& buckets,
+                              std::vector<CommittedOffset>& out);
 
     Result GetLatestLakeSnapshot(const TablePath& table_path, LakeSnapshot& out);
 
@@ -1837,6 +1988,10 @@ class Table {
     TableUpsert NewUpsert();
     TableLookup NewLookup();
     TableScan NewScan();
+#ifdef FLUSS_ENABLE_UNION_READ
+    /// Capture the bounded snapshot and per-bucket stops as a portable PbUnionReadContext.
+    Result CaptureUnionReadContext(std::vector<uint8_t>& out) const;
+#endif
 
     /// Creates a prefix lookuper. `lookup_columns` must be the table's bucket-key
     /// columns (a strict prefix of the primary key); fails otherwise.
@@ -1926,6 +2081,95 @@ class TableLookup {
     ffi::Table* table_{nullptr};
 };
 
+#ifdef FLUSS_ENABLE_UNION_READ
+/// Runtime settings are not part of a persisted read boundary.
+struct UnionReadOptions {
+    std::unordered_map<std::string, std::string> catalog_properties;
+    std::optional<size_t> pk_memory_budget_bytes;
+    /// Streaming only. Unset uses the Rust reader default (two active bootstrap tasks).
+    std::optional<size_t> bootstrap_concurrency;
+    /// Streaming only. Unset keeps the bucket assignment fixed.
+    std::optional<int64_t> partition_discovery_interval_ms;
+};
+
+enum class UnionReadKind : int32_t {
+    Snapshot,
+    SnapshotTaskFinished,
+    BucketSnapshot,
+    BucketReady,
+    SchemaChanged,
+    SnapshotFinished,
+    Changes,
+    PartitionsDropped,
+    TimedOut,
+    Finished
+};
+
+struct UnionReadCheckpoint {
+    std::array<uint8_t, 32> view_digest{};
+    std::vector<ReaderStopOffset> next_offsets;
+};
+struct UnionReadChangeBatch {
+    TableBucket bucket;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    /// Empty for append; otherwise one kind per row, in order.
+    std::vector<ChangeType> change_types;
+};
+struct UnionReadEvent {
+    UnionReadKind kind{UnionReadKind::Finished};
+    std::shared_ptr<arrow::RecordBatch> snapshot;
+    std::vector<UnionReadChangeBatch> changes;
+    /// Opaque task token on streaming Snapshot and SnapshotTaskFinished.
+    std::string task_token;
+    /// Identifies the staged rows on BucketSnapshot. BucketReady carries one next_offset.
+    std::optional<TableBucket> bucket;
+    /// Valid on SchemaChanged. Output continues to use the captured schema.
+    int32_t captured_schema_id{};
+    int32_t observed_schema_id{};
+    /// Full checkpoint on SnapshotFinished.
+    std::optional<UnionReadCheckpoint> checkpoint;
+    /// Advances on Changes, initial cursor on BucketReady, retired cursors on PartitionsDropped.
+    std::vector<ReaderStopOffset> next_offsets;
+};
+
+/// Single-consumer cursor. Drop it to release the stream; previously returned rows stay valid.
+class UnionReadReader {
+   public:
+    /// A timeout does not end or restart the read. On error, discard this attempt.
+    Result Next(int64_t timeout_ms, UnionReadEvent& out);
+
+   private:
+    friend class TableScan;
+    struct Deleter {
+        void operator()(ffi::UnionReader*) const noexcept;
+    };
+    std::unique_ptr<ffi::UnionReader, Deleter> reader_;
+};
+#endif
+
+/// Select literal columns and top-level VARIANT fields without name ambiguity.
+class ScanProjection {
+   public:
+    static ScanProjection Column(std::string column) {
+        return ScanProjection(std::move(column), std::nullopt, std::nullopt);
+    }
+    /// Missing fields and failed casts yield SQL NULL. Without a target,
+    /// an explicit JSON null remains a non-null VARIANT.
+    static ScanProjection VariantField(std::string column, std::string field,
+                                       std::optional<DataType> target = std::nullopt) {
+        return ScanProjection(std::move(column), std::move(field), std::move(target));
+    }
+
+   private:
+    friend class TableScan;
+    ScanProjection(std::string column, std::optional<std::string> field,
+                   std::optional<DataType> target)
+        : column_(std::move(column)), field_(std::move(field)), target_(std::move(target)) {}
+    std::string column_;
+    std::optional<std::string> field_;
+    std::optional<DataType> target_;
+};
+
 class TableScan {
    public:
     TableScan(const TableScan&) = delete;
@@ -1933,13 +2177,18 @@ class TableScan {
     TableScan(TableScan&&) noexcept = default;
     TableScan& operator=(TableScan&&) noexcept = default;
 
+    /// Omit projection to read all columns. An empty list preserves row counts in
+    /// UnionRead but is rejected when creating a log or bucket scanner.
     TableScan& ProjectByIndex(std::vector<size_t> column_indices);
+    /// Replaces the projection by name, with the same empty-list semantics as ProjectByIndex.
     TableScan& ProjectByName(std::vector<std::string> column_names);
 
-    /// Pushes a predicate down for conservative server-side RecordBatch pruning.
-    ///
-    /// Only Arrow log scans support this. Returned batches may contain
-    /// non-matching rows and must be filtered again by the caller.
+    /// Replaces the projection with literal columns and top-level VARIANT fields.
+    /// VARIANT fields require CreateLogScanner. Use indexes for duplicate output names.
+    TableScan& ProjectFields(std::vector<ScanProjection> fields);
+
+    /// Replaces the scan predicate. Use Filter(a.And(b)) to require both conditions.
+    /// Arrow log scans may return non-matching rows; UnionRead returns exact matches.
     TableScan& Filter(Predicate predicate);
 
     TableScan& Limit(int32_t row_number);
@@ -1952,6 +2201,10 @@ class TableScan {
     /// or `-D` (delete). A log table yields `+A` (append-only). Requires the
     /// ARROW log format.
     Result CreateLogScanner(LogScanner& out);
+    /// Creates a scanner with persisted group offsets. Use SubscribeFromCommitted to resume.
+    Result CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out);
+    Result CreateLogScanner(const ConsumerGroupOptions& group, const ConsumerOffsetOptions& options,
+                            LogScanner& out);
 
     /// Creates a batch-mode log scanner that yields Arrow record batches.
     ///
@@ -1960,6 +2213,11 @@ class TableScan {
     /// changelog with `CreateLogScanner()` instead. Requires the ARROW log
     /// format.
     Result CreateRecordBatchLogScanner(RecordBatchLogScanner& out);
+    /// Creates a scanner with persisted group offsets. Use SubscribeFromCommitted to resume.
+    Result CreateRecordBatchLogScanner(const ConsumerGroupOptions& group, RecordBatchLogScanner& out);
+    Result CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                       const ConsumerOffsetOptions& options,
+                                       RecordBatchLogScanner& out);
 
     /// Legacy overload. Prefer the strongly typed RecordBatchLogScanner.
     Result CreateRecordBatchLogScanner(LogScanner& out);
@@ -1979,18 +2237,49 @@ class TableScan {
     Result CreateRecordBatchLogReader(Admin& admin, const std::vector<TableBucket>& buckets,
                                       const TimestampRange& range, RecordBatchLogReader& out);
 
+#ifdef FLUSS_ENABLE_UNION_READ
+    /// Read the filtered snapshot as Arrow batches until Finished.
+    Result CreateBoundedUnionReader(const std::vector<uint8_t>& context, UnionReadReader& out,
+                                    const UnionReadOptions& options = {}) const;
+    /// Bootstrap then follow changes. Set a discovery interval to include new partitions.
+    Result CreateStreamingUnionReader(const std::vector<uint8_t>& context, UnionReadReader& out,
+                                      const UnionReadOptions& options = {}) const;
+    /// Retry bootstrap using only tokens committed with the corresponding staged task output.
+    Result ResumeUnionReadBootstrap(const std::vector<uint8_t>& context,
+                                    const std::vector<std::string>& completed_tasks,
+                                    UnionReadReader& out,
+                                    const UnionReadOptions& options = {}) const;
+    /// Resume the original query from the last committed checkpoint.
+    Result ResumeStreamingUnionReader(const std::vector<uint8_t>& context,
+                                      const UnionReadCheckpoint& checkpoint, UnionReadReader& out,
+                                      const UnionReadOptions& options = {}) const;
+#endif
+
     Result CreateBucketBatchScanner(const TableBucket& bucket, BatchScanner& out);
 
    private:
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    std::vector<size_t> ResolveNameProjection() const;
-    Result DoCreateScanner(LogScanner& out, bool is_record_batch);
+    using Projection = std::variant<std::monostate, std::vector<size_t>, std::vector<std::string>,
+                                    std::vector<ScanProjection>>;
+    std::vector<std::string_view> ProjectionNames() const;
+    std::vector<size_t> ResolveProjection() const;
+    Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group,
+                                const ConsumerOffsetOptions& options = {});
+    Result DoCreateScanner(LogScanner& out, bool is_record_batch,
+                           const ConsumerGroupOptions* group = nullptr,
+                           const ConsumerOffsetOptions& options = {});
+    struct EncodedPredicate;
+    EncodedPredicate EncodePredicate() const;
+#ifdef FLUSS_ENABLE_UNION_READ
+    Result OpenUnionReader(const std::vector<uint8_t>&, bool streaming, const UnionReadCheckpoint*,
+                           UnionReadReader&, const UnionReadOptions&,
+                           const std::vector<std::string>& completed_tasks = {}) const;
+#endif
 
     ffi::Table* table_{nullptr};
-    std::vector<size_t> projection_;
-    std::vector<std::string> name_projection_;
+    Projection projection_;
     std::optional<Predicate> predicate_;
     std::optional<int32_t> limit_;
 };
@@ -2179,6 +2468,32 @@ class PendingPrefixLookup {
     ffi::PendingPrefixLookup* pending_{nullptr};
 };
 
+struct LookupCompletion {
+    LookupCompletion() = default;
+    ~LookupCompletion();
+    LookupCompletion(LookupCompletion&&) noexcept;
+    LookupCompletion& operator=(LookupCompletion&&) noexcept;
+    LookupCompletion(const LookupCompletion&) = delete;
+    LookupCompletion& operator=(const LookupCompletion&) = delete;
+
+    uint64_t request_id{0};
+    Result result;
+    LookupResult lookup;
+};
+
+struct PrefixLookupCompletion {
+    PrefixLookupCompletion() = default;
+    ~PrefixLookupCompletion();
+    PrefixLookupCompletion(PrefixLookupCompletion&&) noexcept;
+    PrefixLookupCompletion& operator=(PrefixLookupCompletion&&) noexcept;
+    PrefixLookupCompletion(const PrefixLookupCompletion&) = delete;
+    PrefixLookupCompletion& operator=(const PrefixLookupCompletion&) = delete;
+
+    uint64_t request_id{0};
+    Result result;
+    PrefixLookupResult lookup;
+};
+
 class Lookuper {
    public:
     Lookuper() noexcept;
@@ -2199,6 +2514,16 @@ class Lookuper {
     /// Starts the lookup without blocking; `out` waits for its row. Lookups started this way
     /// share batches too, so one thread can keep many in flight.
     Result Lookup(const GenericRow& pk_row, PendingLookup& out) const;
+
+    /// Starts a lookup and reports its completion through Poll(). The request ID is returned
+    /// unchanged in the corresponding LookupCompletion.
+    Result LookupAsync(const GenericRow& pk_row, uint64_t request_id) const;
+
+    /// Waits up to `timeout_ms` (including lock acquisition) for one completion, then drains
+    /// up to `max_results` completions already available. Replaces `out`. A timeout is
+    /// successful and leaves unfinished lookups active.
+    Result Poll(int64_t timeout_ms, std::vector<LookupCompletion>& out,
+                size_t max_results = 1024) const;
 
    private:
     friend class Table;
@@ -2228,6 +2553,16 @@ class PrefixLookuper {
     /// Starts the lookup without blocking, like Lookuper::Lookup(pk_row, PendingLookup&).
     Result PrefixLookup(const GenericRow& prefix_row, PendingPrefixLookup& out) const;
 
+    /// Starts a prefix lookup and reports its completion through Poll(). The request ID is
+    /// returned unchanged in the corresponding PrefixLookupCompletion.
+    Result PrefixLookupAsync(const GenericRow& prefix_row, uint64_t request_id) const;
+
+    /// Waits up to `timeout_ms` (including lock acquisition) for one completion, then drains
+    /// up to `max_results` completions already available. Replaces `out`. A timeout is
+    /// successful and leaves unfinished lookups active.
+    Result Poll(int64_t timeout_ms, std::vector<PrefixLookupCompletion>& out,
+                size_t max_results = 1024) const;
+
    private:
     friend class Table;
     PrefixLookuper(ffi::PrefixLookuper* lookuper) noexcept;
@@ -2246,6 +2581,24 @@ class LogScanner {
     LogScanner& operator=(LogScanner&& other) noexcept;
 
     bool Available() const;
+
+    /// Commits current next positions. Process all returned records first.
+    OffsetCommitResult CommitSync();
+    /// Resolves this group's positions on poll. Buckets without a commit use the group's
+    /// auto_offset_reset policy.
+    Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
+    /// Submits an automatic commit if due and waits for pending commits up to the group timeout.
+    /// Use CommitSync() before Close() to confirm the final positions.
+    Result Close();
+    /// Commits explicit next offsets, allowing partially processed poll results.
+    OffsetCommitResult CommitSync(const std::vector<ConsumerOffset>& offsets);
+    /// Enqueues a snapshot now. Calls on one scanner execute in invocation order.
+    /// Ready callbacks run on a subsequent Poll, commit or Close. Keep them short.
+    /// An enqueue error is returned directly and does not invoke the callback.
+    /// Even after a successful retry, a delayed earlier request can overwrite a later commit.
+    /// Drive polls, subscriptions and commit initiation from one consumer thread.
+    Result CommitAsync(OffsetCommitCallback callback);
+    Result CommitAsync(const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback);
 
     Result Subscribe(int32_t bucket_id, int64_t start_offset);
     Result Subscribe(const std::vector<BucketSubscription>& bucket_offsets);
@@ -2304,6 +2657,21 @@ class RecordBatchLogScanner {
     RecordBatchLogScanner& operator=(RecordBatchLogScanner&& other) noexcept;
 
     bool Available() const;
+
+    /// Consumer offset methods have the same contracts as LogScanner's methods.
+    /// Process all batches returned by Poll before calling no-argument CommitSync/Async.
+    /// Use explicit offsets for partially processed batches. Drive the scanner from one
+    /// consumer thread; the scanner submits commits in order.
+    OffsetCommitResult CommitSync();
+    /// Resolves this group's positions on poll. Buckets without a commit use the group's
+    /// auto_offset_reset policy.
+    Result SubscribeFromCommitted(const std::vector<TableBucket>& buckets);
+    /// Submits an automatic commit if due and waits for pending commits up to the group timeout.
+    /// Use CommitSync() before Close() to confirm the final positions.
+    Result Close();
+    OffsetCommitResult CommitSync(const std::vector<ConsumerOffset>& offsets);
+    Result CommitAsync(OffsetCommitCallback callback);
+    Result CommitAsync(const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback);
 
     Result Subscribe(int32_t bucket_id, int64_t start_offset);
     Result Subscribe(const std::vector<BucketSubscription>& bucket_offsets);

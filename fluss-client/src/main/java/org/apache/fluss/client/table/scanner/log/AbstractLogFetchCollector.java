@@ -257,10 +257,10 @@ abstract class AbstractLogFetchCollector<T, R> {
 
     protected List<T> fetchRecords(CompletedFetch nextInLineFetch, int maxRecords) {
         TableBucket tb = nextInLineFetch.tableBucket;
-        Long offset = logScannerStatus.getBucketOffset(tb);
+        Long offset = nextInLineFetch.currentScanOffset();
         if (offset == null) {
             log.debug(
-                    "Ignoring fetched records for {} at offset {} since the current offset is null which means the bucket has been unsubscribed.",
+                    "Ignoring fetched records for {} at offset {} since the bucket assignment changed.",
                     tb,
                     nextInLineFetch.fetchOffset());
         } else {

@@ -203,7 +203,9 @@ public final class ProduceHandler implements KafkaApiHandler<ProduceRequest> {
                 }
             }
         }
-        if (request.transactionalId() != null) {
+        // Some Kafka clients encode an absent transactional ID as an empty string.
+        String transactionalId = request.transactionalId();
+        if (transactionalId != null && !transactionalId.isEmpty()) {
             throw new InvalidRequestException(
                     "Transactional Produce is not supported by the Fluss Kafka compatibility layer.");
         }

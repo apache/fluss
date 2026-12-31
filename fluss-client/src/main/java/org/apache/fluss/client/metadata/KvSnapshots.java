@@ -44,9 +44,7 @@ public class KvSnapshots {
     // null or empty if there is no snapshot for this bucket
     private final Map<Integer, Long> snapshotIds;
 
-    // map from bucket id to the log offset to read after the snapshot,
-    // null or empty if there is no snapshot for this bucket,
-    // then read from EARLIEST offset
+    // A missing offset allows EARLIEST. Explicit zero requires the complete WAL.
     private final Map<Integer, Long> logOffsets;
 
     public KvSnapshots(
@@ -88,8 +86,8 @@ public class KvSnapshots {
     }
 
     /**
-     * Get the log offset to read after the snapshot for this kv tablet (bucket), or empty if there
-     * are no snapshots.
+     * Returns the WAL start offset, or empty for the default start. A zero offset without a
+     * snapshot requires reading from offset zero, even if the earliest available offset is later.
      */
     public OptionalLong getLogOffset(int bucketId) {
         Long logOffset = logOffsets.get(bucketId);

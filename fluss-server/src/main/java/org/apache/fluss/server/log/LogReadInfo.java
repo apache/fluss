@@ -19,24 +19,33 @@ package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.Internal;
 
+import javax.annotation.Nullable;
+
 /** Structure used for lower level reads. */
 @Internal
 public class LogReadInfo {
 
     private final FetchDataInfo fetchedData;
     private final long highWatermark;
+    @Nullable private final Long syncIndexWatermark;
     private final long logEndOffset;
     private final long minRetainOffset;
+    private final long allIndexAckedOffset;
 
+    /** Creates a log read result with -1 for each omitted follower offset. */
     public LogReadInfo(
             FetchDataInfo fetchedData,
             long highWatermark,
             long logEndOffset,
-            long minRetainOffset) {
+            long minRetainOffset,
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
         this.fetchedData = fetchedData;
         this.highWatermark = highWatermark;
+        this.syncIndexWatermark = syncIndexWatermark;
         this.logEndOffset = logEndOffset;
         this.minRetainOffset = minRetainOffset;
+        this.allIndexAckedOffset = allIndexAckedOffset;
     }
 
     public FetchDataInfo getFetchedData() {
@@ -47,16 +56,27 @@ public class LogReadInfo {
         return highWatermark;
     }
 
+    /** Returns the exclusive read limit for SYNC requests, otherwise null. */
+    @Nullable
+    public Long getSyncIndexWatermark() {
+        return syncIndexWatermark;
+    }
+
     public long getLogEndOffset() {
         return logEndOffset;
     }
 
-    public boolean hasMinRetainOffset() {
-        return minRetainOffset >= 0;
-    }
-
+    /** Returns the leader's safe WAL retention boundary, or -1 if absent. */
     public long getMinRetainOffset() {
         return minRetainOffset;
+    }
+
+    /**
+     * Returns the exclusive end of the source prefix acknowledged by every secondary index,
+     * including ASYNC indexes. Zero is valid and -1 indicates an absent field.
+     */
+    public long getAllIndexAckedOffset() {
+        return allIndexAckedOffset;
     }
 
     @Override
@@ -66,10 +86,14 @@ public class LogReadInfo {
                 + fetchedData
                 + ", highWatermark="
                 + highWatermark
+                + ", syncIndexWatermark="
+                + syncIndexWatermark
                 + ", logEndOffset="
                 + logEndOffset
                 + ", minRetainOffset="
                 + minRetainOffset
+                + ", allIndexAckedOffset="
+                + allIndexAckedOffset
                 + ')';
     }
 }

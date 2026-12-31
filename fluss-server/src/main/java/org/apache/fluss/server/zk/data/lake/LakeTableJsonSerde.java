@@ -19,6 +19,7 @@
 package org.apache.fluss.server.zk.data.lake;
 
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.utils.json.JsonDeserializer;
@@ -43,6 +44,9 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *   <li>Version 2 (current): ZK node contains only the lake table snapshot file paths. The actual
  *       snapshot data is stored in a remote file pointed by the lake table snapshot file path.
  * </ul>
+ *
+ * <p>A snapshot of a table with deletion vectors also has an {@code index} object, the position
+ * index delta that leads to the snapshot, in the format of {@link LakeIndexRegistrationJsonSerde}.
  */
 public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeserializer<LakeTable> {
 
@@ -54,6 +58,7 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
     private static final String SNAPSHOT_ID_KEY = "snapshot_id";
     private static final String TIERED_OFFSETS_KEY = "tiered_offsets";
     private static final String READABLE_OFFSETS_KEY = "readable_offsets";
+    private static final String INDEX_KEY = "index";
 
     private static final int VERSION_1 = 1;
     private static final int VERSION_2 = 2;
@@ -91,6 +96,11 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
                 generator.writeStringField(
                         READABLE_OFFSETS_KEY,
                         lakeSnapshotMetadata.getReadableOffsetsFilePath().toString());
+            }
+            LakeIndexRegistration indexRegistration = lakeSnapshotMetadata.getIndexRegistration();
+            if (indexRegistration != null) {
+                generator.writeFieldName(INDEX_KEY);
+                LakeIndexRegistrationJsonSerde.INSTANCE.serialize(indexRegistration, generator);
             }
             generator.writeEndObject();
         }
@@ -134,9 +144,15 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
             FsPath readableOffsetsPath =
                     readableOffsetsNode != null ? new FsPath(readableOffsetsNode.asText()) : null;
 
+            JsonNode index = snapshotNode.get(INDEX_KEY);
             LakeTable.LakeSnapshotMetadata metadata =
                     new LakeTable.LakeSnapshotMetadata(
-                            snapshotId, new FsPath(tieredOffsetsPath), readableOffsetsPath);
+                            snapshotId,
+                            new FsPath(tieredOffsetsPath),
+                            readableOffsetsPath,
+                            index == null
+                                    ? null
+                                    : LakeIndexRegistrationJsonSerde.INSTANCE.deserialize(index));
             lakeSnapshotMetadatas.add(metadata);
         }
         return new LakeTable(lakeSnapshotMetadatas);

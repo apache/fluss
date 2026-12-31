@@ -27,18 +27,16 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.Table;
 
 import java.util.List;
 
 /** Validates that an Iceberg partition spec is compatible with Fluss lake tiering. */
-final class IcebergPartitionSpecValidator {
+public final class IcebergPartitionSpecValidator {
 
     private IcebergPartitionSpecValidator() {}
 
-    static void validate(Table icebergTable, TableInfo tableInfo) {
+    static void validate(Schema icebergSchema, PartitionSpec icebergSpec, TableInfo tableInfo) {
         TableDescriptor tableDescriptor = tableInfo.toTableDescriptor();
-        Schema icebergSchema = icebergTable.schema();
         // FIP-27: use a legacy expected schema when the physical table is legacy (has system cols)
         Schema expectedSchema =
                 IcebergUtils.isLegacyTable(icebergSchema)
@@ -54,7 +52,6 @@ final class IcebergPartitionSpecValidator {
                             tableInfo.getTablePath(), expectedSchema, icebergSchema));
         }
 
-        PartitionSpec icebergSpec = icebergTable.spec();
         PartitionSpec expectedSpec =
                 IcebergPartitionSpecUtils.createPartitionSpec(tableDescriptor, icebergSchema);
 
@@ -67,7 +64,8 @@ final class IcebergPartitionSpecValidator {
         }
     }
 
-    private static boolean compatibleWith(PartitionSpec currentSpec, PartitionSpec expectedSpec) {
+    /** Checks that both specs map rows to the same Fluss partition and bucket. */
+    public static boolean compatibleWith(PartitionSpec currentSpec, PartitionSpec expectedSpec) {
         List<PartitionField> currentFields = currentSpec.fields();
         List<PartitionField> expectedFields = expectedSpec.fields();
         if (currentFields.size() != expectedFields.size()) {

@@ -17,7 +17,9 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
+import org.apache.fluss.lake.writer.StagedBucketProvider;
 
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.io.WriteResult;
@@ -28,7 +30,7 @@ import java.io.Serializable;
 import java.util.Map;
 
 /** The write result of Iceberg lake writer to pass to committer to commit. */
-public class IcebergWriteResult implements Serializable {
+public class IcebergWriteResult implements Serializable, StagedBucketProvider {
 
     private static final long serialVersionUID = 1L;
 
@@ -41,14 +43,35 @@ public class IcebergWriteResult implements Serializable {
 
     // the rewrite result
     @Nullable private final RewriteDataFileResult rewriteDataFileResult;
+    @Nullable private final StagedBucketDelta stagedBucket;
 
     public IcebergWriteResult(
             WriteResult writeResult,
             @Nullable Map<Integer, PartitionSpec> specs,
             @Nullable RewriteDataFileResult rewriteDataFileResult) {
+        this(writeResult, specs, rewriteDataFileResult, null);
+    }
+
+    /** Creates a write result including the optional staged position index for this bucket. */
+    public IcebergWriteResult(
+            WriteResult writeResult,
+            @Nullable Map<Integer, PartitionSpec> specs,
+            @Nullable RewriteDataFileResult rewriteDataFileResult,
+            @Nullable StagedBucketDelta stagedBucket) {
         this.writeResult = writeResult;
         this.specs = specs;
         this.rewriteDataFileResult = rewriteDataFileResult;
+        this.stagedBucket = stagedBucket;
+    }
+
+    IcebergWriteResult withRewriteDataFileResult(@Nullable RewriteDataFileResult rewriteResult) {
+        return new IcebergWriteResult(writeResult, specs, rewriteResult, stagedBucket);
+    }
+
+    @Override
+    @Nullable
+    public StagedBucketDelta stagedBucket() {
+        return stagedBucket;
     }
 
     public WriteResult getWriteResult() {

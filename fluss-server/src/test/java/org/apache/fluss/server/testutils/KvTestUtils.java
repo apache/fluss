@@ -20,6 +20,8 @@ package org.apache.fluss.server.testutils;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.LookupResponse;
 import org.apache.fluss.rpc.messages.PbLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
@@ -35,6 +37,11 @@ import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDownloadSpec;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.PlaceholderKvFileHandler;
+import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketSnapshot;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.types.Tuple2;
@@ -44,8 +51,10 @@ import io.github.fluss_contrib.rocksdb.RocksIterator;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -57,6 +66,54 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test utils related to Kv. */
 public class KvTestUtils {
+
+    /** Reads raw values from a fresh snapshot, without tablet decoding. */
+    public static List<byte[]> readRawValues(RocksDBKv kv, List<byte[]> keys) throws IOException {
+        try (RocksDBKv.ReadView view = kv.openReadView()) {
+            return view.multiGet(keys);
+        }
+    }
+
+    /** Collects matching values from the supplied snapshot. */
+    public static List<byte[]> readPrefix(RocksDBKv.ReadView view, byte[] prefix, int maxCandidates)
+            throws IOException {
+        List<byte[]> values = new ArrayList<>();
+        view.forEachPrefix(prefix, maxCandidates, null, (key, value) -> values.add(value));
+        return values;
+    }
+
+    /** Registers an internal table without using the public create-table RPC. */
+    public static long registerInternalTable(
+            FlussClusterExtension cluster,
+            TablePath path,
+            TableDescriptor descriptor,
+            TableAssignment assignment)
+            throws Exception {
+        ZooKeeperClient client = cluster.getZooKeeperClient();
+        long tableId = client.getTableIdAndIncrement();
+        client.registerFirstSchema(path, descriptor.getSchema());
+        client.registerTableAssignment(tableId, assignment);
+        client.registerTable(
+                path,
+                TableRegistration.newTable(tableId, cluster.getRemoteDataDir(), descriptor),
+                false);
+        return tableId;
+    }
+
+    /** Prepares an ordinary snapshot reference and its recovery selection for tests. */
+    public static void registerRecoverySnapshot(
+            ZooKeeperClient client, TableBucket bucket, BucketSnapshot snapshot) throws Exception {
+        if (!client.getTableBucketSnapshot(bucket, snapshot.getSnapshotId()).isPresent()) {
+            client.registerTableBucketSnapshot(bucket, snapshot);
+        }
+        client.getCuratorClient()
+                .create()
+                .orSetData()
+                .creatingParentsIfNeeded()
+                .forPath(
+                        ZkData.RecoverySnapshotZNode.path(bucket),
+                        ZkData.RecoverySnapshotZNode.encode(snapshot.getSnapshotId()));
+    }
 
     public static void checkSnapshot(
             CompletedSnapshot completedSnapshot,

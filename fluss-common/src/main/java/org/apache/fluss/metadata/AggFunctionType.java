@@ -23,10 +23,12 @@ import org.apache.fluss.types.DataTypeRoot;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 
 import static org.apache.fluss.metadata.AggFunctions.PARAM_DELIMITER;
+import static org.apache.fluss.metadata.AggFunctions.PARAM_IGNORE_RETRACT;
 import static org.apache.fluss.metadata.AggFunctions.PARAM_SIZE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -104,7 +106,7 @@ public enum AggFunctionType {
                 DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
             };
 
-    /** Parameter name for distinct flag used in COLLECT function. */
+    /** Parameter name for the distinct flag used in array aggregations. */
     public static final String PARAM_DISTINCT = "distinct";
 
     /**
@@ -113,19 +115,25 @@ public enum AggFunctionType {
      * @return an immutable set of parameter names
      */
     public Set<String> getSupportedParameters() {
+        Set<String> supported = new HashSet<>();
+        supported.add(PARAM_IGNORE_RETRACT);
         switch (this) {
             case LISTAGG:
             case STRING_AGG:
                 // LISTAGG and STRING_AGG support optional "delimiter" parameter
-                return Collections.singleton(PARAM_DELIMITER);
+                supported.add(PARAM_DELIMITER);
+                break;
             case COLLECT:
-                return Collections.singleton(PARAM_DISTINCT);
+                supported.add(PARAM_DISTINCT);
+                break;
             case LAST_N:
-                return Collections.singleton(PARAM_SIZE);
+                supported.add(PARAM_SIZE);
+                supported.add(PARAM_DISTINCT);
+                break;
             default:
-                // All other functions do not accept parameters
-                return Collections.emptySet();
+                break;
         }
+        return Collections.unmodifiableSet(supported);
     }
 
     /**
@@ -195,17 +203,25 @@ public enum AggFunctionType {
      * @throws IllegalArgumentException if the parameter value is invalid
      */
     public void validateParameter(String parameterName, String parameterValue) {
-        // Check if parameter is supported
-        if (!getSupportedParameters().contains(parameterName)) {
+        Set<String> supported = getSupportedParameters();
+        if (!supported.contains(parameterName)) {
             throw new IllegalArgumentException(
                     String.format(
                             "Parameter '%s' is not supported for aggregation function '%s'. "
                                     + "Supported parameters: %s",
-                            parameterName,
-                            this,
-                            getSupportedParameters().isEmpty()
-                                    ? "none"
-                                    : getSupportedParameters()));
+                            parameterName, this, supported));
+        }
+
+        if (PARAM_IGNORE_RETRACT.equals(parameterName)) {
+            if (parameterValue == null
+                    || (!parameterValue.equalsIgnoreCase("true")
+                            && !parameterValue.equalsIgnoreCase("false"))) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Parameter '%s' for aggregation function '%s' must be 'true' or 'false'",
+                                parameterName, this));
+            }
+            return;
         }
 
         // Validate parameter value based on function type and parameter name
@@ -222,6 +238,7 @@ public enum AggFunctionType {
                 }
                 break;
             case COLLECT:
+            case LAST_N:
                 if (PARAM_DISTINCT.equals(parameterName)) {
                     if (parameterValue == null
                             || (!parameterValue.equalsIgnoreCase("true")
@@ -231,24 +248,23 @@ public enum AggFunctionType {
                                         "Parameter '%s' for aggregation function '%s' must be 'true' or 'false'",
                                         parameterName, this));
                     }
-                }
-                break;
-            case LAST_N:
-                int size;
-                try {
-                    size = Integer.parseInt(parameterValue);
-                } catch (NumberFormatException e) {
-                    size = -1;
-                }
-                if (size <= 0) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "Parameter '%s' for aggregation function '%s' must be a positive integer, but was '%s'",
-                                    parameterName, this, parameterValue));
+                } else if (AggFunctions.PARAM_SIZE.equals(parameterName)) {
+                    int size;
+                    try {
+                        size = Integer.parseInt(parameterValue);
+                    } catch (NumberFormatException e) {
+                        size = -1;
+                    }
+                    if (size <= 0) {
+                        throw new IllegalArgumentException(
+                                String.format(
+                                        "Parameter '%s' for aggregation function '%s' must be a positive integer, but was '%s'",
+                                        parameterName, this, parameterValue));
+                    }
                 }
                 break;
             default:
-                // No validation needed for other functions (they don't have parameters)
+                // No additional validation needed for other functions
                 break;
         }
     }

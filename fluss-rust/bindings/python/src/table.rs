@@ -1398,6 +1398,9 @@ fn python_value_to_datum(value: &Bound<PyAny>, data_type: &DataType) -> PyResult
     }
 
     match data_type {
+        DataType::Variant(_) => Err(FlussError::new_err(
+            "VARIANT row conversion is not supported",
+        )),
         DataType::Boolean(_) => {
             let v: bool = value.extract()?;
             Ok(Datum::Bool(v))
@@ -1498,6 +1501,9 @@ fn python_value_to_datum(value: &Bound<PyAny>, data_type: &DataType) -> PyResult
                 } else {
                     let val_datum = python_value_to_datum(&item, element_type)?;
                     match val_datum {
+                        Datum::Variant(_) => {
+                            return Err(FlussError::new_err("VARIANT writes are not supported"));
+                        }
                         Datum::Null => writer.set_null_at(i),
                         Datum::Bool(v) => writer.write_boolean(i, v),
                         Datum::Int8(v) => writer.write_byte(i, v),
@@ -1700,6 +1706,9 @@ pub fn datum_to_python_value(
     }
 
     match data_type {
+        DataType::Variant(_) => Err(FlussError::new_err(
+            "VARIANT row conversion is not supported",
+        )),
         DataType::Boolean(_) => Ok(row
             .get_boolean(pos)
             .map_err(|e| FlussError::from_core_error(&e))?

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub mod certs;
+
+use certs::TestCertificates;
 use fluss::client::FlussConnection;
 use fluss::config::Config;
 use std::collections::{HashMap, HashSet};
@@ -27,9 +30,9 @@ use testcontainers::bollard::query_parameters::{
     ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
 };
 use testcontainers::core::client::docker_client_instance;
-use testcontainers::core::{CmdWaitFor, ContainerPort, ExecCommand};
+use testcontainers::core::{CmdWaitFor, ContainerPort, ExecCommand, Mount};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers::{ContainerAsync, ContainerRequest, GenericImage, ImageExt};
 
 /// testcontainers' own shared `bollard::Docker` — the same client (and daemon
 /// resolution) it uses for `image.start()`, so teardown and existence checks act on
@@ -123,6 +126,7 @@ pub struct FlussTestingClusterBuilder {
     remote_data_dir: Option<std::path::PathBuf>,
     sasl_enabled: bool,
     sasl_users: Vec<(String, String)>,
+    tls: Option<TestCertificates>,
     coordinator_host_port: u16,
     plain_client_port: Option<u16>,
     image: String,
@@ -159,10 +163,37 @@ impl FlussTestingClusterBuilder {
         self
     }
 
+    /// Serves both client listeners over TLS: `CLIENT` with mTLS, `PLAIN_CLIENT` without
+    /// authentication. The internal listener stays plaintext. Clients must connect to
+    /// `localhost`, the only name in the server certificate.
+    pub fn with_tls(mut self) -> Self {
+        let dir = std::env::temp_dir().join(format!("fluss-test-certs-{}", self.testing_name));
+        let certificates = TestCertificates::generate(&dir);
+        let path = |file: std::path::PathBuf| file.to_string_lossy().into_owned();
+        for (key, value) in [
+            (
+                "security.ssl.enabled.listeners",
+                "CLIENT,PLAIN_CLIENT".to_string(),
+            ),
+            ("security.protocol.map", "CLIENT:mTLS".to_string()),
+            (
+                "security.ssl.certificate.path",
+                path(certificates.server_certificate()),
+            ),
+            ("security.ssl.key.path", path(certificates.server_key())),
+            ("security.ssl.ca.path", path(certificates.ca())),
+        ] {
+            self.cluster_conf.insert(key.to_string(), value);
+        }
+        self.tls = Some(certificates);
+        self.plain_client_port = Some(self.coordinator_host_port + 100);
+        self
+    }
+
     pub fn with_port(mut self, port: u16) -> Self {
         self.coordinator_host_port = port;
         // Re-derive SASL port if SASL was already enabled.
-        if self.sasl_enabled {
+        if self.sasl_enabled || self.tls.is_some() {
             self.plain_client_port = Some(port + 100);
         }
         self
@@ -190,6 +221,7 @@ impl FlussTestingClusterBuilder {
             remote_data_dir: None,
             sasl_enabled: false,
             sasl_users: Vec::new(),
+            tls: None,
             coordinator_host_port: 9123,
             plain_client_port: None,
             // runtime env overrides the compile-time default (server-compat CI lane)
@@ -220,6 +252,10 @@ impl FlussTestingClusterBuilder {
     }
 
     fn inject_sasl_conf(&mut self) {
+        assert!(
+            !(self.sasl_enabled && self.tls.is_some()),
+            "with_sasl and with_tls cannot be combined"
+        );
         if self.sasl_enabled
             && !self.sasl_users.is_empty()
             && !self.cluster_conf.contains_key("security.protocol.map")
@@ -341,6 +377,9 @@ impl FlussTestingClusterBuilder {
             sasl_bootstrap_servers,
             remote_data_dir: self.remote_data_dir.clone(),
             sasl_users: self.sasl_users.clone(),
+            tls: self.tls.clone(),
+            client_port: self.coordinator_host_port,
+            plain_client_port: self.plain_client_port,
             container_names,
         }
     }
@@ -348,6 +387,11 @@ impl FlussTestingClusterBuilder {
     /// Containers outlive the process. Clean up via `stop_cluster()`.
     /// Idempotent: if the cluster is already running, returns its info.
     pub async fn build_detached(&mut self) -> ClusterInfo {
+        // Reused containers would keep the certificates of an earlier with_tls() call.
+        assert!(
+            self.tls.is_none(),
+            "build_detached does not support with_tls"
+        );
         if !self.all_containers_exist().await {
             let containers = self.start_all_containers().await;
             let _ = ManuallyDrop::new(containers);
@@ -367,6 +411,24 @@ impl FlussTestingClusterBuilder {
             .start()
             .await
             .unwrap()
+    }
+
+    fn server_image(&self) -> ContainerRequest<GenericImage> {
+        let mut image = GenericImage::new(&self.image, &self.image_tag).with_network(self.network);
+        // The coordinator writes snapshot manifests that tablet servers must be able to read.
+        // The certificate directory is mounted at its host path, so the certificate paths in the
+        // server options are valid inside the container.
+        for dir in [
+            self.remote_data_dir.as_deref(),
+            self.tls.as_ref().map(TestCertificates::dir),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let path = dir.to_string_lossy();
+            image = image.with_mount(Mount::bind_mount(path.as_ref(), path.as_ref()));
+        }
+        image
     }
 
     async fn start_coordinator_server(&mut self) -> ContainerAsync<GenericImage> {
@@ -409,10 +471,10 @@ impl FlussTestingClusterBuilder {
 
         coordinator_confs.insert("internal.listener.name", "INTERNAL".to_string());
 
-        let mut image = GenericImage::new(&self.image, &self.image_tag)
+        let mut image = self
+            .server_image()
             .with_container_name(self.coordinator_server_container_name())
             .with_mapped_port(port, ContainerPort::Tcp(port))
-            .with_network(self.network)
             .with_cmd(vec!["coordinatorServer"])
             .with_env_var(
                 "FLUSS_PROPERTIES",
@@ -462,10 +524,10 @@ impl FlussTestingClusterBuilder {
         tablet_server_confs.insert("internal.listener.name", "INTERNAL".to_string());
         tablet_server_confs.insert("tablet-server.id", tablet_server_id);
 
-        let mut image = GenericImage::new(&self.image, &self.image_tag)
+        let mut image = self
+            .server_image()
             .with_cmd(vec!["tabletServer"])
             .with_mapped_port(expose_host_port, ContainerPort::Tcp(port))
-            .with_network(self.network)
             .with_container_name(self.tablet_server_container_name(server_id))
             .with_env_var(
                 "FLUSS_PROPERTIES",
@@ -475,15 +537,6 @@ impl FlussTestingClusterBuilder {
         if let Some(plain_port) = self.plain_client_port {
             let plain_expose_host_port = plain_port + 1 + server_id;
             image = image.with_mapped_port(plain_expose_host_port, ContainerPort::Tcp(plain_port));
-        }
-
-        if let Some(ref remote_data_dir) = self.remote_data_dir {
-            use testcontainers::core::Mount;
-            std::fs::create_dir_all(remote_data_dir)
-                .expect("Failed to create remote data directory for mount");
-            let host_path = remote_data_dir.to_string_lossy().to_string();
-            let container_path = remote_data_dir.to_string_lossy().to_string();
-            image = image.with_mount(Mount::bind_mount(host_path, container_path));
         }
 
         image.start().await.unwrap()
@@ -512,6 +565,9 @@ pub struct FlussTestingCluster {
     sasl_bootstrap_servers: Option<String>,
     remote_data_dir: Option<std::path::PathBuf>,
     sasl_users: Vec<(String, String)>,
+    tls: Option<TestCertificates>,
+    client_port: u16,
+    plain_client_port: Option<u16>,
     container_names: Vec<String>,
 }
 
@@ -567,8 +623,48 @@ impl FlussTestingCluster {
                 }
             }
         });
-        if let Some(ref dir) = self.remote_data_dir {
+        for dir in [
+            self.remote_data_dir.as_deref(),
+            self.tls.as_ref().map(TestCertificates::dir),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The certificates of a cluster built [`with_tls`](FlussTestingClusterBuilder::with_tls).
+    pub fn tls_certificates(&self) -> Option<&TestCertificates> {
+        self.tls.as_ref()
+    }
+
+    /// Connects over TLS without authentication, to the `PLAIN_CLIENT` listener of a cluster
+    /// built [`with_tls`](FlussTestingClusterBuilder::with_tls).
+    pub fn tls_config(&self) -> Config {
+        let certificates = self.tls.as_ref().expect("the cluster does not use TLS");
+        let port = self
+            .plain_client_port
+            .expect("the cluster has no PLAIN_CLIENT listener");
+        Config {
+            bootstrap_servers: format!("localhost:{port}"),
+            security_ssl_enabled: true,
+            security_ssl_ca_path: Some(certificates.ca().to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// Connects with mTLS as `CN=alice`, to the `CLIENT` listener of a cluster built
+    /// [`with_tls`](FlussTestingClusterBuilder::with_tls).
+    pub fn mtls_config(&self) -> Config {
+        let certificates = self.tls.as_ref().expect("the cluster does not use TLS");
+        let path = |file: std::path::PathBuf| Some(file.to_string_lossy().into_owned());
+        Config {
+            bootstrap_servers: format!("localhost:{}", self.client_port),
+            security_protocol: "mTLS".to_string(),
+            security_ssl_certificate_path: path(certificates.client_certificate()),
+            security_ssl_key_path: path(certificates.client_key()),
+            ..self.tls_config()
         }
     }
 
@@ -577,6 +673,10 @@ impl FlussTestingCluster {
     }
 
     pub fn plaintext_bootstrap_servers(&self) -> &str {
+        assert!(
+            self.tls.is_none(),
+            "the cluster serves its client listeners over TLS, use tls_config() or mtls_config()"
+        );
         &self.bootstrap_servers
     }
 
@@ -589,7 +689,7 @@ impl FlussTestingCluster {
     pub async fn get_fluss_connection(&self) -> FlussConnection {
         let config = Config {
             writer_acks: "all".to_string(),
-            bootstrap_servers: self.bootstrap_servers.clone(),
+            bootstrap_servers: self.plaintext_bootstrap_servers().to_string(),
             ..Default::default()
         };
 
@@ -640,7 +740,8 @@ impl FlussTestingCluster {
         FlussConnection::new(config).await
     }
 
-    async fn connect_with_retry(&self, config: Config) -> FlussConnection {
+    /// Connects with `config`, retrying until the cluster accepts connections.
+    pub async fn connect_with_retry(&self, config: Config) -> FlussConnection {
         let max_retries = 60;
         let retry_interval = Duration::from_secs(1);
 

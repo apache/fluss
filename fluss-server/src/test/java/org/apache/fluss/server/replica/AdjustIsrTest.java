@@ -25,7 +25,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 
 import org.junit.jupiter.api.Test;
@@ -81,8 +81,12 @@ public class AdjustIsrTest extends ReplicaTestBase {
         // mock follower 2 to fetch data from leader. fetch offset is 10 (which indicate the
         // follower catch up the leader, it will be added into isr list).
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        2, (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES).getBytes()),
+                new FetchParamsBuilder(
+                                2,
+                                (int)
+                                        conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES)
+                                                .getBytes())
+                        .build(),
                 Collections.singletonMap(
                         tb, new FetchReqInfo(tb.getTableId(), 10L, Integer.MAX_VALUE)),
                 null,
@@ -97,8 +101,12 @@ public class AdjustIsrTest extends ReplicaTestBase {
         // mock follower 3 to fetch data from leader. fetch offset is 10 (which indicate the
         // follower catch up the leader, it will be added into isr list).
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        3, (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES).getBytes()),
+                new FetchParamsBuilder(
+                                3,
+                                (int)
+                                        conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES)
+                                                .getBytes())
+                        .build(),
                 Collections.singletonMap(
                         tb, new FetchReqInfo(tb.getTableId(), 10L, Integer.MAX_VALUE)),
                 null,
@@ -317,9 +325,12 @@ public class AdjustIsrTest extends ReplicaTestBase {
 
     private void fetchFromFollower(TableBucket tb, int followerId, long fetchOffset) {
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        followerId,
-                        (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES).getBytes()),
+                new FetchParamsBuilder(
+                                followerId,
+                                (int)
+                                        conf.get(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES)
+                                                .getBytes())
+                        .build(),
                 Collections.singletonMap(
                         tb, new FetchReqInfo(tb.getTableId(), fetchOffset, Integer.MAX_VALUE)),
                 null,

@@ -23,10 +23,16 @@ import org.apache.fluss.exception.IllegalConfigurationException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.flink.adapter.CatalogMaterializedTableAdapter;
+import org.apache.fluss.flink.adapter.SchemaAdapter;
 import org.apache.fluss.flink.lake.LakeFlinkCatalog;
+import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
+import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.flink.utils.FlinkConversionsTest;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.utils.ExceptionUtils;
 
@@ -68,6 +74,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -76,7 +85,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.stream.Stream;
 
+import static java.util.Arrays.asList;
+import static java.util.Collections.singletonList;
 import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_DATABASE_NAME;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_ENABLED;
@@ -90,6 +103,10 @@ import static org.apache.fluss.flink.utils.CatalogTableTestUtils.addOptions;
 import static org.apache.fluss.flink.utils.CatalogTableTestUtils.checkEqualsIgnoreSchema;
 import static org.apache.fluss.flink.utils.CatalogTableTestUtils.checkEqualsRespectSchema;
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
+import static org.apache.fluss.metadata.IndexType.SECONDARY;
+import static org.apache.fluss.metadata.IndexVisibility.ASYNC;
+import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
+import static org.apache.fluss.types.DataTypes.INT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -109,9 +126,12 @@ class FlinkCatalogTest {
     private static final FlinkConversionsTest.TestRefreshHandler REFRESH_HANDLER =
             new FlinkConversionsTest.TestRefreshHandler("jobID: xxx, clusterId: yyy");
 
+    private final TestTableNames tableNames = new TestTableNames();
+
     private Catalog catalog;
     private MockLakeFlinkCatalog mockLakeCatalog;
-    private final ObjectPath tableInDefaultDb = new ObjectPath(DEFAULT_DB, "t1");
+    private final ObjectPath tableInDefaultDb =
+            new ObjectPath(DEFAULT_DB, tableNames.tableName("t1"));
 
     private static Configuration initConfig() {
         Configuration configuration = new Configuration();
@@ -238,6 +258,112 @@ class FlinkCatalogTest {
         }
     }
 
+    static Stream<Arguments> secondaryIndexCases() {
+        org.apache.fluss.metadata.Schema overlapping =
+                intSchema("a", "b", "c")
+                        .primaryKey("a", "b")
+                        .index("by_pk", "a", "b")
+                        .index("by_prefix", "a")
+                        .index("by_c", "c")
+                        .index("by_ba", "b", "a")
+                        .build();
+        org.apache.fluss.metadata.Schema partitioned =
+                intSchema("a", "b", "c", "dt")
+                        .primaryKey("a", "b", "dt")
+                        .index("by_c", "c")
+                        .index("by_prefix_dup", "a", "dt")
+                        .build();
+        List<List<String>> visibleIndexes = asList(asList("id"), asList("user_id", "region"));
+        TableDescriptor.Builder composite =
+                TableDescriptor.builder().schema(overlapping).distributedBy(1, "a");
+        TableDescriptor.Builder byDate =
+                TableDescriptor.builder().schema(partitioned).distributedBy(1, "a");
+        return Stream.of(
+                Arguments.of(secondaryIndexTable(false), visibleIndexes),
+                Arguments.of(secondaryIndexTable(true), visibleIndexes),
+                Arguments.of(
+                        indexedTableInfo(composite),
+                        asList(asList("a", "b"), asList("a"), asList("c"), asList("b", "a"))),
+                Arguments.of(
+                        indexedTableInfo(byDate.partitionedBy("dt")),
+                        asList(asList("a", "b", "dt"), asList("a", "dt"), asList("c"))));
+    }
+
+    @ParameterizedTest
+    @MethodSource("secondaryIndexCases")
+    @MultiVersionTest
+    void testSecondaryIndexVisibility(TableInfo info, List<List<String>> indexes) throws Exception {
+        CatalogTable table = getIndexedTable(info);
+        Schema expected = FlinkConversions.toFlinkTable(info).getUnresolvedSchema();
+        if (SchemaAdapter.supportIndex()) {
+            expected = SchemaAdapter.withIndex(expected, indexes);
+        }
+        assertThat(table.getUnresolvedSchema()).isEqualTo(expected);
+    }
+
+    @Test
+    @MultiVersionTest
+    void testSecondaryIndexOptions() throws Exception {
+        CatalogTable table = getIndexedTable(secondaryIndexTable(true));
+        assertThat(table.getOptions())
+                .containsEntry("lookup.allow-async-index", "true")
+                .containsEntry("secondary-index.by_user.columns", "user_id,region")
+                .containsEntry("secondary-index.by_user.visibility", "sync")
+                .containsEntry("secondary-index.by_user_copy.columns", "user_id,region")
+                .containsEntry("secondary-index.by_user_copy.visibility", "sync")
+                .containsEntry("secondary-index.by_region.columns", "region")
+                .containsEntry("secondary-index.by_region.visibility", "async");
+    }
+
+    private static TableInfo secondaryIndexTable(boolean allowAsyncIndex) {
+        org.apache.fluss.metadata.Schema schema =
+                intSchema("id", "user_id", "region")
+                        .primaryKey("id")
+                        .index("by_user", "user_id", "region")
+                        .index("by_user_copy", "user_id", "region")
+                        .index("by_region", SECONDARY, singletonList("region"), ASYNC, null)
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder().schema(schema).distributedBy(1, "id");
+        if (allowAsyncIndex) {
+            builder.customProperty("lookup.allow-async-index", "true");
+        }
+        return indexedTableInfo(builder);
+    }
+
+    private static org.apache.fluss.metadata.Schema.Builder intSchema(String... cols) {
+        org.apache.fluss.metadata.Schema.Builder schema =
+                org.apache.fluss.metadata.Schema.newBuilder();
+        for (String col : cols) {
+            schema.column(col, INT());
+        }
+        return schema;
+    }
+
+    private static TableInfo indexedTableInfo(TableDescriptor.Builder builder) {
+        TablePath path = TablePath.of(DEFAULT_DB, "orders");
+        return TableInfo.of(path, 1L, 1, builder.build(), DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+    }
+
+    static CatalogTable getIndexedTable(TableInfo info) throws TableNotExistException {
+        FlinkCatalog flinkCatalog =
+                new FlinkCatalog(
+                        CATALOG_NAME,
+                        DEFAULT_DB,
+                        "localhost:9123",
+                        Thread.currentThread().getContextClassLoader(),
+                        Collections.emptyMap(),
+                        Collections::emptyMap);
+        flinkCatalog.admin =
+                new TestAdminAdapter() {
+                    @Override
+                    public CompletableFuture<TableInfo> getTableInfo(TablePath tablePath) {
+                        return CompletableFuture.completedFuture(info);
+                    }
+                };
+        return (CatalogTable) flinkCatalog.getTable(new ObjectPath(DEFAULT_DB, "orders"));
+    }
+
     @Test
     @MultiVersionTest
     void testCreateTable() throws Exception {
@@ -357,6 +483,32 @@ class FlinkCatalogTest {
         assertThat(catalog.tableExists(lakeTablePath)).isFalse();
         // create the table again should be ok, because the existing lake table is matched
         catalog.createTable(lakeTablePath, table, false);
+    }
+
+    @Test
+    void testStreamTablePreservesSchemaAndOptions() throws Exception {
+        for (boolean lakeEnabled : Arrays.asList(false, true)) {
+            ObjectPath basePath = new ObjectPath(DEFAULT_DB, "stream_base_" + lakeEnabled);
+            ObjectPath streamPath =
+                    new ObjectPath(DEFAULT_DB, basePath.getObjectName() + "$stream");
+            Map<String, String> options = new HashMap<>();
+            options.put(TABLE_DATALAKE_ENABLED.key(), String.valueOf(lakeEnabled));
+            options.put(TABLE_DATALAKE_FORMAT.key(), PAIMON.name());
+            catalog.createTable(basePath, newCatalogTable(options), false);
+
+            CatalogTable baseTable = (CatalogTable) catalog.getTable(basePath);
+            CatalogTable streamTable = (CatalogTable) catalog.getTable(streamPath);
+            assertThat(streamTable.getUnresolvedSchema())
+                    .isEqualTo(baseTable.getUnresolvedSchema());
+            assertThat(streamTable.getPartitionKeys()).isEqualTo(baseTable.getPartitionKeys());
+            assertThat(streamTable.getComment()).isEqualTo(baseTable.getComment());
+            assertThat(streamTable.getOptions()).isEqualTo(baseTable.getOptions());
+            assertThat(catalog.tableExists(streamPath)).isTrue();
+        }
+        ObjectPath missingPath = new ObjectPath(DEFAULT_DB, "missing$stream");
+        assertThat(catalog.tableExists(missingPath)).isFalse();
+        assertThatThrownBy(() -> catalog.getTable(missingPath))
+                .isInstanceOf(TableNotExistException.class);
     }
 
     @Test
@@ -511,7 +663,7 @@ class FlinkCatalogTest {
 
     @Test
     void testCreateAndDropMaterializedTable() throws Exception {
-        ObjectPath mt1 = new ObjectPath(DEFAULT_DB, "mt1");
+        ObjectPath mt1 = new ObjectPath(DEFAULT_DB, tableNames.tableName("mt1"));
         CatalogMaterializedTable materializedTable =
                 newCatalogMaterializedTable(
                         this.createSchema(),
@@ -582,12 +734,19 @@ class FlinkCatalogTest {
                         this.createSchema(),
                         CatalogMaterializedTable.RefreshMode.CONTINUOUS,
                         Collections.emptyMap());
-        catalog.createTable(new ObjectPath(DEFAULT_DB, "mt1"), materializedTable, false);
-        catalog.createTable(new ObjectPath(DEFAULT_DB, "mt2"), materializedTable, false);
+        catalog.createTable(
+                new ObjectPath(DEFAULT_DB, tableNames.tableName("mt1")), materializedTable, false);
+        catalog.createTable(
+                new ObjectPath(DEFAULT_DB, tableNames.tableName("mt2")), materializedTable, false);
 
         assertThat(flinkCatalog.listMaterializedTables(DEFAULT_DB))
-                .containsExactlyInAnyOrder("mt1", "mt2");
-        assertThat(catalog.listTables(DEFAULT_DB)).containsExactlyInAnyOrder("t1", "mt1", "mt2");
+                .containsExactlyInAnyOrder(
+                        tableNames.tableName("mt1"), tableNames.tableName("mt2"));
+        assertThat(catalog.listTables(DEFAULT_DB))
+                .containsExactlyInAnyOrder(
+                        tableInDefaultDb.getObjectName(),
+                        tableNames.tableName("mt1"),
+                        tableNames.tableName("mt2"));
 
         assertThatThrownBy(() -> flinkCatalog.listMaterializedTables("non_exist_db"))
                 .isInstanceOf(DatabaseNotExistException.class)
@@ -597,7 +756,7 @@ class FlinkCatalogTest {
 
     @Test
     void testAlterMaterializedTable() throws Exception {
-        ObjectPath mt2 = new ObjectPath(DEFAULT_DB, "mt2");
+        ObjectPath mt2 = new ObjectPath(DEFAULT_DB, tableNames.tableName("mt2"));
         CatalogMaterializedTable materializedTable =
                 newCatalogMaterializedTable(
                         this.createSchema(),
@@ -830,11 +989,13 @@ class FlinkCatalogTest {
 
         // create a none partitioned table.
         CatalogTable table = this.newCatalogTable(Collections.emptyMap());
-        ObjectPath path1 = new ObjectPath(DEFAULT_DB, "t1");
+        ObjectPath path1 = new ObjectPath(DEFAULT_DB, tableNames.tableName("t1"));
         catalog.createTable(path1, table, false);
         assertThatThrownBy(() -> catalog.listPartitions(path1))
                 .isInstanceOf(TableNotPartitionedException.class)
-                .hasMessage("Table fluss.t1 in catalog test-catalog is not partitioned.");
+                .hasMessage(
+                        "Table %s in catalog test-catalog is not partitioned.",
+                        path1.getFullName());
 
         // create partition table and list partitions.
         ObjectPath path2 = new ObjectPath(DEFAULT_DB, "partitioned_t1");
@@ -935,6 +1096,11 @@ class FlinkCatalogTest {
         List<CatalogPartitionSpec> basePartitions = catalog.listPartitions(basePath);
         assertThat(basePartitions).hasSize(1);
         assertThat(basePartitions.get(0).getPartitionSpec()).containsEntry("first", "1");
+
+        ObjectPath streamPath = new ObjectPath(DEFAULT_DB, "partitioned_virtual_t$stream");
+        assertThat(catalog.tableExists(streamPath)).isTrue();
+        assertThat(catalog.listPartitions(streamPath)).isEqualTo(basePartitions);
+        assertThat(catalog.listPartitions(streamPath, partSpec)).isEqualTo(basePartitions);
 
         // Test tableExists on $changelog virtual table — should return true (base table exists)
         ObjectPath changelogPath =

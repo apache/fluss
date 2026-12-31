@@ -18,8 +18,11 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
 import org.apache.fluss.lake.iceberg.utils.TestingGoldenFiles;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.InstantiationUtils;
 
 import org.apache.iceberg.DataFile;
@@ -36,8 +39,6 @@ import org.apache.iceberg.util.DataFileSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.Map;
@@ -100,26 +101,53 @@ class IcebergWriteResultSerializerTest {
     }
 
     @Test
+    void testAddingRewriteResultPreservesStagedBucket() throws IOException {
+        IcebergWriteResult expected = goldenV3();
+        IcebergWriteResult original =
+                new IcebergWriteResult(
+                        expected.getWriteResult(), expected.specs(), null, expected.stagedBucket());
+        IcebergWriteResult combined =
+                original.withRewriteDataFileResult(expected.rewriteDataFileResult());
+
+        assertThat(original.rewriteDataFileResult()).isNull();
+        assertThat(serializer.serialize(combined)).isEqualTo(serializer.serialize(expected));
+    }
+
+    @Test
+    void testJavaSerializationWithStagedBucket() throws Exception {
+        IcebergWriteResult result = goldenV3();
+        IcebergWriteResult copy = InstantiationUtils.clone(result);
+        assertWriteResultEquals(copy, result);
+        assertThat(copy.stagedBucket()).usingRecursiveComparison().isEqualTo(result.stagedBucket());
+    }
+
+    @Test
     void testDeserializeGoldenFiles() throws Exception {
         IcebergWriteResult expected = goldenWriteResult();
         for (int version = TestingGoldenFiles.firstReadableVersion();
                 version <= serializer.getVersion();
                 version++) {
-            IcebergWriteResult actual =
-                    serializer.deserialize(
-                            version, TestingGoldenFiles.read(WRITE_RESULT_DIR, version));
-            assertWriteResultEquals(actual, expected);
+            for (byte[] golden : TestingGoldenFiles.readAll(WRITE_RESULT_DIR, version).values()) {
+                IcebergWriteResult actual = serializer.deserialize(version, golden);
+                assertWriteResultEquals(actual, expected);
+                if (version < 3) {
+                    assertThat(actual.stagedBucket()).isNull();
+                } else {
+                    assertThat(actual.stagedBucket())
+                            .usingRecursiveComparison()
+                            .isEqualTo(goldenV3().stagedBucket());
+                }
+            }
         }
     }
 
     @Test
     void testCurrentVersionMatchesGoldenFile() throws Exception {
-        // other Iceberg versions write the Iceberg objects in the JSON differently
         assumeThat(TestingGoldenFiles.isGoldenIcebergVersion())
-                .as("the golden files were written with another Iceberg version")
+                .as("no golden files were written with this Iceberg version")
                 .isTrue();
         // the current format must not change without bumping the version
-        assertThat(serializer.serialize(goldenWriteResult()))
+        assertThat(serializer.serialize(goldenV3()))
                 .isEqualTo(TestingGoldenFiles.read(WRITE_RESULT_DIR, serializer.getVersion()));
     }
 
@@ -128,10 +156,8 @@ class IcebergWriteResultSerializerTest {
         assumeThat(TestingGoldenFiles.shouldRegenerate())
                 .as("golden files are only regenerated on request")
                 .isTrue();
-        IcebergWriteResult goldenWriteResult = goldenWriteResult();
-        TestingGoldenFiles.write(WRITE_RESULT_DIR, 1, serializeV1(goldenWriteResult));
         TestingGoldenFiles.write(
-                WRITE_RESULT_DIR, serializer.getVersion(), serializer.serialize(goldenWriteResult));
+                WRITE_RESULT_DIR, serializer.getVersion(), serializer.serialize(goldenV3()));
     }
 
     @Test
@@ -151,26 +177,30 @@ class IcebergWriteResultSerializerTest {
                 .hasStackTraceContaining("Missing field");
         assertThatThrownBy(() -> serializer.deserialize(2, "invalid".getBytes()))
                 .isInstanceOf(IOException.class);
-        assertThatThrownBy(() -> serializer.deserialize(3, serialized))
+        assertThatThrownBy(
+                        () ->
+                                serializer.deserialize(
+                                        3, TestingGoldenFiles.read(WRITE_RESULT_DIR, 2)))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("Unsupported IcebergWriteResult serializer version 3");
+                .hasStackTraceContaining("Missing field staged_bucket");
+        assertThatThrownBy(() -> serializer.deserialize(4, serialized))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Unsupported IcebergWriteResult serializer version 4");
     }
 
-    /** Serializes a write result like version 1 of {@link IcebergWriteResultSerializer} did. */
-    private static byte[] serializeV1(IcebergWriteResult writeResult) throws IOException {
-        byte[] writeResultBytes = InstantiationUtils.serializeObject(writeResult.getWriteResult());
-        byte[] rewriteResultBytes =
-                InstantiationUtils.serializeObject(writeResult.rewriteDataFileResult());
-        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                DataOutputStream dos = new DataOutputStream(baos)) {
-            dos.writeInt(writeResultBytes.length);
-            dos.write(writeResultBytes);
-            dos.writeBoolean(true);
-            dos.writeInt(rewriteResultBytes.length);
-            dos.write(rewriteResultBytes);
-            dos.flush();
-            return baos.toByteArray();
-        }
+    private static IcebergWriteResult goldenV3() {
+        IcebergWriteResult result = goldenWriteResult();
+        StagedBucketDelta staged =
+                new StagedBucketDelta(
+                        new TableBucket(42, 7L, 2),
+                        123L,
+                        456L,
+                        1,
+                        Collections.singletonList(new SstFileEntry("sst_0.sst", 2048L)),
+                        Collections.singletonMap(0L, "data.parquet"),
+                        Collections.singletonList("old.parquet"));
+        return new IcebergWriteResult(
+                result.getWriteResult(), result.specs(), result.rewriteDataFileResult(), staged);
     }
 
     private Map<Integer, PartitionSpec> specs() {

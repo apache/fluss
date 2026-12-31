@@ -52,60 +52,33 @@ Usage:
 {{- end -}}
 
 {{/*
-Returns true if any of the listeners uses SASL based authentication mechanism ('plain' for now).
+Returns true if any listener uses chart-managed SASL, read from the listener model.
 Usage:
   include "fluss.security.sasl.enabled" .
 */}}
 {{- define "fluss.security.sasl.enabled" -}}
-{{- $internal := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "internal") -}}
-{{- $client := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
-{{- $external := include "fluss.security.external.mechanism" . -}}
-{{- if or (ne $internal "") (ne $client "") (ne $external "") -}}true{{- end -}}
+{{- $found := false -}}
+{{- range (include "fluss.listeners.model" . | fromYaml).listeners -}}
+{{- if ne (dig "security" "mechanism" "" .) "" -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
 {{- end -}}
 
 {{/*
-Returns true if any of the listeners uses 'plain' authentication mechanism.
+Returns true if any listener uses the 'plain' SASL mechanism, read from the listener model.
 Usage:
   include "fluss.security.sasl.plain.enabled" .
 */}}
 {{- define "fluss.security.sasl.plain.enabled" -}}
-{{- $internal := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "internal") -}}
-{{- $client := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
-{{- $external := include "fluss.security.external.mechanism" . -}}
-{{- if or (eq $internal "plain") (eq $client "plain") (eq $external "plain") -}}true{{- end -}}
-{{- end -}}
-
-{{/*
-Raw security.external.sasl.mechanism: "" | plain.
-Usage:
-  include "fluss.security.external.mechanismSetting" .
-*/}}
-{{- define "fluss.security.external.mechanismSetting" -}}
-{{- $listener := .Values.security.external | default dict -}}
-{{- $sasl := $listener.sasl | default dict -}}
-{{- lower (default "" $sasl.mechanism) -}}
-{{- end -}}
-
-{{/*
-EXTERNAL SASL mechanism in effect: security.external.sasl.mechanism, or empty
-when the EXTERNAL listener is disabled.
-Usage:
-  include "fluss.security.external.mechanism" .
-*/}}
-{{- define "fluss.security.external.mechanism" -}}
-{{- if (include "fluss.listeners.external.enabled" .) -}}
-{{- include "fluss.security.external.mechanismSetting" . -}}
+{{- $found := false -}}
+{{- range (include "fluss.listeners.model" . | fromYaml).listeners -}}
+{{- if eq (dig "security" "mechanism" "" .) "plain" -}}
+{{- $found = true -}}
 {{- end -}}
 {{- end -}}
-
-{{/*
-Protocol for the EXTERNAL listener: PLAINTEXT or SASL.
-Usage:
-  include "fluss.security.external.protocol" .
-*/}}
-{{- define "fluss.security.external.protocol" -}}
-{{- $mechanism := include "fluss.security.external.mechanism" . | trim -}}
-{{- if eq $mechanism "" -}}PLAINTEXT{{- else -}}SASL{{- end -}}
+{{- if $found -}}true{{- end -}}
 {{- end -}}
 
 {{/*
@@ -119,44 +92,20 @@ Usage:
 {{- end -}}
 
 {{/*
-Returns comma separated list of enabled mechanisms.
+Returns comma separated list of enabled mechanisms, in listener order, read
+from the listener model.
 Usage:
   include "fluss.security.sasl.enabledMechanisms" .
 */}}
 {{- define "fluss.security.sasl.enabledMechanisms" -}}
 {{- $mechanisms := list -}}
-{{- range $listener := list "internal" "client" -}}
-  {{- $current := include "fluss.security.listener.mechanism" (dict "context" $.Values "listener" $listener) -}}
-  {{- if and (ne $current "") (not (has (upper $current) $mechanisms)) -}}
-    {{- $mechanisms = append $mechanisms (upper $current) -}}
-  {{- end -}}
+{{- range (include "fluss.listeners.model" . | fromYaml).listeners -}}
+{{- $current := upper (dig "security" "mechanism" "" .) -}}
+{{- if and (ne $current "") (not (has $current $mechanisms)) -}}
+{{- $mechanisms = append $mechanisms $current -}}
 {{- end -}}
-{{- $external := include "fluss.security.external.mechanism" . | trim -}}
-{{- if and (ne $external "") (not (has (upper $external) $mechanisms)) -}}
-  {{- $mechanisms = append $mechanisms (upper $external) -}}
 {{- end -}}
 {{- join "," $mechanisms -}}
-{{- end -}}
-
-{{/*
-Validates that SASL mechanisms are valid.
-Returns an error message if invalid, empty string otherwise.
-Usage:
-  include "fluss.security.sasl.validateMechanisms" .
-*/}}
-{{- define "fluss.security.sasl.validateMechanisms" -}}
-{{- $root := . -}}
-{{- $msgs := list -}}
-{{- $allowedMechanisms := list "" "plain" -}}
-{{- range $listener := list "internal" "client" "external" -}}
-  {{- $listenerValues := index $root.Values.security $listener | default (dict) -}}
-  {{- $sasl := $listenerValues.sasl | default (dict) -}}
-  {{- $mechanism := lower (default "" $sasl.mechanism) -}}
-  {{- if not (has $mechanism $allowedMechanisms) -}}
-    {{- $msgs = append $msgs (printf "security.%s.sasl.mechanism must be empty or: plain" $listener) -}}
-  {{- end -}}
-{{- end -}}
-{{- join "\n" $msgs -}}
 {{- end -}}
 
 {{/*
@@ -188,32 +137,6 @@ Usage:
     {{- end -}}
   {{- end -}}
   {{- join "\n" $errs -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Validates security.client.sasl.plain.users when client SASL PLAIN is enabled.
-Usage:
-  include "fluss.security.sasl.validateClientPlainUsers" .
-*/}}
-{{- define "fluss.security.sasl.validateClientPlainUsers" -}}
-{{- $clientMechanism := include "fluss.security.listener.mechanism" (dict "context" .Values "listener" "client") -}}
-{{- if eq $clientMechanism "plain" -}}
-  {{- include "fluss.security.sasl.validatePlainUsersList" (dict "users" (.Values.security.client.sasl.plain.users | default list) "path" "security.client.sasl.plain.users") -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Validates security.external.sasl.plain.users when EXTERNAL SASL PLAIN is in effect.
-Usage:
-  include "fluss.security.sasl.validateExternal" .
-*/}}
-{{- define "fluss.security.sasl.validateExternal" -}}
-{{- if eq (include "fluss.security.external.mechanism" . | trim) "plain" -}}
-{{- $ext := .Values.security.external | default dict -}}
-{{- $sasl := $ext.sasl | default dict -}}
-{{- $plain := $sasl.plain | default dict -}}
-{{- include "fluss.security.sasl.validatePlainUsersList" (dict "users" ($plain.users | default list) "path" "security.external.sasl.plain.users") -}}
 {{- end -}}
 {{- end -}}
 
@@ -343,25 +266,6 @@ Usage:
 {{- end -}}
 
 {{/*
-Warning when security.external.sasl is configured while the EXTERNAL listener
-is disabled: the settings have no effect until listeners.external.enabled is true.
-Usage:
-  include "fluss.security.sasl.warnExternalIgnored" .
-*/}}
-{{- define "fluss.security.sasl.warnExternalIgnored" -}}
-{{- if not (include "fluss.listeners.external.enabled" .) -}}
-{{- $setting := include "fluss.security.external.mechanismSetting" . -}}
-{{- $ext := .Values.security.external | default dict -}}
-{{- $sasl := $ext.sasl | default dict -}}
-{{- $plain := $sasl.plain | default dict -}}
-{{- $users := $plain.users | default list -}}
-{{- if or (ne $setting "") (gt (len $users) 0) -}}
-security.external.sasl is set but listeners.external.enabled is false; it has no effect until the EXTERNAL listener is enabled
-{{- end -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
 Collects security warning messages.
 Usage:
   include "fluss.security.validateWarning" .
@@ -369,7 +273,6 @@ Usage:
 {{- define "fluss.security.validateWarning" -}}
 {{- $msgs := list -}}
 {{- $msgs = append $msgs (include "fluss.security.sasl.warnInternalUser" .) -}}
-{{- $msgs = append $msgs (include "fluss.security.sasl.warnExternalIgnored" .) -}}
 {{- $msgs = without $msgs "" -}}
 {{- join "\n" $msgs -}}
 {{- end -}}
@@ -381,10 +284,7 @@ Usage:
 */}}
 {{- define "fluss.security.validateError" -}}
 {{- $errMessages := list -}}
-{{- $errMessages = append $errMessages (include "fluss.security.sasl.validateMechanisms" .) -}}
-{{- $errMessages = append $errMessages (include "fluss.security.sasl.validateClientPlainUsers" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.sasl.validateHealthCheckAuth" .) -}}
-{{- $errMessages = append $errMessages (include "fluss.security.sasl.validateExternal" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validateMechanism" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validateLoginModuleClass" .) -}}
 {{- $errMessages = append $errMessages (include "fluss.security.zookeeper.sasl.validateUsername" .) -}}
@@ -480,22 +380,12 @@ Usage:
 {{- end -}}
 
 {{/*
-Returns the env-var name for a client user credential field at a given index.
+Returns the env-var name for a SASL PLAIN user credential field of a listener
+(client or an additional listener) at a given index.
 Usage:
-  include "fluss.security.sasl.plain.client.envVarName" (dict "field" "username" "idx" 2)
+  include "fluss.security.sasl.plain.listener.envVarName" (dict "listener" "client" "field" "username" "idx" 2)
   =>  FLUSS_JAAS_CLIENT_USERNAME_2
 */}}
-{{- define "fluss.security.sasl.plain.client.envVarName" -}}
-{{- printf "FLUSS_JAAS_CLIENT_%s_%d" (upper .field) (int .idx) -}}
+{{- define "fluss.security.sasl.plain.listener.envVarName" -}}
+{{- printf "FLUSS_JAAS_%s_%s_%d" (upper .listener) (upper .field) (int .idx) -}}
 {{- end -}}
-
-{{/*
-Returns the env-var name for an EXTERNAL user credential field at a given index.
-Usage:
-  include "fluss.security.sasl.plain.external.envVarName" (dict "field" "username" "idx" 2)
-  =>  FLUSS_JAAS_EXTERNAL_USERNAME_2
-*/}}
-{{- define "fluss.security.sasl.plain.external.envVarName" -}}
-{{- printf "FLUSS_JAAS_EXTERNAL_%s_%d" (upper .field) (int .idx) -}}
-{{- end -}}
-

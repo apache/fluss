@@ -25,9 +25,11 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
+import org.apache.flink.core.execution.JobClient;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -51,6 +54,9 @@ class TieringFailoverITCase extends FlinkTieringTestBase {
                     .column("f_string", DataTypes.STRING())
                     .primaryKey("f_string")
                     .build();
+
+    private final TestTableNames tableNames = new TestTableNames();
+    private FlussLakeTiering tiering;
 
     @BeforeAll
     protected static void beforeAll() {
@@ -70,9 +76,9 @@ class TieringFailoverITCase extends FlinkTieringTestBase {
             "--fluss.bootstrap.servers",
             bootstrapServers,
             "--datalake.format",
-            DataLakeFormat.PAIMON.toString()
+            DataLakeFormat.LANCE.toString()
         };
-        FlussLakeTiering tiering = new FlussLakeTiering(args);
+        tiering = new FlussLakeTiering(args);
         execEnv = tiering.execEnv;
         execEnv.setRuntimeMode(RuntimeExecutionMode.STREAMING);
         execEnv.setParallelism(2);
@@ -81,9 +87,22 @@ class TieringFailoverITCase extends FlinkTieringTestBase {
     }
 
     @Test
+    void testDecoratorRegistersReaderMetrics() throws Exception {
+        JobClient job = tiering.createJobBuilder().build();
+        try {
+            assertThat(TestLakeTieringDecorator.REGISTERED_METRIC.get(30, TimeUnit.SECONDS))
+                    .endsWith(
+                            "fluss.tieringService.lance."
+                                    + TestLakeTieringDecorator2.TEST_DATA_LAKE_CONFIG_VALUE);
+        } finally {
+            job.cancel().get();
+        }
+    }
+
+    @Test
     void testTiering() throws Exception {
         // create a pk table, write some records and wait until snapshot finished
-        TablePath t1 = TablePath.of(DEFAULT_DB, "pkTable");
+        TablePath t1 = tableNames.tablePath(DEFAULT_DB, "pkTable");
         long t1Id = createTable(t1, schema);
         TableBucket t1Bucket = new TableBucket(t1Id, 0);
         // write records

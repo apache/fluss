@@ -21,6 +21,7 @@
 
 #include <arrow/c/bridge.h>
 #include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
 
 #include <memory>
 #include <stdexcept>
@@ -39,7 +40,8 @@ inline arrow::TimeUnit::type arrow_time_unit(int32_t precision) {
     return arrow::TimeUnit::NANO;
 }
 
-/// Mirrors core's `to_arrow_type` so a lowered type round-trips through `from_arrow_field`.
+inline std::shared_ptr<arrow::Field> to_arrow_field(const std::string& name, const DataType& dt);
+
 inline std::shared_ptr<arrow::DataType> to_arrow_type(const DataType& dt) {
     switch (dt.id()) {
         case TypeId::Boolean:
@@ -61,6 +63,9 @@ inline std::shared_ptr<arrow::DataType> to_arrow_type(const DataType& dt) {
             return arrow::utf8();
         case TypeId::Bytes:
             return arrow::binary();
+        case TypeId::Variant:
+            return arrow::struct_({arrow::field("metadata", arrow::binary(), false),
+                                   arrow::field("value", arrow::binary(), true)});
         case TypeId::Binary:
             return arrow::fixed_size_binary(dt.precision());
         case TypeId::Decimal:
@@ -80,27 +85,35 @@ inline std::shared_ptr<arrow::DataType> to_arrow_type(const DataType& dt) {
         case TypeId::Array: {
             const DataType* elem = dt.element_type();
             if (!elem) throw std::runtime_error("ARRAY DataType is missing its element type");
-            return arrow::list(arrow::field("element", to_arrow_type(*elem), elem->nullable()));
+            return arrow::list(to_arrow_field("element", *elem));
         }
         case TypeId::Map: {
             const DataType* k = dt.key_type();
             const DataType* v = dt.value_type();
             if (!k || !v) throw std::runtime_error("MAP DataType is missing its key/value type");
-            return arrow::map(to_arrow_type(*k), to_arrow_type(*v));
+            return std::make_shared<arrow::MapType>(to_arrow_field("key", k->NotNull()),
+                                                    to_arrow_field("value", *v));
         }
         case TypeId::Row: {
             std::vector<std::shared_ptr<arrow::Field>> fields;
             fields.reserve(dt.field_count());
             for (size_t i = 0; i < dt.field_count(); i++) {
                 const DataType* ft = dt.field_type(i);
-                fields.push_back(
-                    arrow::field(dt.field_name(i), to_arrow_type(*ft), ft->nullable()));
+                fields.push_back(to_arrow_field(dt.field_name(i), *ft));
             }
             return arrow::struct_(std::move(fields));
         }
         default:
             throw std::runtime_error("Unsupported DataType for Arrow lowering");
     }
+}
+
+/// Arrow attaches extension metadata to the field, including nested array and map children.
+inline std::shared_ptr<arrow::Field> to_arrow_field(const std::string& name, const DataType& dt) {
+    auto field = arrow::field(name, to_arrow_type(dt), dt.nullable());
+    if (dt.id() != TypeId::Variant) return field;
+    return field->WithMetadata(arrow::key_value_metadata(
+        {"ARROW:extension:name", "ARROW:extension:metadata"}, {"arrow.parquet.variant", ""}));
 }
 
 /// True if the type is (or nests) a MAP/ROW. The data-writer path uses this to

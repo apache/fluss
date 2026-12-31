@@ -22,7 +22,7 @@ import org.apache.fluss.spark.util.TestUtils.SCHEMA
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
-import org.apache.spark.sql.types.Decimal
+import org.apache.spark.sql.types.{ArrayType, Decimal, IntegerType, LongType, MapType, StringType, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.assertj.core.api.Assertions.assertThat
 
@@ -87,5 +87,39 @@ class SparkAsFlussRowTest extends FlussSparkTestBase {
     assertThat(nestedRow.getFieldCount).isEqualTo(2)
     assertThat(nestedRow.getLong(0)).isEqualTo(123L)
     assertThat(nestedRow.getString(1).toString).isEqualTo("apache fluss")
+  }
+
+  test("Fluss SparkAsFlussRow with arrays of rows, arrays and maps") {
+    val schema = new StructType()
+      .add("rows", ArrayType(new StructType().add("id", LongType).add("name", StringType)))
+      .add("arrays", ArrayType(ArrayType(new StructType().add("id", LongType))))
+      .add("maps", ArrayType(MapType(StringType, IntegerType)))
+    val data = InternalRow(
+      new GenericArrayData(
+        Array[Any](
+          InternalRow(1L, UTF8String.fromString("a")),
+          InternalRow(2L, UTF8String.fromString("b")))),
+      new GenericArrayData(
+        Array[Any](
+          new GenericArrayData(Array[Any](InternalRow(10L), InternalRow(11L))),
+          new GenericArrayData(Array[Any](InternalRow(12L))))),
+      new GenericArrayData(
+        Array[Any](ArrayBasedMapData.apply(Array[Any](UTF8String.fromString("k")), Array[Any](7))))
+    )
+    val nested = new SparkAsFlussRow(schema).replace(data)
+
+    val rows = nested.getArray(0)
+    assertThat(rows.size()).isEqualTo(2)
+    assertThat(rows.getRow(1, 2).getLong(0)).isEqualTo(2L)
+    assertThat(rows.getRow(1, 2).getString(1).toString).isEqualTo("b")
+
+    val arrays = nested.getArray(1)
+    assertThat(arrays.getArray(0).size()).isEqualTo(2)
+    assertThat(arrays.getArray(0).getRow(1, 1).getLong(0)).isEqualTo(11L)
+    assertThat(arrays.getArray(1).getRow(0, 1).getLong(0)).isEqualTo(12L)
+
+    val map = nested.getArray(2).getMap(0)
+    assertThat(map.keyArray().getString(0).toString).isEqualTo("k")
+    assertThat(map.valueArray().getInt(0)).isEqualTo(7)
   }
 }

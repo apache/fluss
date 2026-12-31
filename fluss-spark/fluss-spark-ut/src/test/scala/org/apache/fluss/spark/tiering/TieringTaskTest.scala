@@ -17,18 +17,20 @@
 
 package org.apache.fluss.spark.tiering
 
+import org.apache.fluss.client.admin.OffsetMetadata
 import org.apache.fluss.client.lookup.Lookup
 import org.apache.fluss.client.table.Table
 import org.apache.fluss.client.table.scanner.{Scan, ScanRecord}
 import org.apache.fluss.client.table.scanner.batch.BatchScanner
-import org.apache.fluss.client.table.scanner.log.{LogScanner, ScanRecords, TypedLogScanner}
-import org.apache.fluss.client.table.writer.{Append, Upsert}
+import org.apache.fluss.client.table.scanner.log.{LogScanner, OffsetCommitCallback, ScanRecords, TypedLogScanner}
+import org.apache.fluss.client.table.writer.{Append, BulkLoad, Upsert}
 import org.apache.fluss.client.tiering.{TieringLogSplit, TieringSnapshotSplit}
 import org.apache.fluss.lake.writer.LakeWriter
 import org.apache.fluss.metadata.{TableBucket, TableInfo, TablePath}
 import org.apache.fluss.predicate.Predicate
 import org.apache.fluss.record.{ChangeType, LogRecord}
 import org.apache.fluss.row.{GenericRow, InternalRow}
+import org.apache.fluss.rpc.protocol.ReadMode
 import org.apache.fluss.utils.CloseableIterator
 
 import org.assertj.core.api.Assertions.assertThat
@@ -187,6 +189,7 @@ class TieringTaskTest extends AnyFunSuite {
     override def newLookup(): Lookup = throw new UnsupportedOperationException
     override def newAppend(): Append = throw new UnsupportedOperationException
     override def newUpsert(): Upsert = throw new UnsupportedOperationException
+    override def newBulkLoad(): BulkLoad = throw new UnsupportedOperationException
     override def close(): Unit = {}
   }
 
@@ -198,6 +201,8 @@ class TieringTaskTest extends AnyFunSuite {
       require(logScanner != null, "No log scanner configured")
       logScanner
     }
+
+    override def createLogScanner(readMode: ReadMode): LogScanner = createLogScanner()
 
     override def createBatchScanner(bucket: TableBucket, snapshotId: Long): BatchScanner = {
       require(batchScanner != null, "No batch scanner configured")
@@ -234,6 +239,23 @@ class TieringTaskTest extends AnyFunSuite {
 
     override def subscribe(partitionId: Long, bucket: Int, offset: Long): Unit =
       throw new UnsupportedOperationException
+    override def subscribeFromCommittedOffset(bucket: Int): Unit =
+      throw new UnsupportedOperationException
+    override def subscribeFromCommittedOffset(partitionId: Long, bucket: Int): Unit =
+      throw new UnsupportedOperationException
+    override def commitSync(): Unit = throw new UnsupportedOperationException
+    override def commitSync(timeout: Duration): Unit = throw new UnsupportedOperationException
+    override def commitSync(offsets: java.util.Map[TableBucket, OffsetMetadata]): Unit =
+      throw new UnsupportedOperationException
+    override def commitSync(
+        offsets: java.util.Map[TableBucket, OffsetMetadata],
+        timeout: Duration): Unit = throw new UnsupportedOperationException
+    override def commitAsync(): Unit = throw new UnsupportedOperationException
+    override def commitAsync(callback: OffsetCommitCallback): Unit =
+      throw new UnsupportedOperationException
+    override def commitAsync(
+        offsets: java.util.Map[TableBucket, OffsetMetadata],
+        callback: OffsetCommitCallback): Unit = throw new UnsupportedOperationException
     override def unsubscribe(partitionId: Long, bucket: Int): Unit =
       throw new UnsupportedOperationException
     override def unsubscribe(bucket: Int): Unit = throw new UnsupportedOperationException

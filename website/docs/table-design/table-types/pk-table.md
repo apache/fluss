@@ -3,6 +3,9 @@ title: Primary Key Table
 sidebar_position: 1
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 # Primary Key Table
 
 ## Basic Concept
@@ -73,6 +76,277 @@ follows:
 |---|-----|----|
 | 1 | 2.0 | t1 |
 | 2 | 3.0 | t2 |
+
+## Sequence Groups
+
+When multiple writers update the same primary-key row, the default merge engine keeps the last value written
+to each column. If writes arrive out of order, both full-row upserts and partial-column updates can silently
+overwrite newer data.
+
+A **sequence group** protects a set of columns by comparing the incoming and stored values of one or more
+sequence columns. Fluss evaluates each group independently. For example, a single write can update the payment
+status of an order while leaving a newer shipping status intact.
+
+### Defining a Sequence Group
+
+Declare each sequence group at table creation with a name unique within the table. Names may contain
+ASCII letters, digits, and underscores, but cannot start with an underscore or contain consecutive
+underscores. In Java, start with `Schema.SequenceGroup.builder(name)` and pass the built group to
+`Schema.Builder.sequenceGroup(...)`.
+
+| Flink SQL Option | Type | Default | Java API | Description |
+| --- | --- | --- | --- | --- |
+| `sequence-group.<name>.sequence-by` | String | Required | `sequenceBy(...)` | Comma-separated sequence columns in comparison order. |
+| `sequence-group.<name>.columns` | String | Required | `columns(...)` | Comma-separated columns protected by this group. |
+| `sequence-group.<name>.remove-record-on-delete` | Boolean | `false` | `removeRecordOnDelete(true)` | When `true`, an accepted conditional delete on this group physically removes the entire row instead of clearing only this group's protected columns. |
+
+In this example, `pay_time` protects `pay_status`, and `ship_time` protects `ship_status`:
+
+<Tabs>
+<TabItem value="flink-sql" label="Flink SQL" default>
+
+```sql
+CREATE TABLE orders (
+    order_id    BIGINT,
+    pay_status  STRING,
+    pay_time    BIGINT,
+    ship_status STRING,
+    ship_time   BIGINT,
+    PRIMARY KEY (order_id) NOT ENFORCED
+) WITH (
+    'sequence-group.payment.sequence-by' = 'pay_time',
+    'sequence-group.payment.columns' = 'pay_status',
+    'sequence-group.shipping.sequence-by' = 'ship_time',
+    'sequence-group.shipping.columns' = 'ship_status'
+);
+```
+
+</TabItem>
+<TabItem value="java-client" label="Java API">
+
+```java
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.types.DataTypes;
+
+Schema schema = Schema.newBuilder()
+        .column("order_id", DataTypes.BIGINT())
+        .column("pay_status", DataTypes.STRING())
+        .column("pay_time", DataTypes.BIGINT())
+        .column("ship_status", DataTypes.STRING())
+        .column("ship_time", DataTypes.BIGINT())
+        .primaryKey("order_id")
+        .sequenceGroup(Schema.SequenceGroup.builder("payment")
+                .sequenceBy("pay_time").columns("pay_status").build())
+        .sequenceGroup(Schema.SequenceGroup.builder("shipping")
+                .sequenceBy("ship_time").columns("ship_status").build())
+        .build();
+```
+
+</TabItem>
+</Tabs>
+
+The following writes show how each group advances independently:
+
+```sql
+INSERT INTO orders VALUES (1, 'paid', 100, 'shipped', 100);
+
+-- pay_time moves forward while ship_time falls behind,
+-- so only the payment columns take the incoming values
+INSERT INTO orders VALUES (1, 'refunded', 200, 'lost', 99);
+SELECT * FROM orders;
+-- Output:
++----------+------------+----------+-------------+-----------+
+| order_id | pay_status | pay_time | ship_status | ship_time |
++----------+------------+----------+-------------+-----------+
+| 1        | refunded   | 200      | shipped     | 100       |
++----------+------------+----------+-------------+-----------+
+
+-- the shipping group catches up on its own, leaving the payment columns untouched
+INSERT INTO orders VALUES (1, 'stale', 2, 'delivered', 300);
+SELECT * FROM orders;
+-- Output:
++----------+------------+----------+-------------+-----------+
+| order_id | pay_status | pay_time | ship_status | ship_time |
++----------+------------+----------+-------------+-----------+
+| 1        | refunded   | 200      | delivered   | 300       |
++----------+------------+----------+-------------+-----------+
+```
+
+### Composite Sequence Columns
+
+Naming more than one sequence column declares a composite sequence key. The columns are compared in the declared
+order, and the first one that differs decides:
+
+```sql title="Flink SQL"
+CREATE TABLE T (
+    k     INT,
+    v     STRING,
+    epoch INT,
+    ts    BIGINT,
+    PRIMARY KEY (k) NOT ENFORCED
+) WITH (
+    'sequence-group.events.sequence-by' = 'epoch,ts',
+    'sequence-group.events.columns' = 'v'
+);
+```
+
+### Update Behavior
+
+- A group takes the incoming values when its sequence columns are **not older** than the stored ones. Equal sequences
+  advance, so a replayed record still refreshes the group.
+- A group whose incoming sequence columns are **all NULL** carries no order information and is skipped.
+  If the first write targets only skipped groups besides the primary key, Fluss inserts no row and emits no changelog.
+  If another group advances or the write targets an ungrouped non-key column, Fluss inserts the row with NULLs
+  for the skipped fields. When all sequence columns of a group are nullable, its protected columns must also be nullable.
+- If no targeted non-key column advances, Fluss leaves the existing row and its TTL unchanged and emits no row-level changelog.
+- NULL orders before every value, so a stored NULL is the oldest sequence.
+- A sequence column is arbitrated by the very group it orders, keeping its value in step with the columns it
+  protects.
+- In WAL mode, a full-row write with sequence groups still reads the previous value to compare sequences.
+  The first accepted write for a new key emits an INSERT.
+- `ALTER TABLE ADD COLUMN` is supported. Newly added columns do not belong to a sequence group.
+  A full-row upsert from a writer using an older schema sets newly added columns to `NULL`, even if
+  every sequence group rejects the update. For a new key, this can insert a row with all non-key
+  columns set to `NULL`. Use a partial update to preserve columns outside the writer's target list.
+
+### Delete Behavior
+
+When targeting sequence groups, `DELETE` compares sequence columns just like an update:
+
+- **Per-group clear (default)**: Each accepted group clears its protected columns to `NULL` and stores the incoming
+  sequence values to block older writes from resurrecting the cleared columns. Rejected groups and ungrouped
+  columns stay unchanged (use a partial delete targeting only ungrouped columns to clear them unconditionally).
+  A delete for a missing key or with no accepted sequence group emits no changelog and leaves state and TTL unchanged.
+  `CREATE TABLE` rejects `NOT NULL` protected columns when `table.delete.behavior` is `allow` (the default)
+  and `remove-record-on-delete` is not enabled for the group.
+  Make the column nullable, enable `remove-record-on-delete`, or set `table.delete.behavior` to `ignore` or `disable`.
+- **Whole-row removal**: Set `'sequence-group.<name>.remove-record-on-delete' = 'true'` on a
+  declared group to physically remove the entire row whenever that group accepts a delete, even if another group
+  rejects it. Physical deletion leaves no tombstone or stored sequence, so a later out-of-order write can recreate
+  the row.
+
+Flink SQL `DELETE` statements follow the same rule: without `remove-record-on-delete`, matching rows retain
+their keys and sequence values, with protected columns cleared to `NULL` rather than the rows being removed.
+
+<Tabs>
+<TabItem value="flink-sql" label="Flink SQL" default>
+
+```sql
+-- Deleting the order group removes the entire row when order_ts is accepted;
+-- deleting the payment group clears only pay_status and retains pay_time.
+CREATE TABLE orders (
+    order_id     BIGINT,
+    order_status STRING,
+    order_ts     BIGINT,
+    pay_status   STRING,
+    pay_time     BIGINT,
+    PRIMARY KEY (order_id) NOT ENFORCED
+) WITH (
+    'sequence-group.orders.sequence-by' = 'order_ts',
+    'sequence-group.orders.columns' = 'order_status',
+    'sequence-group.orders.remove-record-on-delete' = 'true',
+    'sequence-group.payment.sequence-by' = 'pay_time',
+    'sequence-group.payment.columns' = 'pay_status'
+);
+```
+
+</TabItem>
+<TabItem value="java-client" label="Java API">
+
+```java
+Schema schema = Schema.newBuilder()
+        .column("order_id", DataTypes.BIGINT())
+        .column("order_status", DataTypes.STRING())
+        .column("order_ts", DataTypes.BIGINT())
+        .column("pay_status", DataTypes.STRING())
+        .column("pay_time", DataTypes.BIGINT())
+        .primaryKey("order_id")
+        .sequenceGroup(Schema.SequenceGroup.builder("orders")
+                .sequenceBy("order_ts")
+                .columns("order_status")
+                .removeRecordOnDelete(true)
+                .build())
+        .sequenceGroup(Schema.SequenceGroup.builder("payment")
+                .sequenceBy("pay_time").columns("pay_status").build())
+        .build();
+```
+
+</TabItem>
+</Tabs>
+
+### Correcting Values with Flink SQL
+
+Flink rejects an `UPDATE` during planning if its `SET` clause assigns any sequence or protected column.
+The entire statement fails, even if it also assigns ungrouped columns. You can still update ungrouped
+non-key columns and refer to grouped columns in `WHERE`.
+
+To correct a group, use a partial-column `INSERT INTO` with the primary key and **all** columns in that
+group. Supply an equal or newer sequence. If the stored sequence is `NULL`, supply a non-null value.
+To correct the payment status in the [original example](#defining-a-sequence-group) without changing the
+shipping details, reuse `pay_time = 200`.
+
+```sql
+INSERT INTO orders (order_id, pay_status, pay_time) VALUES (1, 'paid', 200);
+```
+
+To lower an erroneously high sequence, you must first remove the stored sequence. By default, `DELETE`
+retains it. If the table allows deletes and a group that accepts the delete was defined with
+`'sequence-group.<name>.remove-record-on-delete' = 'true'`, the delete removes the
+entire row. Save the full row before deleting it, then reinsert all columns with the corrected sequence.
+Coordinate with other writers because the delete and insert are separate operations.
+
+### Limitations
+
+Only the [Default Merge Engine](../merge-engines/default.md) supports sequence groups, for both full-row and
+partial-column writes. Fluss rejects sequence groups on Log Tables and on Primary Key Tables that use
+`first_row`, `versioned`, or `aggregation`.
+
+In the Java API, Fluss rejects raw `sequence-group.<name>.*`
+custom properties. Sequence groups cannot be added, changed, or removed with `ALTER TABLE SET` or
+`ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. A partial update
+must target all sequence and protected columns of each group or none of them.
+
+Fluss ignores a delete for a missing key and stores neither a tombstone nor a sequence value.
+A later out-of-order write with an older sequence can therefore insert the row.
+
+When `table.datalake.enabled` is `true`, Fluss applies sequence groups on the write path before
+emitting the changelog. The lake table receives the merged results without a separate sequence group
+configuration. `ENABLE FLUSS ON LAKE TABLE` does not yet support adopting existing Paimon tables
+configured with `sequence-group`.
+
+Flink SQL uses comma-separated lists for sequence and protected columns. The Flink catalog cannot
+load a table if any of these column names contain commas or have leading or trailing whitespace.
+
+A table is rejected at creation when:
+
+- a sequence group name is invalid, or the Java API declares the same group name twice within the table
+  (in Flink SQL, repeating a `WITH` option key for the same group silently overwrites its earlier value);
+- a sequence or protected column doesn't exist in the schema;
+- a sequence column isn't a comparable scalar. Supported types are `BOOLEAN`,
+  `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `CHAR`, `STRING`, `BINARY`, `BYTES`,
+  `DATE`, `TIME`, `TIMESTAMP`, and `TIMESTAMP_LTZ`. `ARRAY`, `MAP`, `ROW`, and `VARIANT` are not supported;
+- a primary key or auto-increment column is used as a sequence or protected column;
+- a sequence column is also a protected column;
+- all sequence columns in a group are nullable, but a protected column in that group is `NOT NULL`;
+- a column is listed more than once within a group or belongs to multiple groups;
+- a protected column is `NOT NULL` when `table.delete.behavior` is `allow` (the default) and
+  `remove-record-on-delete` is not enabled.
+
+### Upgrade and Compatibility
+
+:::warning
+
+Upgrade all TabletServers and the CoordinatorServer before declaring sequence groups. Older servers
+must not serve tables with sequence groups, including after a rollback.
+
+Newer clients reject creating tables with sequence groups against an older CoordinatorServer rather than
+silently dropping group metadata. All sequence groups require `CREATE_TABLE` v2. Conditional deletes reuse
+the per-record mutation types in `PUT_KV` v4 but require upgraded TabletServers. Older v4 TabletServers
+reject conditional deletes with `InvalidKvMutationException`. Upgrade writers as well: older clients
+send unconditional deletes without sequence values.
+Tables without sequence groups are unaffected.
+
+:::
 
 ## Merge Engines
 
@@ -323,6 +597,11 @@ The result may look like this:
 
 By combining auto-increment columns with the `lookup.insert-if-not-exists` option in Flink Lookup Join, you can automatically build dictionary tables during stream processing — when a lookup key is not found, Fluss inserts a new row and assigns an auto-incremented ID automatically. This is especially useful for mapping high-cardinality string identifiers to compact integer IDs for efficient aggregation. For details and examples, see [Lookup Join - Insert If Not Exists](engine-flink/lookups.md#insert-if-not-exists).
 
+
+## Secondary Indexes
+
+Declare a [secondary index](../secondary-indexes.md) when creating a primary key table to look up
+rows by other columns across buckets and partitions.
 
 ## Data Queries
 

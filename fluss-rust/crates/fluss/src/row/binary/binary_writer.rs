@@ -142,6 +142,7 @@ pub enum InnerValueWriter {
     Array,
     Map,
     Row(NestedRowWriter),
+    Variant,
 }
 
 #[derive(Debug)]
@@ -186,6 +187,7 @@ impl InnerValueWriter {
             DataType::Boolean(_) => Ok(InnerValueWriter::Boolean),
             DataType::Binary(_) => Ok(InnerValueWriter::Binary),
             DataType::Bytes(_) => Ok(InnerValueWriter::Bytes),
+            DataType::Variant(_) => Ok(InnerValueWriter::Variant),
             DataType::TinyInt(_) => Ok(InnerValueWriter::TinyInt),
             DataType::SmallInt(_) => Ok(InnerValueWriter::SmallInt),
             DataType::Int(_) => Ok(InnerValueWriter::Int),
@@ -239,6 +241,7 @@ impl InnerValueWriter {
             (InnerValueWriter::Bytes, Datum::Blob(v)) => {
                 writer.write_bytes(v.as_ref());
             }
+            (InnerValueWriter::Variant, Datum::Variant(v)) => writer.write_bytes(&v.to_bytes()?),
             (InnerValueWriter::TinyInt, Datum::Int8(v)) => {
                 writer.write_byte(*v as u8);
             }

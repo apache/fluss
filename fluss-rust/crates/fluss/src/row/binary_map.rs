@@ -434,6 +434,9 @@ impl FlussMapWriter {
             (DataType::String(_), Datum::String(v)) => writer.write_string(pos, v),
             (DataType::Binary(_), Datum::Blob(v)) => writer.write_binary_bytes(pos, v),
             (DataType::Bytes(_), Datum::Blob(v)) => writer.write_binary_bytes(pos, v),
+            (DataType::Variant(_), Datum::Variant(v)) => {
+                writer.write_binary_bytes(pos, &v.to_bytes()?)
+            }
             (DataType::Decimal(d), Datum::Decimal(v)) => {
                 writer.write_decimal(pos, v, d.precision())
             }

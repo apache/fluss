@@ -30,6 +30,7 @@ import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StorageBackpressureException;
+import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -43,6 +44,8 @@ import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,7 +60,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeProduceLogRequest;
@@ -77,6 +82,14 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  */
 public class Sender implements Runnable {
     private static final Logger LOG = LoggerFactory.getLogger(Sender.class);
+
+    /** Minimum time between two coordinator checks of the bucket layout of one table. */
+    private static final long BUCKET_LAYOUT_CHECK_INTERVAL_MS = 1000L;
+
+    /** Time after which an unanswered bucket layout check is replaced, as RPCs have no timeout. */
+    private static final long BUCKET_LAYOUT_CHECK_TIMEOUT_MS = 30_000L;
+
+    private static final long NO_RECOVERY_DEADLINE = -1L;
 
     /** the record accumulator that batches records. */
     private final RecordAccumulator accumulator;
@@ -116,10 +129,21 @@ public class Sender implements Runnable {
     // TODO if we introduce client metadata cache, these parameters need to remove.
     private final MetadataUpdater metadataUpdater;
 
+    /** Table or partition -> its last bucket layout check. Sender thread only. */
+    private final Map<PhysicalTablePath, BucketLayoutCheck> bucketLayoutChecks = new HashMap<>();
+
     /** all the state related to writer, in particular the writer id and batch sequence numbers. */
     private final IdempotenceManager idempotenceManager;
 
     private final WriterMetricGroup writerMetricGroup;
+
+    private final Clock clock;
+
+    /**
+     * The time by which in-flight writes must complete before the writer ID can be recovered, or
+     * {@link #NO_RECOVERY_DEADLINE} if no recovery is waiting. Only accessed by the sender thread.
+     */
+    private long recoveryDeadlineMs = NO_RECOVERY_DEADLINE;
 
     public Sender(
             RecordAccumulator accumulator,
@@ -129,7 +153,8 @@ public class Sender implements Runnable {
             int retries,
             MetadataUpdater metadataUpdater,
             IdempotenceManager idempotenceManager,
-            WriterMetricGroup writerMetricGroup) {
+            WriterMetricGroup writerMetricGroup,
+            Clock clock) {
         this.accumulator = accumulator;
         this.maxRequestSize = maxRequestSize;
         this.maxRequestTimeoutMs = maxRequestTimeoutMs;
@@ -143,6 +168,7 @@ public class Sender implements Runnable {
 
         this.idempotenceManager = idempotenceManager;
         this.writerMetricGroup = writerMetricGroup;
+        this.clock = clock;
 
         // TODO add retry logic while send failed. See FLUSS-56364375
     }
@@ -218,13 +244,27 @@ public class Sender implements Runnable {
             Set<PhysicalTablePath> targetTables = accumulator.getPhysicalTablePathsInBatches();
             // TODO: only request to init writer_id when we have valid target tables
             try {
-                idempotenceManager.maybeWaitForWriterId(targetTables);
+                if (idempotenceManager.isRecoveringWriterId()) {
+                    if (hasOutstandingWriteAttempts()) {
+                        awaitInFlightWritesBeforeRecovery();
+                        return;
+                    }
+                    idempotenceManager.recoverWriterId(targetTables);
+                    recoveryDeadlineMs = NO_RECOVERY_DEADLINE;
+                } else {
+                    idempotenceManager.maybeWaitForWriterId(targetTables);
+                }
             } catch (Throwable t) {
                 if (t instanceof Error) {
                     throw (Error) t;
                 }
                 // TODO: If 'only request to init writer_id when we have valid target tables' have
                 // been down, this if check can be removed.
+                if (idempotenceManager.isRecoveringWriterId()) {
+                    recordFatalError(t);
+                    maybeAbortBatches(t);
+                    return;
+                }
                 if (!targetTables.isEmpty()) {
                     maybeAbortBatches(t);
                 } else {
@@ -233,8 +273,9 @@ public class Sender implements Runnable {
             }
         }
 
-        // do send.
-        sendWriteData();
+        if (!forceClose) {
+            sendWriteData();
+        }
     }
 
     public boolean isRunning() {
@@ -244,6 +285,43 @@ public class Sender implements Runnable {
     @Nullable
     Throwable getFatalError() {
         return fatalError.get();
+    }
+
+    private boolean hasOutstandingWriteAttempts() {
+        synchronized (inFlightBatchesLock) {
+            return !inFlightBatches.isEmpty();
+        }
+    }
+
+    /**
+     * Waits for in-flight writes before switching writer IDs, bounded by a single deadline for the
+     * whole recovery attempt rather than a fresh timeout per sender iteration.
+     *
+     * <p>Recovery stops draining, so the outstanding RPCs were all sent around the time recovery
+     * started and should complete within the request timeout. A response that cannot be matched to
+     * its batch would otherwise keep that batch in flight forever and stall every bucket. When the
+     * deadline expires, the writer and all pending writes fail without switching writer IDs: an
+     * unresolved request could still be applied after writes sent under a new writer ID.
+     */
+    private void awaitInFlightWritesBeforeRecovery() throws InterruptedException {
+        long nowMs = clock.milliseconds();
+        if (recoveryDeadlineMs == NO_RECOVERY_DEADLINE) {
+            recoveryDeadlineMs = nowMs + maxRequestTimeoutMs;
+        }
+        long remainingMs = recoveryDeadlineMs - nowMs;
+        if (remainingMs > 0) {
+            awaitNextReadyCheck(remainingMs);
+            return;
+        }
+        TimeoutException timeout =
+                new TimeoutException(
+                        String.format(
+                                "Timed out after %d ms waiting for in-flight writes to complete "
+                                        + "before recovering the writer ID.",
+                                maxRequestTimeoutMs),
+                        idempotenceManager.recoveryCause());
+        recordFatalError(timeout);
+        maybeAbortBatches(timeout);
     }
 
     private void addToInflightBatches(Map<Integer, List<ReadyWriteBatch>> batches) {
@@ -279,6 +357,7 @@ public class Sender implements Runnable {
                     "Client update metadata due to unknown leader tables from the batched records: {}",
                     readyCheckResult.unknownLeaderTables);
         }
+        checkBucketLayouts(clusterSnapshot, readyCheckResult.bucketLayoutCheckTables);
 
         Set<Integer> readyNodes = readyCheckResult.readyNodes;
         if (readyNodes.isEmpty()) {
@@ -307,7 +386,7 @@ public class Sender implements Runnable {
     }
 
     private void completeBatch(ReadyWriteBatch readyWriteBatch) {
-        if (fatalError.get() != null) {
+        if (fatalError.get() != null || readyWriteBatch.writeBatch().isDone()) {
             return;
         }
         if (idempotenceManager.idempotenceEnabled()) {
@@ -321,7 +400,7 @@ public class Sender implements Runnable {
     /** Complete batch with bucket and log end offset info (for KV batches). */
     private void completeBatch(
             ReadyWriteBatch readyWriteBatch, TableBucket bucket, long logEndOffset) {
-        if (fatalError.get() != null) {
+        if (fatalError.get() != null || readyWriteBatch.writeBatch().isDone()) {
             return;
         }
         if (idempotenceManager.idempotenceEnabled()) {
@@ -335,7 +414,7 @@ public class Sender implements Runnable {
     private void failBatch(
             ReadyWriteBatch batch, Exception exception, boolean adjustBatchSequences) {
         if (batch.writeBatch().completeExceptionally(exception)) {
-            if (idempotenceManager.idempotenceEnabled()) {
+            if (idempotenceManager.idempotenceEnabled() && fatalError.get() == null) {
                 try {
                     // This call can throw an exception in the rare case that there's an invalid
                     // state
@@ -415,6 +494,9 @@ public class Sender implements Runnable {
                 batches.remove(batch);
                 if (batches.isEmpty()) {
                     inFlightBatches.remove(batch.tableBucket());
+                    if (inFlightBatches.isEmpty() && idempotenceManager.isRecoveringWriterId()) {
+                        wakeup();
+                    }
                 }
             }
         }
@@ -475,7 +557,8 @@ public class Sender implements Runnable {
             handleWriteRequestException(
                     new LeaderNotAvailableException(
                             "Server " + destination + " is not found in metadata cache."),
-                    batches);
+                    batches,
+                    FailedAttempt.notSent());
         } else {
             writeBatchByTable.forEach(
                     (tableId, writeBatches) ->
@@ -634,9 +717,11 @@ public class Sender implements Runnable {
                                             ? logRespForBucket.getOriginalPartitionName()
                                             : null));
             if (logRespForBucket.hasErrorCode()) {
+                ApiError error = ApiError.fromErrorMessage(logRespForBucket);
                 handleWriteBatchException(
                         writeBatch,
-                        ApiError.fromErrorMessage(logRespForBucket),
+                        error,
+                        FailedAttempt.bucketError(error.error()),
                         invalidMetadataTablesSet,
                         batchesToRetry);
             } else {
@@ -676,9 +761,11 @@ public class Sender implements Runnable {
                 continue;
             }
             if (respForBucket.hasErrorCode()) {
+                ApiError error = ApiError.fromErrorMessage(respForBucket);
                 handleWriteBatchException(
                         writeBatch,
-                        ApiError.fromErrorMessage(respForBucket),
+                        error,
+                        FailedAttempt.bucketError(error.error()),
                         invalidMetadataTablesSet,
                         batchesToRetry);
             } else {
@@ -698,6 +785,14 @@ public class Sender implements Runnable {
     }
 
     private void handleWriteRequestException(Throwable t, List<ReadyWriteBatch> writeBatches) {
+        handleWriteRequestException(
+                t,
+                writeBatches,
+                FailedAttempt.requestError(ApiError.fromThrowable(t).error(), writeBatches));
+    }
+
+    private void handleWriteRequestException(
+            Throwable t, List<ReadyWriteBatch> writeBatches, FailedAttempt attempt) {
         Throwable cause = Errors.maybeUnwrapException(t);
         if (cause instanceof Error) {
             recordFatalError(cause);
@@ -711,7 +806,8 @@ public class Sender implements Runnable {
         Set<PhysicalTablePath> invalidMetadataTablesSet = new HashSet<>();
         List<ReadyWriteBatch> batchesToRetry = new ArrayList<>();
         for (ReadyWriteBatch batch : writeBatches) {
-            handleWriteBatchException(batch, error, invalidMetadataTablesSet, batchesToRetry);
+            handleWriteBatchException(
+                    batch, error, attempt, invalidMetadataTablesSet, batchesToRetry);
         }
 
         invalidateMetadataAndRetry(invalidMetadataTablesSet, batchesToRetry);
@@ -746,9 +842,14 @@ public class Sender implements Runnable {
     private void handleWriteBatchException(
             ReadyWriteBatch readyWriteBatch,
             ApiError error,
+            FailedAttempt attempt,
             Set<PhysicalTablePath> invalidMetadataTables,
             List<ReadyWriteBatch> batchesToRetry) {
         WriteBatch writeBatch = readyWriteBatch.writeBatch();
+        if (writeBatch.isDone() || fatalError.get() != null) {
+            return;
+        }
+        boolean outOfOrder = error.error() == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION;
         // Historical queues use the original path as their accumulator key, so capture the actual
         // RPC target before any retry handling.
         PhysicalTablePath writeTargetPath = writeBatch.writeTargetPath();
@@ -773,19 +874,20 @@ public class Sender implements Runnable {
             // sequence has advanced beyond the sequence of the current batch.
             // The only thing we can do is to return success to the user.
             completeBatch(readyWriteBatch);
-        } else if (error.error() == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION
+        } else if (outOfOrder
                 && idempotenceManager.idempotenceEnabled()
-                && idempotenceManager.isAlreadyCommitted(
-                        writeBatch, readyWriteBatch.tableBucket())) {
-            // The batch received OUT_OF_ORDER_SEQUENCE_EXCEPTION but its sequence is already
-            // <= lastAckedBatchSequence, which means it was successfully written on the server
-            // but the response was lost. Complete it as success to avoid infinite retry loop.
+                && idempotenceManager.hasCoveringAck(writeBatch, readyWriteBatch.tableBucket())) {
+            // After expiry, the leader can ACK a later batch even if this one was never appended.
+            if (idempotenceManager.recoveryEnabled()) {
+                recordFatalError(error.exception());
+                failBatch(readyWriteBatch, error.exception(), false);
+                return;
+            }
             LOG.warn(
-                    "Batch for table-bucket {} with sequence {} received "
-                            + "OUT_OF_ORDER_SEQUENCE_EXCEPTION but has already been committed "
-                            + "(lastAckedBatchSequence={}). Treating as success due to lost response.",
+                    "Batch for table-bucket {} with sequence {} received {} after a covering ACK (lastAckedBatchSequence={}).",
                     readyWriteBatch.tableBucket(),
                     writeBatch.batchSequence(),
+                    error.error(),
                     idempotenceManager.lastAckedBatchSequence(readyWriteBatch.tableBucket()));
             completeBatch(readyWriteBatch);
         } else if (canRetry(readyWriteBatch, error.error())) {
@@ -817,6 +919,10 @@ public class Sender implements Runnable {
                         "Retrying batch to table-bucket {}, Batch sequence : {}",
                         readyWriteBatch.tableBucket(),
                         writeBatch.batchSequence());
+                if (idempotenceManager.recoveryEnabled() && attempt.mayHaveBeenAppended) {
+                    idempotenceManager.recordUncertainAttempt(
+                            writeBatch, attempt.requestMayStillArrive);
+                }
                 prepareWriteRetry(readyWriteBatch, error);
                 batchesToRetry.add(readyWriteBatch);
             } else {
@@ -828,14 +934,31 @@ public class Sender implements Runnable {
                                         writeBatch.writerId(), idempotenceManager.writerId()));
                 failBatch(readyWriteBatch, exception, false);
             }
+        } else if (attempt.sequenceRejected
+                && writeBatch.attempts() < retries
+                && idempotenceManager.requestWriterIdRecovery(readyWriteBatch, error.exception())) {
+            batchesToRetry.add(readyWriteBatch);
         } else {
             LOG.warn(
                     "Get error write response on table bucket {}, fail. Error: {}",
                     readyWriteBatch.tableBucket(),
                     error.formatErrMsg());
-            // tell the user the result of their request. We only adjust batch sequence if the
-            // batch didn't exhaust its retries -- if it did, we don't know whether the batch
-            // sequence was accepted or not, and thus it is not safe to reassign the sequence.
+            if (attempt.rejectedWithoutAppend()
+                    && idempotenceManager.recoveryEnabled()
+                    && idempotenceManager.tryReclaimRejectedSequence(readyWriteBatch)) {
+                if (writeBatch.completeExceptionally(error.exception())) {
+                    maybeRemoveAndDeallocateBatch(readyWriteBatch);
+                }
+                return;
+            }
+            if (idempotenceManager.recoveryEnabled()
+                    && (attempt.requestMayStillArrive
+                            || writeBatch.hasUncertainDelivery()
+                            || error.exception() instanceof RetriableException
+                            || attempt.sequenceRejected)) {
+                // Recovery on another bucket could otherwise overtake this write.
+                recordFatalError(error.exception());
+            }
             failBatch(readyWriteBatch, error.exception(), writeBatch.attempts() < this.retries);
         }
     }
@@ -860,6 +983,70 @@ public class Sender implements Runnable {
                     retryBackoffMs,
                     retries - batch.writeBatch().attempts(),
                     error.formatErrMsg());
+        }
+    }
+
+    /**
+     * Checks with the coordinator the bucket layout of the tables or partitions whose queued
+     * batches target buckets missing from the cached layout. Fails the batches routed with an
+     * outdated bucket count only if the coordinator confirms that the buckets do not exist, and
+     * keeps waiting for their leaders otherwise. The sender does not wait for the coordinator, so
+     * other tables keep being sent to while a check is pending.
+     */
+    private void checkBucketLayouts(Cluster cluster, Set<PhysicalTablePath> targetPaths) {
+        bucketLayoutChecks.keySet().retainAll(targetPaths);
+        long now = System.currentTimeMillis();
+        for (PhysicalTablePath targetPath : targetPaths) {
+            BucketLayoutCheck check = bucketLayoutChecks.get(targetPath);
+            if (check == null || check.canBeReplaced(now)) {
+                Long tableId = cluster.getTableId(targetPath.getTablePath()).orElse(null);
+                Long partitionId =
+                        targetPath.getPartitionName() == null
+                                ? null
+                                : cluster.getPartitionId(targetPath).orElse(null);
+                if (tableId == null
+                        || (targetPath.getPartitionName() != null && partitionId == null)) {
+                    continue;
+                }
+                CompletableFuture<OptionalInt> bucketCount;
+                try {
+                    bucketCount =
+                            metadataUpdater.getBucketCountFromCoordinator(
+                                    targetPath, tableId, partitionId);
+                } catch (Exception e) {
+                    bucketCount = FutureUtils.completedExceptionally(e);
+                }
+                check = new BucketLayoutCheck(tableId, now, bucketCount);
+                bucketLayoutChecks.put(targetPath, check);
+            }
+            if (!check.handled && check.bucketCount.isDone()) {
+                check.handled = true;
+                handleBucketLayoutCheck(targetPath, check);
+            }
+        }
+    }
+
+    private void handleBucketLayoutCheck(PhysicalTablePath targetPath, BucketLayoutCheck check) {
+        try {
+            OptionalInt bucketCount = check.bucketCount.join();
+            if (bucketCount.isPresent()
+                    && accumulator.abortBatchesBeyondBucketCount(
+                            targetPath, check.tableId, bucketCount.getAsInt())) {
+                return;
+            }
+            // The buckets exist, or the cached table or partition is outdated: refresh the
+            // cached layout so that the leaders can be found.
+            metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(targetPath));
+        } catch (Exception e) {
+            Throwable cause = ExceptionUtils.stripCompletionException(e);
+            // This repeats every check interval while the coordinator is unavailable, so the
+            // stack trace is only logged at debug level.
+            LOG.warn(
+                    "Failed to check the bucket layout of {} with the coordinator, "
+                            + "checking again later: {}",
+                    targetPath,
+                    cause.toString());
+            LOG.debug("Failed to check the bucket layout of {}.", targetPath, cause);
         }
     }
 
@@ -896,6 +1083,9 @@ public class Sender implements Runnable {
      * old physical target can race with resetting its queued batches to the historical target.
      */
     private void handleMissingPartition(PhysicalTablePath targetPath, Throwable cause) {
+        if (idempotenceManager.isRecoveringWriterId()) {
+            return;
+        }
         if (HISTORICAL_PARTITION_VALUE.equals(targetPath.getPartitionName())) {
             abortBatches(
                     targetPath,
@@ -1072,6 +1262,91 @@ public class Sender implements Runnable {
         accumulator.destroyResources();
     }
 
+    /**
+     * What a failed write attempt may have done on the server. The factory methods hold all
+     * delivery rules for failed attempts.
+     *
+     * <p>Two questions are kept separate: whether this attempt could have appended the batch, and
+     * whether its RPC can still reach the server. They differ for a multi-batch historical log
+     * request rejected at the disk lock: the RPC has completed, but the server checks the lock per
+     * batch, so earlier batches may already be appended. Such a batch is uncertain, yet writer ID
+     * recovery stays possible once its retries are acknowledged, because no copy of the original
+     * request can arrive later.
+     */
+    private static final class FailedAttempt {
+        private static final FailedAttempt REJECTED_BEFORE_APPEND =
+                new FailedAttempt(false, false, false);
+        private static final FailedAttempt SEQUENCE_REJECTED =
+                new FailedAttempt(false, false, true);
+        private static final FailedAttempt MAY_HAVE_BEEN_APPENDED =
+                new FailedAttempt(true, false, false);
+        private static final FailedAttempt OUTCOME_UNKNOWN = new FailedAttempt(true, true, false);
+
+        /** Whether the server may have appended the batch during this attempt. */
+        private final boolean mayHaveBeenAppended;
+
+        /** Whether this attempt's RPC may still reach the server after its failure is handled. */
+        private final boolean requestMayStillArrive;
+
+        /** Whether the server rejected the batch because of its sequence. */
+        private final boolean sequenceRejected;
+
+        private FailedAttempt(
+                boolean mayHaveBeenAppended,
+                boolean requestMayStillArrive,
+                boolean sequenceRejected) {
+            this.mayHaveBeenAppended = mayHaveBeenAppended;
+            this.requestMayStillArrive = requestMayStillArrive;
+            this.sequenceRejected = sequenceRejected;
+        }
+
+        /** The request was never handed to a server. */
+        static FailedAttempt notSent() {
+            return REJECTED_BEFORE_APPEND;
+        }
+
+        /** The RPC completed and the server reported {@code error} for this bucket. */
+        static FailedAttempt bucketError(Errors error) {
+            if (error == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION) {
+                return SEQUENCE_REJECTED;
+            }
+            return isRejectedBeforeAppend(error) ? REJECTED_BEFORE_APPEND : MAY_HAVE_BEEN_APPENDED;
+        }
+
+        /**
+         * The whole RPC failed with {@code error}, either with a request-level server error or
+         * without any response, e.g. after a timeout or disconnect.
+         */
+        static FailedAttempt requestError(Errors error, List<ReadyWriteBatch> requestBatches) {
+            if (error == Errors.DISK_WRITE_LOCKED && checksDiskLockPerBatch(requestBatches)) {
+                return MAY_HAVE_BEEN_APPENDED;
+            }
+            if (isRejectedBeforeAppend(error)) {
+                return REJECTED_BEFORE_APPEND;
+            }
+            // Without a bucket result the client cannot tell whether the request reached the
+            // server, and a transport failure does not stop it from arriving later.
+            return OUTCOME_UNKNOWN;
+        }
+
+        /** Whether every batch of this attempt was rejected before it could be appended. */
+        boolean rejectedWithoutAppend() {
+            return !mayHaveBeenAppended && !sequenceRejected;
+        }
+
+        /** Errors the server only returns before appending any batch of the request. */
+        private static boolean isRejectedBeforeAppend(Errors error) {
+            return error == Errors.DISK_WRITE_LOCKED
+                    || error == Errors.HISTORICAL_PARTITION_THROTTLED;
+        }
+
+        /** Historical log appends check the disk lock per batch, after appending earlier ones. */
+        private static boolean checksDiskLockPerBatch(List<ReadyWriteBatch> requestBatches) {
+            WriteBatch first = requestBatches.get(0).writeBatch();
+            return requestBatches.size() > 1 && first.isLogBatch() && first.isHistoricalPartition();
+        }
+    }
+
     private static final class WriteBatchKey {
         private final TableBucket tableBucket;
 
@@ -1100,6 +1375,30 @@ public class Sender implements Runnable {
         @Override
         public int hashCode() {
             return Objects.hash(tableBucket, originalPartitionName);
+        }
+    }
+
+    /** A coordinator check of the bucket layout of one table or partition. */
+    private static final class BucketLayoutCheck {
+        private final long tableId;
+        private final long startMs;
+        private final CompletableFuture<OptionalInt> bucketCount;
+        private boolean handled;
+
+        private BucketLayoutCheck(
+                long tableId, long startMs, CompletableFuture<OptionalInt> bucketCount) {
+            this.tableId = tableId;
+            this.startMs = startMs;
+            this.bucketCount = bucketCount;
+        }
+
+        /** A new check may start an interval after this handled one started, or once it is lost. */
+        private boolean canBeReplaced(long now) {
+            long elapsedMs = now - startMs;
+            if (handled) {
+                return elapsedMs >= BUCKET_LAYOUT_CHECK_INTERVAL_MS;
+            }
+            return !bucketCount.isDone() && elapsedMs >= BUCKET_LAYOUT_CHECK_TIMEOUT_MS;
         }
     }
 }

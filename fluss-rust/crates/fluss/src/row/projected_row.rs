@@ -24,7 +24,7 @@ use crate::error::Result;
 use crate::metadata::UNEXIST_MAPPING;
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
 use crate::row::view::{ArrayView, MapView, RowView};
-use crate::row::{DataGetters, Decimal, InternalRow};
+use crate::row::{DataGetters, Decimal, InternalRow, Variant};
 use std::sync::Arc;
 
 pub(crate) struct ProjectedRow<R> {
@@ -146,6 +146,9 @@ impl<R: InternalRow> DataGetters for ProjectedRow<R> {
     }
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         project!(self, get_bytes, pos)
+    }
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        project!(self, get_variant, pos)
     }
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {
         project!(self, get_array, pos)

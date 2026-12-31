@@ -62,15 +62,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# Debug info makes the Rust caches much larger.
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 defaults:
   run:
     working-directory: fluss-rust
 
-# PRs run on arm64, whose queue stays short at peak hours. Pushes to main run
-# on x86, so a merge that breaks only x86 still shows up there.
+# Runs on arm64, whose queue stays short at peak hours.
 jobs:
   check-license-and-formatting:
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
 
@@ -112,9 +115,10 @@ jobs:
           done
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all -- --check

@@ -160,8 +160,9 @@ class KvSnapshotConcurrencyTest {
                             })
                     .get(10, SECONDS);
             assertThat(fixture.tablet.getFlushedLogOffset()).isEqualTo(2);
-            assertThat(fixture.tablet.getRowCount()).isEqualTo(2);
-            assertThat(fixture.state().getAutoIncIDRanges()).isNotEqualTo(capturedRanges);
+            TabletState current = fixture.state();
+            assertThat(current.getRowCount()).isEqualTo(2L);
+            assertThat(current.getAutoIncIDRanges()).isNotEqualTo(capturedRanges);
         } finally {
             fixture.remoteFs.release.countDown();
         }
@@ -237,6 +238,7 @@ class KvSnapshotConcurrencyTest {
                             schemaGetter,
                             tableConf.getChangelogImage(),
                             KvManager.getDefaultRateLimiter(),
+                            null,
                             new AutoIncrementManager(
                                     schemaGetter,
                                     tablePath.getTablePath(),
@@ -260,8 +262,14 @@ class KvSnapshotConcurrencyTest {
             target =
                     new KvTabletSnapshotTarget(
                             log.getTableBucket(),
-                            (snapshot, coordinatorEpoch, leaderEpoch) ->
-                                    committed.complete(snapshot),
+                            (snapshot,
+                                    coordinatorEpoch,
+                                    leaderEpoch,
+                                    recoverySnapshotId,
+                                    syncOffset) -> {
+                                committed.complete(snapshot);
+                                return snapshot.getLogOffset();
+                            },
                             null,
                             incremental,
                             remotePath,
@@ -270,8 +278,9 @@ class KvSnapshotConcurrencyTest {
                             cancelRegistry,
                             new TestingSequenceIDCounter(new AtomicLong(1)),
                             tablet::getTabletState,
-                            ignored -> {},
-                            () -> 1,
+                            (offset, retainOffset) -> {},
+                            () -> -1L,
+                            1,
                             () -> 1,
                             0,
                             0);
@@ -289,6 +298,7 @@ class KvSnapshotConcurrencyTest {
 
         private void flush() throws Exception {
             flushAndWait(tablet, log.localLogEndOffset());
+            tablet.maybeAdvanceHighWatermark(log.getLocalEndOffsetMetadata());
         }
 
         private void putAndFlush(int id) throws Exception {

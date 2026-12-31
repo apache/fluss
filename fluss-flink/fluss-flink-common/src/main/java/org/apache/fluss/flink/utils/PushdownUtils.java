@@ -92,7 +92,7 @@ import static org.apache.fluss.utils.ExceptionUtils.findThrowable;
 public class PushdownUtils {
     private static final Logger LOG = LoggerFactory.getLogger(PushdownUtils.class);
 
-    private static final int MAX_LIMIT_PUSHDOWN = 2048;
+    public static final int MAX_LIMIT_PUSHDOWN = 2048;
 
     /** Extract field equality information from expressions. */
     public static List<FieldEqual> extractFieldEquals(
@@ -275,7 +275,8 @@ public class PushdownUtils {
             Configuration flussConfig,
             RowType sourceOutputType,
             int[] primaryKeyIndexes,
-            @Nullable int[] projectedFields) {
+            @Nullable int[] projectedFields,
+            boolean historicalPartitionFallbackEnabled) {
         LookupNormalizer lookupNormalizer =
                 createPrimaryKeyLookupNormalizer(primaryKeyIndexes, sourceOutputType);
         LookupFunction lookupFunction =
@@ -285,7 +286,8 @@ public class PushdownUtils {
                         sourceOutputType,
                         lookupNormalizer,
                         projectedFields,
-                        false);
+                        false,
+                        historicalPartitionFallbackEnabled);
         try {
             // it's fine to pass null here, as we don't use it in it
             lookupFunction.open(null);

@@ -20,6 +20,7 @@ package org.apache.fluss.client.utils;
 import org.apache.fluss.client.admin.ClusterDescription;
 import org.apache.fluss.client.admin.ClusterHealth;
 import org.apache.fluss.client.admin.ClusterHealthStatus;
+import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.admin.TabletServerDescription;
@@ -27,6 +28,8 @@ import org.apache.fluss.client.lookup.LookupBatch;
 import org.apache.fluss.client.lookup.PrefixLookupBatch;
 import org.apache.fluss.client.metadata.AcquireKvSnapshotLeaseResult;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
+import org.apache.fluss.client.metadata.BulkLoadHandle;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
@@ -44,6 +47,7 @@ import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.FsPathAndFileName;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
@@ -56,17 +60,28 @@ import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseResponse;
 import org.apache.fluss.rpc.messages.AlterDatabaseRequest;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.CreatePartitionRequest;
+import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
+import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
+import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.DropPartitionRequest;
+import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
+import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
+import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataResponse;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
@@ -85,13 +100,28 @@ import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PbAlterConfig;
 import org.apache.fluss.rpc.messages.PbBucketInfo;
 import org.apache.fluss.rpc.messages.PbBucketOffset;
+import org.apache.fluss.rpc.messages.PbBulkLoadHandle;
+import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsRequestBucket;
+import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsRequestTable;
+import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
+import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbDatabaseSummary;
+import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsRequestBucket;
+import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsRequestTable;
+import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsResponseBucket;
+import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsResponseTable;
+import org.apache.fluss.rpc.messages.PbDeletedGroup;
 import org.apache.fluss.rpc.messages.PbDescribeConfig;
 import org.apache.fluss.rpc.messages.PbDropColumn;
+import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
+import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
+import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
+import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForTable;
+import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 import org.apache.fluss.rpc.messages.PbLakeSnapshotForBucket;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbModifyBucketCount;
@@ -109,6 +139,7 @@ import org.apache.fluss.rpc.messages.PbRemotePathAndLocalFile;
 import org.apache.fluss.rpc.messages.PbRenameColumn;
 import org.apache.fluss.rpc.messages.PbServerNode;
 import org.apache.fluss.rpc.messages.PbTableBucket;
+import org.apache.fluss.rpc.messages.PbTableInfo;
 import org.apache.fluss.rpc.messages.PbTableStatsReqForBucket;
 import org.apache.fluss.rpc.messages.PbTabletServerLoad;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
@@ -116,6 +147,8 @@ import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.RegisterProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseRequest;
+import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.utils.json.DataTypeJsonSerde;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
@@ -128,8 +161,10 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -148,6 +183,29 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 public class ClientRpcMessageUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(ClientRpcMessageUtils.class);
+
+    /** Converts a table's RPC metadata into its client representation. */
+    public static TableInfo toTableInfo(TablePath tablePath, PbTableInfo table) {
+        return TableInfo.of(
+                tablePath,
+                table.getTableId(),
+                table.getSchemaId(),
+                TableDescriptor.fromJsonBytes(table.getTableJson()),
+                table.hasRemoteDataDir() ? table.getRemoteDataDir() : null,
+                table.getCreatedTime(),
+                table.getModifiedTime(),
+                table.hasBucketCountEpoch() ? table.getBucketCountEpoch() : 0L);
+    }
+
+    /** Converts the coordinator's transaction identifier to a client handle. */
+    public static BulkLoadHandle toBulkLoadHandle(PbBulkLoadHandle handle) {
+        return new BulkLoadHandle(handle.getTableId(), handle.getBulkLoadId());
+    }
+
+    /** Fills a request's transaction identifier from a client handle. */
+    public static void setBulkLoadHandle(PbBulkLoadHandle target, BulkLoadHandle handle) {
+        target.setTableId(handle.getTableId()).setBulkLoadId(handle.getBulkLoadId());
+    }
 
     public static ProduceLogRequest makeProduceLogRequest(
             long tableId, int acks, int maxRequestTimeoutMs, List<ReadyWriteBatch> readyBatches) {
@@ -271,8 +329,11 @@ public class ClientRpcMessageUtils {
     }
 
     public static PrefixLookupRequest makePrefixLookupRequest(
-            long tableId, Collection<PrefixLookupBatch> lookupBatches) {
+            long tableId, Collection<PrefixLookupBatch> lookupBatches, int maxCandidates) {
         PrefixLookupRequest request = new PrefixLookupRequest().setTableId(tableId);
+        if (maxCandidates > 0) {
+            request.setMaxCandidates(maxCandidates);
+        }
         lookupBatches.forEach(
                 (batch) -> {
                     TableBucket tb = batch.tableBucket();
@@ -302,11 +363,12 @@ public class ClientRpcMessageUtils {
             snapshotIds.put(bucketId, snapshotId);
             Long logOffset = pbKvSnapshot.hasLogOffset() ? pbKvSnapshot.getLogOffset() : null;
             logOffsets.put(bucketId, logOffset);
-            boolean bothNull = snapshotId == null && logOffset == null;
-            boolean bothNotNull = snapshotId != null && logOffset != null;
             checkState(
-                    bothNull || bothNotNull,
-                    "snapshotId and logOffset should be both null or not null");
+                    snapshotId == null ? logOffset == null || logOffset == 0L : logOffset != null,
+                    "Invalid snapshot ID %s and log offset %s for bucket %s",
+                    snapshotId,
+                    logOffset,
+                    bucketId);
         }
         return new KvSnapshots(tableId, partitionId, snapshotIds, logOffsets);
     }
@@ -314,6 +376,30 @@ public class ClientRpcMessageUtils {
     public static KvSnapshotMetadata toKvSnapshotMetadata(GetKvSnapshotMetadataResponse response) {
         return new KvSnapshotMetadata(
                 toFsPathAndFileName(response.getSnapshotFilesList()), response.getLogOffset());
+    }
+
+    /**
+     * Returns the deletion vectors of a bucket as its leader serves them in {@code response}.
+     *
+     * @throws IllegalStateException if the response names a data file twice
+     */
+    public static DeletionVectors toDeletionVectors(GetDeletionVectorsResponse response) {
+        Map<String, byte[]> lakeDeletionVectors = new LinkedHashMap<>();
+        for (PbLakeDvEntry entry : response.getLakeDvEntriesList()) {
+            if (lakeDeletionVectors.put(entry.getFilePath(), entry.getDeletedPositionsBitmap())
+                    != null) {
+                throw new IllegalStateException(
+                        String.format(
+                                "The deletion vectors response names data file %s twice.",
+                                entry.getFilePath()));
+            }
+        }
+        return new DeletionVectors(
+                response.getReadableSnapshotId(),
+                response.getLogStartOffset(),
+                response.getLogEndOffset(),
+                response.hasLogDvBitmap() ? response.getLogDvBitmap() : null,
+                lakeDeletionVectors);
     }
 
     public static LakeSnapshot toLakeTableSnapshotInfo(GetLakeSnapshotResponse response) {
@@ -671,7 +757,9 @@ public class ClientRpcMessageUtils {
                         response.getRebalanceId(),
                         totalRebalanceStatus,
                         progress,
-                        rebalanceProgress));
+                        rebalanceProgress,
+                        response.hasStartedAtMs() ? response.getStartedAtMs() : -1,
+                        response.hasCompletedAtMs() ? response.getCompletedAtMs() : -1));
     }
 
     private static RebalancePlanForBucket toRebalancePlanForBucket(
@@ -1027,6 +1115,20 @@ public class ClientRpcMessageUtils {
         return new ClusterDescription(coordinator, coordinatorStandbys, tabletServers, loads);
     }
 
+    /** Decodes the tablet server owning a consumer group from its discovery response. */
+    public static ServerNode toConsumerGroupOwner(FindConsumerGroupOwnerResponse response) {
+        if (response == null || !response.hasOwner()) {
+            throw new ConsumerGroupOwnerNotAvailableException(
+                    "FindConsumerGroupOwner response does not contain an owner");
+        }
+        PbServerNode owner = response.getOwner();
+        if (!owner.hasHost() || !owner.hasPort()) {
+            throw new ConsumerGroupOwnerNotAvailableException(
+                    "FindConsumerGroupOwner response contains an incomplete owner");
+        }
+        return toServerNode(owner, ServerType.TABLET_SERVER);
+    }
+
     private static ServerNode toServerNode(PbServerNode node, ServerType type) {
         return new ServerNode(
                 node.getNodeId(),
@@ -1034,7 +1136,8 @@ public class ClientRpcMessageUtils {
                 node.getPort(),
                 type,
                 node.hasRack() ? node.getRack() : null,
-                node.hasServerTag() ? toServerTag(node.getServerTag()) : null);
+                node.hasServerTag() ? toServerTag(node.getServerTag()) : null,
+                node.hasSoftwareVersion() ? node.getSoftwareVersion() : null);
     }
 
     @Nullable
@@ -1047,5 +1150,230 @@ public class ClientRpcMessageUtils {
                     value);
             return null;
         }
+    }
+
+    /**
+     * Makes a {@link CommitConsumerOffsetsRequest} for the given group and offsets.
+     *
+     * @param groupId the consumer group id
+     * @param offsets the offsets to commit
+     * @return the request
+     */
+    public static CommitConsumerOffsetsRequest makeCommitConsumerOffsetsRequest(
+            String groupId, Map<TableBucket, OffsetMetadata> offsets) {
+        Map<Long, List<PbCommitConsumerOffsetsRequestBucket>> bucketsByTable = new HashMap<>();
+        for (Map.Entry<TableBucket, OffsetMetadata> entry : offsets.entrySet()) {
+            TableBucket tableBucket = entry.getKey();
+            OffsetMetadata offsetMetadata = entry.getValue();
+            PbCommitConsumerOffsetsRequestBucket bucket =
+                    new PbCommitConsumerOffsetsRequestBucket()
+                            .setBucketId(tableBucket.getBucket())
+                            .setOffset(offsetMetadata.getOffset())
+                            .setMetadata(offsetMetadata.getMetadata());
+            if (tableBucket.getPartitionId() != null) {
+                bucket.setPartitionId(tableBucket.getPartitionId());
+            }
+            bucketsByTable
+                    .computeIfAbsent(tableBucket.getTableId(), ignored -> new ArrayList<>())
+                    .add(bucket);
+        }
+
+        CommitConsumerOffsetsRequest request =
+                new CommitConsumerOffsetsRequest().setGroupId(groupId);
+        for (Map.Entry<Long, List<PbCommitConsumerOffsetsRequestBucket>> entry :
+                bucketsByTable.entrySet()) {
+            request.addAllTables(
+                    Collections.singletonList(
+                            new PbCommitConsumerOffsetsRequestTable()
+                                    .setTableId(entry.getKey())
+                                    .addAllBuckets(entry.getValue())));
+        }
+        return request;
+    }
+
+    /**
+     * Makes a {@link GetConsumerOffsetsRequest} for the given group and buckets.
+     *
+     * <p>If {@code tableBuckets} is {@code null}, the request asks for all committed offsets of the
+     * group. An empty set selects no buckets.
+     *
+     * @param groupId the consumer group id
+     * @param tableBuckets the buckets whose committed offsets are requested; {@code null} requests
+     *     all committed offsets of the group
+     * @return the request
+     */
+    public static GetConsumerOffsetsRequest makeGetConsumerOffsetsRequest(
+            String groupId, Set<TableBucket> tableBuckets) {
+        GetConsumerOffsetsRequest request = new GetConsumerOffsetsRequest().setGroupId(groupId);
+        if (tableBuckets == null) {
+            return request.setAllOffsets(true);
+        }
+        request.setAllOffsets(false);
+        Map<Long, List<PbGetConsumerOffsetsRequestBucket>> bucketsByTable = new HashMap<>();
+        for (TableBucket tableBucket : tableBuckets) {
+            PbGetConsumerOffsetsRequestBucket bucket =
+                    new PbGetConsumerOffsetsRequestBucket().setBucketId(tableBucket.getBucket());
+            if (tableBucket.getPartitionId() != null) {
+                bucket.setPartitionId(tableBucket.getPartitionId());
+            }
+            bucketsByTable
+                    .computeIfAbsent(tableBucket.getTableId(), ignored -> new ArrayList<>())
+                    .add(bucket);
+        }
+        for (Map.Entry<Long, List<PbGetConsumerOffsetsRequestBucket>> entry :
+                bucketsByTable.entrySet()) {
+            request.addAllTables(
+                    Collections.singletonList(
+                            new PbGetConsumerOffsetsRequestTable()
+                                    .setTableId(entry.getKey())
+                                    .addAllBuckets(entry.getValue())));
+        }
+        return request;
+    }
+
+    /**
+     * Decodes a {@link GetConsumerOffsetsResponse} into a map of bucket to offset metadata.
+     *
+     * @param response the response from the tablet server
+     * @return an unmodifiable map of committed offsets
+     */
+    public static Map<TableBucket, OffsetMetadata> toConsumerOffsets(
+            GetConsumerOffsetsResponse response) {
+        Map<TableBucket, OffsetMetadata> offsets = new HashMap<>();
+        for (PbGetConsumerOffsetsResponseTable table : response.getTablesList()) {
+            for (PbGetConsumerOffsetsResponseBucket bucket : table.getBucketsList()) {
+                Errors error =
+                        bucket.hasErrorCode() ? Errors.forCode(bucket.getErrorCode()) : Errors.NONE;
+                if (error != Errors.NONE) {
+                    throw error.exception(
+                            bucket.hasErrorMessage() ? bucket.getErrorMessage() : null);
+                }
+                if (bucket.hasOffset()) {
+                    offsets.put(
+                            new TableBucket(
+                                    table.getTableId(),
+                                    bucket.hasPartitionId() ? bucket.getPartitionId() : null,
+                                    bucket.getBucketId()),
+                            new OffsetMetadata(
+                                    bucket.getOffset(),
+                                    bucket.hasMetadata() ? bucket.getMetadata() : ""));
+                }
+            }
+        }
+        return Collections.unmodifiableMap(offsets);
+    }
+
+    /**
+     * Makes a {@link DeleteConsumerOffsetsRequest} for the given group and buckets.
+     *
+     * @param groupId the consumer group id
+     * @param tableBuckets the buckets whose committed offsets should be deleted
+     * @return the request
+     */
+    public static DeleteConsumerOffsetsRequest makeDeleteConsumerOffsetsRequest(
+            String groupId, Set<TableBucket> tableBuckets) {
+        Map<Long, List<PbDeleteConsumerOffsetsRequestBucket>> bucketsByTable = new HashMap<>();
+        for (TableBucket tableBucket : tableBuckets) {
+            PbDeleteConsumerOffsetsRequestBucket bucket =
+                    new PbDeleteConsumerOffsetsRequestBucket().setBucketId(tableBucket.getBucket());
+            if (tableBucket.getPartitionId() != null) {
+                bucket.setPartitionId(tableBucket.getPartitionId());
+            }
+            bucketsByTable
+                    .computeIfAbsent(tableBucket.getTableId(), ignored -> new ArrayList<>())
+                    .add(bucket);
+        }
+        DeleteConsumerOffsetsRequest request =
+                new DeleteConsumerOffsetsRequest().setGroupId(groupId);
+        for (Map.Entry<Long, List<PbDeleteConsumerOffsetsRequestBucket>> entry :
+                bucketsByTable.entrySet()) {
+            request.addAllTables(
+                    Collections.singletonList(
+                            new PbDeleteConsumerOffsetsRequestTable()
+                                    .setTableId(entry.getKey())
+                                    .addAllBuckets(entry.getValue())));
+        }
+        return request;
+    }
+
+    /**
+     * Decodes a {@link DeleteConsumerOffsetsResponse} into a map of bucket to error.
+     *
+     * @param response the response from the tablet server
+     * @return a map of table bucket to error, with {@link ApiError#NONE} for successful deletions
+     */
+    public static Map<TableBucket, ApiError> toDeleteConsumerOffsetsErrors(
+            DeleteConsumerOffsetsResponse response) {
+        Map<TableBucket, ApiError> errors = new HashMap<>();
+        for (PbDeleteConsumerOffsetsResponseTable table : response.getTablesList()) {
+            for (PbDeleteConsumerOffsetsResponseBucket bucket : table.getBucketsList()) {
+                errors.put(
+                        new TableBucket(
+                                table.getTableId(),
+                                bucket.hasPartitionId() ? bucket.getPartitionId() : null,
+                                bucket.getBucketId()),
+                        ApiError.fromErrorMessage(bucket));
+            }
+        }
+        return errors;
+    }
+
+    /**
+     * Decodes a {@link CommitConsumerOffsetsResponse} into per-bucket errors.
+     *
+     * @param response the response from the tablet server
+     * @return a map of table bucket to its error, with {@link ApiError#NONE} for successful commits
+     */
+    public static Map<TableBucket, ApiError> toCommitConsumerOffsetsErrors(
+            CommitConsumerOffsetsResponse response) {
+        Map<TableBucket, ApiError> errors = new HashMap<>();
+        for (PbCommitConsumerOffsetsResponseTable table : response.getTablesList()) {
+            for (PbCommitConsumerOffsetsResponseBucket bucket : table.getBucketsList()) {
+                TableBucket tableBucket =
+                        new TableBucket(
+                                table.getTableId(),
+                                bucket.hasPartitionId() ? bucket.getPartitionId() : null,
+                                bucket.getBucketId());
+                errors.put(tableBucket, ApiError.fromErrorMessage(bucket));
+            }
+        }
+        return Collections.unmodifiableMap(errors);
+    }
+
+    /**
+     * Decodes a {@link DeleteConsumerGroupsResponse} into a map of group id to error.
+     *
+     * @param response the response from the tablet server
+     * @return a map of group id to error, with {@link ApiError#NONE} for successful deletions
+     */
+    public static Map<String, ApiError> toDeleteConsumerGroupsErrors(
+            DeleteConsumerGroupsResponse response) {
+        Map<String, ApiError> errors = new HashMap<>();
+        for (PbDeletedGroup group : response.getGroupsList()) {
+            errors.put(group.getGroupId(), ApiError.fromErrorMessage(group));
+        }
+        return errors;
+    }
+
+    /**
+     * Checks a {@link CommitConsumerOffsetsResponse} for per-bucket errors, throwing the first
+     * error encountered.
+     *
+     * @param response the response from the tablet server
+     * @return always {@code null}; the method exists to be used as a {@code Function} in {@code
+     *     thenApply}
+     */
+    public static Void checkCommitConsumerOffsetsResponse(CommitConsumerOffsetsResponse response) {
+        for (PbCommitConsumerOffsetsResponseTable table : response.getTablesList()) {
+            for (PbCommitConsumerOffsetsResponseBucket bucket : table.getBucketsList()) {
+                Errors error =
+                        bucket.hasErrorCode() ? Errors.forCode(bucket.getErrorCode()) : Errors.NONE;
+                if (error != Errors.NONE) {
+                    throw error.exception(
+                            bucket.hasErrorMessage() ? bucket.getErrorMessage() : null);
+                }
+            }
+        }
+        return null;
     }
 }

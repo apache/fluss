@@ -179,6 +179,10 @@ impl<'a> DataGetters for CompactedRow<'a> {
         self.decoded_row()?.get_bytes(pos)
     }
 
+    fn get_variant(&self, pos: usize) -> Result<crate::row::Variant<'_>> {
+        self.decoded_row()?.get_variant(pos)
+    }
+
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {
         self.decoded_row()?.get_array(pos)
     }
@@ -207,6 +211,24 @@ mod tests {
     };
     use crate::row::Datum;
     use crate::row::compacted::compacted_row_writer::CompactedRowWriter;
+
+    #[test]
+    fn reads_variant_with_empty_field_name_before_an_int() {
+        use crate::metadata::DataTypes;
+
+        let ty = RowType::with_data_types(vec![DataTypes::variant(), DataTypes::int()]);
+        // Flink/Paimon {"":1}: the unsorted dictionary has two equal offsets.
+        let encoded = [4, 0, 0, 0, 1, 1, 0, 0, 2, 1, 0, 0, 2, 12, 1];
+        let mut writer = CompactedRowWriter::new(2);
+        writer.write_bytes(&encoded);
+        writer.write_int(42);
+        let bytes = writer.to_bytes();
+        let row = CompactedRow::from_bytes(&ty, &bytes);
+        assert_eq!(row.get_int(1).unwrap(), 42);
+        let v = row.get_variant(0).unwrap();
+        assert_eq!(v.get_field("").unwrap().unwrap().to_json().unwrap(), "1");
+        assert_eq!(v.to_bytes().unwrap(), encoded);
+    }
 
     #[test]
     fn test_compacted_row() {

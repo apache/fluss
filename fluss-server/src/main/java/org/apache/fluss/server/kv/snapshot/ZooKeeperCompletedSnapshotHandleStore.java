@@ -19,11 +19,15 @@ package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.Comparator;
 import java.util.List;
@@ -58,8 +62,6 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
      * but store the snapshot path in ZooKeeper. This level of indirection makes sure that data in
      * ZooKeeper is small.
      *
-     * <p>The operation will fail if there is already a node under the given path.
-     *
      * @throws Exception If a ZooKeeper or snapshot handle operation fails
      */
     @Override
@@ -67,31 +69,42 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
             TableBucket tableBucket, long snapshotId, CompletedSnapshotHandle snapshotHandle)
             throws Exception {
         checkNotNull(snapshotHandle, "completed snapshot handle");
+        BucketSnapshot reference =
+                new BucketSnapshot(
+                        snapshotId,
+                        snapshotHandle.getLogOffset(),
+                        snapshotHandle.getMetadataFilePath().toString());
+        client.registerTableBucketSnapshot(tableBucket, reference);
+    }
 
-        boolean success = false;
-        try {
-            client.registerTableBucketSnapshot(
-                    tableBucket,
-                    new BucketSnapshot(
-                            snapshotId,
-                            snapshotHandle.getLogOffset(),
-                            snapshotHandle.getMetadataFilePath().toString()));
-            success = true;
-        } finally {
-            if (!success) {
-                // Cleanup the snapshot metadata handle if it was not written to zookeeper
-                snapshotHandle.discard();
-            }
-        }
+    @Override
+    public int updateRecoverySnapshot(
+            TableBucket bucket,
+            long snapshotId,
+            @Nullable Long snapshotIdForSIWReads,
+            @Nullable Long previousSnapshotId,
+            int expectedLeaderEpoch)
+            throws Exception {
+        return client.updateRecoverySnapshot(
+                bucket, snapshotId, snapshotIdForSIWReads, previousSnapshotId, expectedLeaderEpoch);
+    }
+
+    @Override
+    public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+            TableBucket bucket) throws Exception {
+        return client.getRecoverySnapshotSelection(bucket);
     }
 
     @Override
     public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
-        // TODO: it may bring concurrent delete operations when lost leadership and a new leadership
-        // grant. the new leader may need to use the snapshot to restore, but the ex-leader is
-        // removing it. May be handle it like https://issues.apache.org/jira/browse/FLINK-6612
+        client.deleteTableBucketSnapshot(checkNotNull(tableBucket, "Table bucket"), snapshotId);
+    }
+
+    @Override
+    public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+            throws Exception {
         checkNotNull(tableBucket, "Table bucket");
-        client.deleteTableBucketSnapshot(tableBucket, snapshotId);
+        client.deleteTableBucketSnapshot(tableBucket, snapshotId, selectionVersion);
     }
 
     @Override

@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{LazyLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use crate::{RUNTIME, WriteResult, client_err, err_from_core_error, ffi, ok_result};
+use crate::{RUNTIME, WriteResult, client_err, ffi, ok_result, to_ffi_result};
 
 type Completion = Box<dyn FnOnce() + Send + 'static>;
 
@@ -149,13 +149,6 @@ fn dispatch_batch(batch: fluss::client::WriteCallbackBatch) {
             .expect("callback executor initialized before submission"),
         Box::new(move || batch.run()),
     );
-}
-
-fn to_ffi_result(result: Result<(), fluss::error::Error>) -> ffi::FfiResult {
-    match result {
-        Ok(()) => ok_result(),
-        Err(e) => err_from_core_error(&e),
-    }
 }
 
 #[cfg(test)]

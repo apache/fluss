@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
@@ -29,6 +30,7 @@ import org.apache.fluss.row.GenericRow;
 
 import org.apache.flink.shaded.guava31.com.google.common.collect.Maps;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.connector.source.lookup.LookupOptions;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
@@ -91,13 +93,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
                             FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
-                            false, // is data lake enabled
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -199,12 +204,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -396,12 +405,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {3}, // partition key indexes (region)
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -494,12 +507,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {3}, // partition key indexes (region)
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -692,12 +709,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -869,12 +890,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             new FlinkConnectorOptionsUtils.StartupOptions(),
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -937,12 +962,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             false, // batch mode
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context
@@ -1031,12 +1060,16 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             false, // batch mode
+                            ScanReadMode.AUTO,
                             startupOptions,
+                            FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
                             false, // insert if not exists
                             null, // cache
+                            LookupOptions.LookupCacheType.NONE,
                             1000L, // scan partition discovery interval
-                            false, // is data lake enabled
+                            FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                            false,
                             null, // merge engine type
                             Maps.newHashMap(),
                             null); // lease context

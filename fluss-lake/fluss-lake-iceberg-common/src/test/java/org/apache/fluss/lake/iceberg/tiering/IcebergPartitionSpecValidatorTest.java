@@ -25,15 +25,12 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /** Tests for {@link IcebergPartitionSpecValidator}. */
 class IcebergPartitionSpecValidatorTest {
@@ -61,7 +58,7 @@ class IcebergPartitionSpecValidatorTest {
         assertThatCode(
                         () ->
                                 IcebergPartitionSpecValidator.validate(
-                                        mockTable(icebergSpec), createTableInfo()))
+                                        ICEBERG_SCHEMA, icebergSpec, createTableInfo()))
                 .doesNotThrowAnyException();
     }
 
@@ -76,7 +73,7 @@ class IcebergPartitionSpecValidatorTest {
         assertThatCode(
                         () ->
                                 IcebergPartitionSpecValidator.validate(
-                                        mockTable(icebergSpec), createTableInfo()))
+                                        ICEBERG_SCHEMA, icebergSpec, createTableInfo()))
                 .doesNotThrowAnyException();
     }
 
@@ -95,7 +92,8 @@ class IcebergPartitionSpecValidatorTest {
         assertThatThrownBy(
                         () ->
                                 IcebergPartitionSpecValidator.validate(
-                                        mockTable(renamedSchema, PartitionSpec.unpartitioned()),
+                                        renamedSchema,
+                                        PartitionSpec.unpartitioned(),
                                         createTableInfo()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Iceberg schema is incompatible")
@@ -117,7 +115,8 @@ class IcebergPartitionSpecValidatorTest {
         assertThatThrownBy(
                         () ->
                                 IcebergPartitionSpecValidator.validate(
-                                        mockTable(changedSchema, PartitionSpec.unpartitioned()),
+                                        changedSchema,
+                                        PartitionSpec.unpartitioned(),
                                         createTableInfo()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Iceberg schema is incompatible");
@@ -138,7 +137,8 @@ class IcebergPartitionSpecValidatorTest {
         assertThatThrownBy(
                         () ->
                                 IcebergPartitionSpecValidator.validate(
-                                        mockTable(changedSchema, PartitionSpec.unpartitioned()),
+                                        changedSchema,
+                                        PartitionSpec.unpartitioned(),
                                         createTableInfo()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Iceberg schema is incompatible");
@@ -189,21 +189,9 @@ class IcebergPartitionSpecValidatorTest {
         assertThatThrownBy(
                         () ->
                                 IcebergPartitionSpecValidator.validate(
-                                        mockTable(icebergSpec), createTableInfo()))
+                                        ICEBERG_SCHEMA, icebergSpec, createTableInfo()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Iceberg partition spec is incompatible");
-    }
-
-    private static Table mockTable(PartitionSpec icebergSpec) {
-        return mockTable(ICEBERG_SCHEMA, icebergSpec);
-    }
-
-    private static Table mockTable(
-            org.apache.iceberg.Schema icebergSchema, PartitionSpec icebergSpec) {
-        Table icebergTable = mock(Table.class);
-        when(icebergTable.schema()).thenReturn(icebergSchema);
-        when(icebergTable.spec()).thenReturn(icebergSpec);
-        return icebergTable;
     }
 
     private static TableInfo createTableInfo() {

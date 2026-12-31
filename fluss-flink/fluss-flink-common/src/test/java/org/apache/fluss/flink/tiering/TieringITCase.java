@@ -21,6 +21,7 @@ package org.apache.fluss.flink.tiering;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
@@ -30,11 +31,15 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
+import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.metrics.Gauge;
+import org.apache.flink.runtime.testutils.InMemoryReporter;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -47,6 +52,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
@@ -54,6 +60,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** The IT case for tiering. */
 abstract class TieringITCase extends FlinkTieringTestBase {
+
+    private final TestTableNames tableNames = new TestTableNames();
 
     @BeforeAll
     protected static void beforeAll() {
@@ -76,10 +84,51 @@ abstract class TieringITCase extends FlinkTieringTestBase {
 
     @Test
     @MultiVersionTest
+    void testReaderMetricsRegistration() throws Exception {
+        InMemoryReporter reporter = InMemoryReporter.create();
+        org.apache.flink.configuration.Configuration flinkConfig =
+                reporter.addToConfiguration(new org.apache.flink.configuration.Configuration());
+        execEnv = StreamExecutionEnvironment.createLocalEnvironment(2, flinkConfig);
+        JobClient job =
+                LakeTieringJobBuilder.newBuilder(
+                                execEnv,
+                                new Configuration(clientConf),
+                                new Configuration(),
+                                new Configuration(),
+                                DataLakeFormat.LANCE.toString())
+                        .addReaderMetricsRegistrar(registrationCounter("storage"))
+                        .addReaderMetricsRegistrar(registrationCounter("client"))
+                        .build();
+
+        String metricPattern = "fluss\\.tieringService\\.(storage|client)\\.registrations$";
+        String readBytesPattern = "fluss\\.tieringService\\.readBytes$";
+        try {
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        assertThat(reporter.findMetrics(job.getJobID(), metricPattern))
+                                .hasSize(4)
+                                .allSatisfy(
+                                        (name, metric) ->
+                                                assertThat(((Gauge<?>) metric).getValue())
+                                                        .isEqualTo(1));
+                        assertThat(reporter.findMetrics(job.getJobID(), readBytesPattern))
+                                .hasSize(2);
+                    });
+        } finally {
+            job.cancel().get();
+        }
+        retry(
+                Duration.ofMinutes(1),
+                () -> assertThat(reporter.findMetrics(job.getJobID(), metricPattern)).isEmpty());
+    }
+
+    @Test
+    @MultiVersionTest
     void testTieringReachMaxDuration() throws Exception {
-        TablePath logTablePath = TablePath.of("fluss", "logtable");
+        TablePath logTablePath = tableNames.tablePath("fluss", "logtable");
         createTable(logTablePath, false);
-        TablePath pkTablePath = TablePath.of("fluss", "pktable");
+        TablePath pkTablePath = tableNames.tablePath("fluss", "pktable");
         createTable(pkTablePath, true);
 
         // write some records to log table
@@ -116,7 +165,7 @@ abstract class TieringITCase extends FlinkTieringTestBase {
 
     @Test
     void testTieringReadsRemoteFirstAndSwitchesToLocalTail() throws Exception {
-        TablePath tablePath = TablePath.of("fluss", "remote_first_log_table");
+        TablePath tablePath = tableNames.tablePath("fluss", "remote_first_log_table");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -161,6 +210,15 @@ abstract class TieringITCase extends FlinkTieringTestBase {
                             - localBytesOutBefore;
             assertThat(localBytesOut).isEqualTo(localTailBytes);
         }
+    }
+
+    private static TieringReaderMetricsRegistrar registrationCounter(String subgroup) {
+        // Each reader deserializes its own copy of the registrar and its counter.
+        AtomicInteger registrations = new AtomicInteger();
+        return group -> {
+            registrations.incrementAndGet();
+            group.addGroup(subgroup).gauge("registrations", registrations::get);
+        };
     }
 
     private List<InternalRow> createRows(int start, int count) {

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.table;
 
+import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.lookup.Lookuper;
@@ -25,11 +26,14 @@ import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.MultiTableWriter;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -43,7 +47,12 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
@@ -64,9 +73,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.client.table.writer.MultiTableWriteRecord.forAppend;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeMetadataRequest;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -83,9 +94,109 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
     private static final int RECORDS_PER_PARTITION = 12;
     private static final List<String> OLD_NEW_PARTITIONS = Arrays.asList("old", "new");
 
+    private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testDefaultIndexBucketCountSurvivesMainTableRescale() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "index_rescale");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("year", DataTypes.STRING())
+                        .primaryKey("id", "year")
+                        .index("idx_name", "name")
+                        .build();
+        admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        TableAssignment buckets =
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(1))
+                        .build();
+        long tableId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                TableDescriptor.builder()
+                                        .schema(schema)
+                                        .distributedBy(2, "id")
+                                        .partitionedBy("year")
+                                        .build()
+                                        .withReplicationFactor(1),
+                                null,
+                                Collections.singletonMap("idx_name", buckets),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        ZooKeeperClient zkClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        IndexRegistration index = zkClient.getIndexRegistrations(path, schema).get("idx_name");
+        assertThat(index.getBucketCount()).isEqualTo(2);
+        waitAllReplicasReady(index.getIndexTableId(), 2);
+        admin.createPartition(path, newPartitionSpec("year", "2023"), false).get();
+        long oldPartition = FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(path, 1).get("2023");
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            Lookuper reader = table.newLookup().lookupBy("name").createLookuper();
+            writer.upsert(row(1, "Alice", "2023")).get(30, TimeUnit.SECONDS);
+            assertIndexedRow(reader, schema, 1, "Alice", "2023");
+            admin.alterTable(
+                            path,
+                            Collections.singletonList(TableChange.modifyBucketCount(5)),
+                            false)
+                    .get();
+            assertThat(admin.getTableInfo(path).get().getNumBuckets()).isEqualTo(5);
+            assertThat(
+                            zkClient.getIndexRegistrations(path, schema)
+                                    .get("idx_name")
+                                    .getBucketCount())
+                    .isEqualTo(2);
+            admin.createPartition(path, newPartitionSpec("year", "2024"), false).get();
+            long newPartition =
+                    FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(path, 2).get("2024");
+            assertThat(admin.listPartitionInfos(path).get())
+                    .extracting(PartitionInfo::getBucketCount)
+                    .containsExactlyInAnyOrder(2, 5);
+            writer.upsert(row(2, "Bob", "2024")).get(30, TimeUnit.SECONDS);
+            assertIndexedRow(reader, schema, 2, "Bob", "2024");
+
+            for (int server = 0; server < 3; server++) {
+                FLUSS_CLUSTER_EXTENSION.restartTabletServer(server, new Configuration());
+                for (int bucket = 0; bucket < 5; bucket++) {
+                    FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(
+                            new TableBucket(tableId, newPartition, bucket));
+                    if (bucket < 2) {
+                        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(
+                                new TableBucket(tableId, oldPartition, bucket));
+                    }
+                }
+                waitAllReplicasReady(index.getIndexTableId(), 2);
+            }
+        }
+        try (Connection fresh = ConnectionFactory.createConnection(clientConf);
+                Table table = fresh.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            Lookuper reader = table.newLookup().lookupBy("name").createLookuper();
+            writer.upsert(row(1, "Alice-updated", "2023"));
+            writer.upsert(row(2, "Bob-updated", "2024"));
+            writer.flush();
+            assertIndexedRow(reader, schema, 1, "Alice-updated", "2023");
+            assertIndexedRow(reader, schema, 2, "Bob-updated", "2024");
+        }
+        assertThat(zkClient.getIndexRegistrations(path, schema).get("idx_name").getBucketCount())
+                .isEqualTo(2);
+    }
+
+    private static void assertIndexedRow(
+            Lookuper reader, Schema schema, int id, String name, String year) throws Exception {
+        List<InternalRow> rows = reader.lookup(row(name)).get(30, TimeUnit.SECONDS).getRowList();
+        assertThat(rows).hasSize(1);
+        assertThatRow(rows.get(0)).withSchema(schema.getRowType()).isEqualTo(row(id, name, year));
+    }
+
     @Test
     void testCoordinatorReloadsLegacyPartitionCountAtEpochZero() throws Exception {
-        TablePath path = TablePath.of("test_db_1", "legacy_restart_counts");
+        TablePath path = tableNames.tablePath("test_db_1", "legacy_restart_counts");
         createPartitionedTable(path, logSchema());
         admin.createPartition(path, newPartitionSpec("c", "old"), false).get();
         TableInfo tableInfo = admin.getTableInfo(path).get();
@@ -143,11 +254,12 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
 
     @Test
     void testCoordinatorReloadsRegisteredPartitionCountsAfterRescale() throws Exception {
-        TablePath path = TablePath.of("test_db_1", "rescale_restart_counts");
+        TablePath path = tableNames.tablePath("test_db_1", "rescale_restart_counts");
         createPartitionedTable(path, logSchema());
         List<PartitionInfo> partitions = setupOldNewPartitions(path);
         long tableId = admin.getTableInfo(path).get().getTableId();
-        assertCoordinatorPartitionCounts(tableId, partitions);
+        // The ZooKeeper registration can be visible before the coordinator processes it.
+        retry(Duration.ofSeconds(30), () -> assertCoordinatorPartitionCounts(tableId, partitions));
         FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.waitUntilAllGatewayHasSameMetadata();
@@ -185,7 +297,7 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
         // OLD_BUCKET_NUM, new partition uses NEW_BUCKET_NUM). Routing by the wrong (table-level)
         // count would miss rows when reading back each partition's own bucket range.
 
-        TablePath tablePath = TablePath.of("test_db_1", "test_rescale_log_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_rescale_log_table");
         Schema schema = logSchema();
         createPartitionedTable(tablePath, schema);
         List<PartitionInfo> partitionInfos = setupOldNewPartitions(tablePath);
@@ -214,7 +326,7 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
 
     @Test
     void testPkTableReadPathsAcrossRescale() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_rescale_pk_read_paths");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_rescale_pk_read_paths");
         Schema schema = pkSchema("a", "c");
         createPartitionedTable(tablePath, schema);
         List<PartitionInfo> partitionInfos = setupOldNewPartitions(tablePath);
@@ -295,7 +407,7 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
         // SET ('bucket.num' = currentValue) does not change the bucket layout, so it must not
         // advance bucketCountEpoch: legacy-client routing and historical lookup both read
         // epoch > 0 as evidence that mixed bucket layouts may exist.
-        TablePath tablePath = TablePath.of("test_db_1", "test_same_value_bucket_num_alter");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_same_value_bucket_num_alter");
         createPartitionedTable(tablePath, logSchema());
 
         TableInfo before = admin.getTableInfo(tablePath).get();
@@ -326,7 +438,8 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
 
     @Test
     void testBucketCountChangeCannotBeMixedWithPropertyChange() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_mixed_bucket_and_property_alter");
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_mixed_bucket_and_property_alter");
         createPartitionedTable(tablePath, logSchema());
 
         assertThatThrownBy(
@@ -354,7 +467,7 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
         conn = ConnectionFactory.createConnection(clientConf);
         admin = conn.getAdmin();
 
-        TablePath tablePath = TablePath.of("test_db_1", "test_rescale_dynamic_create");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_rescale_dynamic_create");
         Schema schema = logSchema();
         createPartitionedTable(tablePath, schema);
         alterBucketNum(tablePath, NEW_BUCKET_NUM);
@@ -389,6 +502,63 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
 
     @ParameterizedTest
     @ValueSource(ints = {1, NEW_BUCKET_NUM})
+    void testExplicitBucketUsesDynamicPartitionLayoutAfterAlter(int newCount) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "explicit_bucket_dynamic_rescale");
+        createPartitionedTable(path, logSchema());
+        admin.createPartition(path, newPartitionSpec("c", "old"), false).get();
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, true);
+        try (Connection writerConnection = ConnectionFactory.createConnection(writerConf);
+                Table table = conn.getTable(path);
+                MultiTableWriter writer =
+                        writerConnection.getMultiTable().newMultiTableWrite().createWriter()) {
+            TableInfo info = table.getTableInfo();
+            int schemaId = info.getSchemaId();
+            // Warm the writer's table state before another client changes the default.
+            writer.write(forAppend(path, row(1, "old", "old"), schemaId, 1)).get();
+            alterBucketNum(path, newCount);
+
+            int newBucket = newCount - 1;
+            writer.write(forAppend(path, row(2, "new", "auto"), schemaId, newBucket)).get();
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                                    forAppend(
+                                                            path,
+                                                            row(3, "invalid", "auto"),
+                                                            schemaId,
+                                                            newCount))
+                                            .get())
+                    .rootCause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("out of range");
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                                    forAppend(
+                                                            path,
+                                                            row(4, "invalid", "old"),
+                                                            schemaId,
+                                                            OLD_BUCKET_NUM))
+                                            .get())
+                    .rootCause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("out of range");
+
+            List<PartitionInfo> partitions = admin.listPartitionInfos(path).get();
+            Map<String, Long> ids = partitionIdByName(partitions);
+            assertThat(bucketCountByName(partitions))
+                    .containsEntry("old", OLD_BUCKET_NUM)
+                    .containsEntry("auto", newCount);
+            assertThat(pollRecordCountPerBucket(table, partitions, 2))
+                    .containsEntry(new TableBucket(info.getTableId(), ids.get("old"), 1), 1)
+                    .containsEntry(
+                            new TableBucket(info.getTableId(), ids.get("auto"), newBucket), 1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, NEW_BUCKET_NUM})
     void testStaleTableHandleWritesToDynamicallyCreatedPartitionAfterAlter(int newBucketCount)
             throws Exception {
         // Old writers hold a stale table-level bucket count; new partitions must route by
@@ -398,7 +568,7 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
         conn = ConnectionFactory.createConnection(clientConf);
         admin = conn.getAdmin();
 
-        TablePath tablePath = TablePath.of("test_db_1", "test_rescale_stale_handle");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_rescale_stale_handle");
         Schema schema = pkSchema("a", "c");
         createPartitionedTable(tablePath, schema);
 
@@ -442,7 +612,7 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
     void testPrefixLookupAcrossPartitionsWithDifferentBucketCounts() throws Exception {
         // Prefix lookup must resolve the bucket with the correct per-partition count; a mismatch
         // would query the wrong bucket and miss rows.
-        TablePath tablePath = TablePath.of("test_db_1", "test_rescale_prefix_lookup");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_rescale_prefix_lookup");
         Schema schema = pkSchema("a", "b", "c");
         createPartitionedTable(tablePath, schema, "a");
         setupOldNewPartitions(tablePath);

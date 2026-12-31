@@ -217,7 +217,7 @@ impl ResultHandle {
 
     /// Force-complete with an error if not already completed.
     pub(crate) fn fail(&self, error: client_broadcast::Error) {
-        self.receiver.fail(error);
+        self.receiver.complete(Ok(Err(error)));
     }
 
     pub async fn wait(&self) -> Result<BatchWriteResult, Error> {
@@ -428,6 +428,7 @@ impl Future for WriteResultFuture {
 #[cfg(test)]
 mod callback_tests {
     use super::*;
+    use crate::error::FlussError;
     use broadcast::BroadcastOnce;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -476,15 +477,14 @@ mod callback_tests {
 
         let batch = BroadcastOnce::default();
         let rx = register(future(&batch));
-        batch.receiver().fail(client_broadcast::Error::Client {
-            message: "abort".into(),
+        let code = FlussError::AuthorizationException.code();
+        ResultHandle::new(batch.receiver()).fail(client_broadcast::Error::WriteFailed {
+            code,
+            message: "Permission denied".into(),
         });
         assert!(
-            rx.recv()
-                .unwrap()
-                .unwrap_err()
-                .to_string()
-                .contains("abort")
+            matches!(rx.recv().unwrap(), Err(Error::FlussAPIError { api_error })
+            if api_error.code == code && api_error.message == "Permission denied")
         );
 
         let batch = BroadcastOnce::default();

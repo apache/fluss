@@ -60,6 +60,7 @@ impl Utils {
             fcore::metadata::DataType::Double(_) => "double".to_string(),
             fcore::metadata::DataType::String(_) => "string".to_string(),
             fcore::metadata::DataType::Bytes(_) => "bytes".to_string(),
+            fcore::metadata::DataType::Variant(_) => "variant".to_string(),
             fcore::metadata::DataType::Date(_) => "date".to_string(),
             fcore::metadata::DataType::Time(t) => {
                 if t.precision() == 0 {

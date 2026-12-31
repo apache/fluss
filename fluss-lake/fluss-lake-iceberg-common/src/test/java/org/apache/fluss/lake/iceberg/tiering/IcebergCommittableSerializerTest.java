@@ -46,6 +46,21 @@ class IcebergCommittableSerializerTest {
     }
 
     @Test
+    void testSerializeRewrittenDeleteFiles() throws Exception {
+        IcebergCommittable committable =
+                IcebergCommittable.builder()
+                        .addSpecs(TestingGoldenFiles.SPECS)
+                        .addRewrittenDeleteFile(
+                                TestingGoldenFiles.goldenWriteResult()
+                                        .getWriteResult()
+                                        .rewrittenDeleteFiles()[0])
+                        .build();
+        assertCommittableEquals(
+                serializer.deserialize(serializer.getVersion(), serializer.serialize(committable)),
+                committable);
+    }
+
+    @Test
     void testSerializeEmptyCommittable() throws Exception {
         IcebergCommittable committable =
                 IcebergCommittable.builder().addSpecs(TestingGoldenFiles.SPECS).build();
@@ -60,18 +75,16 @@ class IcebergCommittableSerializerTest {
         for (int version = TestingGoldenFiles.firstReadableVersion();
                 version <= serializer.getVersion();
                 version++) {
-            IcebergCommittable actual =
-                    serializer.deserialize(
-                            version, TestingGoldenFiles.read(COMMITTABLE_DIR, version));
-            assertCommittableEquals(actual, expected);
+            for (byte[] golden : TestingGoldenFiles.readAll(COMMITTABLE_DIR, version).values()) {
+                assertCommittableEquals(serializer.deserialize(version, golden), expected);
+            }
         }
     }
 
     @Test
     void testCurrentVersionMatchesGoldenFile() throws Exception {
-        // other Iceberg versions write the Iceberg objects in the JSON differently
         assumeThat(TestingGoldenFiles.isGoldenIcebergVersion())
-                .as("the golden files were written with another Iceberg version")
+                .as("no golden files were written with this Iceberg version")
                 .isTrue();
         // the current format must not change without bumping the version
         assertThat(serializer.serialize(goldenCommittable()))

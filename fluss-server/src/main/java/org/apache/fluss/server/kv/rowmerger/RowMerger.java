@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -33,15 +34,36 @@ import java.util.Optional;
 /** A merging interface defines how to merge a new row with existing row. */
 public interface RowMerger {
 
+    /** Error returned when a merge engine has no contribution removal semantics. */
+    static InvalidKvMutationException unsupportedRetract() {
+        return new InvalidKvMutationException(
+                "RETRACT requires an aggregation merge engine in MergeMode.DEFAULT.");
+    }
+
+    /** Returns the exception thrown when conditional delete is unsupported. */
+    static InvalidKvMutationException unsupportedConditionalDelete() {
+        return new InvalidKvMutationException(
+                "Conditional deletes require sequence groups in the default merge engine.");
+    }
+
     /**
      * Merge the old value with the new value.
      *
      * @param oldValue the old value, or null if this is a first insert (no existing row)
      * @param newValue the new row
-     * @return the merged value, if the returned row is the same to the old row, then nothing
-     *     happens to the row (no update, no delete).
+     * @return the merged value, or the same {@code oldValue} for a no-op. Returning null on a first
+     *     insert skips both state mutation and changelog emission. When {@code oldValue} is
+     *     non-null the result must be non-null: a merge cannot delete a row.
      */
+    @Nullable
     BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue);
+
+    /**
+     * Retract the input contribution. An unchanged result returns {@code oldValue} itself.
+     *
+     * @throws InvalidKvMutationException if this merge engine cannot retract
+     */
+    BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue);
 
     /**
      * Merge the old row with a delete row.
@@ -54,6 +76,20 @@ public interface RowMerger {
      */
     @Nullable
     BinaryValue delete(BinaryValue oldRow);
+
+    /** Returns whether this merger supports conditional deletes carrying a row payload. */
+    boolean supportsConditionalDelete();
+
+    /**
+     * Conditionally deletes or clears fields from {@code oldRow} using {@code deleteRow}.
+     *
+     * <p>Returns {@code oldRow} by identity for a no-op, {@code null} for removal, or the updated
+     * row.
+     *
+     * @throws InvalidKvMutationException if this merger does not support conditional deletes
+     */
+    @Nullable
+    BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow);
 
     /**
      * The behavior of delete operations on primary key tables.

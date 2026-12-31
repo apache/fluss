@@ -17,13 +17,17 @@
 
 package org.apache.fluss.rpc.netty.server;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.rpc.RpcGatewayService;
 import org.apache.fluss.rpc.protocol.RequestType;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.clock.SystemClock;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /** A thread that processes and answer incoming {@link RpcRequest}. */
 final class RequestProcessor implements Runnable {
@@ -34,53 +38,79 @@ final class RequestProcessor implements Runnable {
     private final RequestChannel requestChannel;
     private final CompletableFuture<Void> shutdownComplete = new CompletableFuture<>();
     private final RequestHandler<?>[] requestHandlers;
-
-    private volatile boolean isRunning;
+    private final Clock clock;
 
     public RequestProcessor(
             int processorId,
             RequestChannel requestChannel,
             RpcGatewayService service,
             RequestHandler<?>[] requestHandlers) {
+        this(processorId, requestChannel, service, requestHandlers, SystemClock.getInstance());
+    }
+
+    @VisibleForTesting
+    RequestProcessor(
+            int processorId,
+            RequestChannel requestChannel,
+            RpcGatewayService service,
+            RequestHandler<?>[] requestHandlers,
+            Clock clock) {
         this.processorId = processorId;
         this.service = service;
         this.requestChannel = requestChannel;
         this.requestHandlers = requestHandlers;
-        this.isRunning = true;
+        this.clock = clock;
     }
 
     @Override
     public void run() {
-        while (isRunning) {
+        while (true) {
             RpcRequest request = requestChannel.pollRequest(300);
-            if (request != null) {
-                if (request == ShutdownRequest.INSTANCE) {
-                    LOG.debug(
-                            "Request processor {} on server {} received shutdown command.",
-                            service.name(),
-                            processorId);
-                    completeShutdown();
-                } else {
-                    LOG.debug(
-                            "Request processor {} on server {} processing request {}.",
-                            processorId,
-                            service.name(),
-                            request);
-                    try {
-                        processRequest(request);
-                    } catch (Throwable t) {
-                        LOG.error("Error while processing request.", t);
-                    } finally {
-                        // this releases the lazily parsed buffer (e.g. for produce request).
-                        // RpcGateway shouldn't hold the reference to the request/ByteBuf after
-                        // the invoking of RPC method, i.e. async execution shouldn't retain the
-                        // request/ByteBuf. The request/ByteBuf is released after the RPC method.
-                        request.releaseBuffer();
-                    }
+            if (request == null) {
+                continue;
+            }
+            if (request == ShutdownRequest.INSTANCE) {
+                LOG.debug(
+                        "Request processor {} on server {} received shutdown command.",
+                        service.name(),
+                        processorId);
+                shutdownComplete.complete(null);
+                return;
+            }
+            try {
+                handleRequest(request);
+            } finally {
+                requestChannel.requestFinished();
+            }
+        }
+    }
+
+    private void handleRequest(RpcRequest request) {
+        long startNanos = clock.nanoseconds();
+        RequestsMetrics.Metrics metrics = request.getMetrics();
+        LOG.debug(
+                "Request processor {} on server {} processing request {}.",
+                processorId,
+                service.name(),
+                request);
+        try {
+            processRequest(request);
+        } catch (Throwable t) {
+            LOG.error("Error while processing request.", t);
+        } finally {
+            // this releases the lazily parsed buffer (e.g. for produce request).
+            // RpcGateway shouldn't hold the reference to the request/ByteBuf after
+            // the invoking of RPC method, i.e. async execution shouldn't retain the
+            // request/ByteBuf. The request/ByteBuf is released after the RPC method.
+            try {
+                request.releaseBuffer();
+            } finally {
+                if (metrics != null) {
+                    metrics.recordSyncProcessTimeUs(
+                            TimeUnit.NANOSECONDS.toMicros(clock.nanoseconds() - startNanos));
                 }
             }
         }
-        completeShutdown();
     }
 
     private void processRequest(RpcRequest request) {
@@ -98,20 +128,7 @@ final class RequestProcessor implements Runnable {
         handler.processRequest(request);
     }
 
-    public void initiateShutdown() {
-        try {
-            requestChannel.putShutdownRequest();
-        } catch (Exception e) {
-            LOG.warn("Failed to send shutdown request to request channel.", e);
-        }
-    }
-
     public CompletableFuture<Void> getShutdownFuture() {
         return shutdownComplete;
-    }
-
-    private void completeShutdown() {
-        shutdownComplete.complete(null);
-        isRunning = false;
     }
 }

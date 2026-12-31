@@ -18,6 +18,7 @@
 use crate::integration::fluss_cluster::{FlussTestingCluster, FlussTestingClusterBuilder};
 use arrow::array::Int32Array;
 use fluss::client::FlussAdmin;
+use fluss::config::Config;
 use fluss::metadata::{
     DataField, DataType, DataTypes, PartitionSpec, RowType, Schema, TableDescriptor, TablePath,
 };
@@ -53,6 +54,11 @@ static SHARED_CLUSTER: LazyLock<FlussTestingCluster> = LazyLock::new(|| {
                 .expect("Failed to canonicalize remote data directory path");
 
             let mut cluster_conf = HashMap::new();
+            // The offset system table defaults to three replicas; this cluster has one tablet.
+            cluster_conf.insert(
+                "server.consumer-offsets.table.replication-factor".to_string(),
+                "1".to_string(),
+            );
             cluster_conf.insert("log.segment.file-size".to_string(), "120b".to_string());
             cluster_conf.insert(
                 "remote.log.task-interval-duration".to_string(),
@@ -311,6 +317,29 @@ pub async fn wait_for_cluster_ready_with_sasl(cluster: &FlussTestingCluster) {
                     "CoordinatorEventProcessor may not be initialized or TabletServer may not be available"
                         .to_string(),
                 )
+            }
+        },
+    )
+    .await;
+}
+
+/// Similar to wait_for_cluster_ready but connects with `config`, for example over TLS.
+pub async fn wait_for_cluster_ready_with_config(cluster: &FlussTestingCluster, config: Config) {
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        "Server readiness check timed out".to_string(),
+        || async {
+            let connection = cluster.connect_with_retry(config.clone()).await;
+            if connection
+                .get_metadata()
+                .get_cluster()
+                .get_one_available_server()
+                .is_some()
+            {
+                Ok(())
+            } else {
+                Err("TabletServer may not be available".to_string())
             }
         },
     )

@@ -29,7 +29,10 @@ import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.testutils.KvTestUtils;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
+import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 
 import org.junit.jupiter.api.AfterAll;
@@ -302,7 +305,7 @@ class CompletedSnapshotStoreManagerTest {
         CompletedSnapshotStore completedSnapshotStore =
                 completedSnapshotStoreManager.getOrCreateCompletedSnapshotStore(
                         DATA1_TABLE_PATH, tableBucket);
-        completedSnapshotStore.add(completedSnapshot);
+        completedSnapshotStore.add(completedSnapshot, null, 0);
     }
 
     private CompletedSnapshot getCompletedSnapshot(TableBucket tableBucket, long snapshotId)
@@ -321,11 +324,17 @@ class CompletedSnapshotStoreManagerTest {
                 .orElse(null);
     }
 
-    private Set<TableBucket> createTableBuckets(int tableNum, int bucketNum) {
+    private Set<TableBucket> createTableBuckets(int tableNum, int bucketNum) throws Exception {
         Set<TableBucket> tableBuckets = new HashSet<>();
         for (int tableId = 0; tableId < tableNum; tableId++) {
             for (int bucketId = 0; bucketId < bucketNum; bucketId++) {
-                tableBuckets.add(new TableBucket(tableId, bucketId));
+                TableBucket bucket = new TableBucket(tableId, bucketId);
+                zookeeperClient
+                        .getCuratorClient()
+                        .create()
+                        .creatingParentsIfNeeded()
+                        .forPath(ZkData.BucketIdZNode.path(bucket));
+                tableBuckets.add(bucket);
             }
         }
         return tableBuckets;
@@ -362,6 +371,12 @@ class CompletedSnapshotStoreManagerTest {
                 new HashMap<>();
 
         @Override
+        public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+                TableBucket bucket) {
+            return Optional.empty();
+        }
+
+        @Override
         public void add(
                 TableBucket tableBucket,
                 long snapshotId,
@@ -373,8 +388,24 @@ class CompletedSnapshotStoreManagerTest {
         }
 
         @Override
+        public int updateRecoverySnapshot(
+                TableBucket bucket,
+                long snapshotId,
+                Long snapshotIdForSIWReads,
+                Long previousSnapshotId,
+                int expectedLeaderEpoch) {
+            return 0;
+        }
+
+        @Override
         public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
             snapshotHandleMap.computeIfAbsent(tableBucket, k -> new HashMap<>()).remove(snapshotId);
+        }
+
+        @Override
+        public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+                throws Exception {
+            remove(tableBucket, snapshotId);
         }
 
         @Override

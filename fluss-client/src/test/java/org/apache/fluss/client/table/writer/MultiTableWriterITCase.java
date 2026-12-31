@@ -35,6 +35,8 @@ import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
@@ -42,21 +44,27 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -83,11 +91,13 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
                     .column("name", DataTypes.STRING())
                     .build();
 
+    private final TestTableNames tableNames = new TestTableNames();
+
     // ---------------------------------------------------------------- log
 
     @Test
     void testWriteSingleLogTable() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_single_log");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_single_log");
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(LOG_SCHEMA).distributedBy(1).build();
         long tableId = createTable(tp, descriptor, false);
@@ -111,10 +121,95 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
     }
 
+    @ParameterizedTest
+    @EnumSource(LogFormat.class)
+    void testWriteLogTableToExplicitBuckets(LogFormat format) throws Exception {
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_explicit_bucket");
+        long tableId =
+                createTable(
+                        tp,
+                        TableDescriptor.builder()
+                                .schema(LOG_SCHEMA)
+                                .distributedBy(2)
+                                .logFormat(format)
+                                .build(),
+                        false);
+        waitAllReplicasReady(tableId, 2);
+        int sid = currentSchemaId(tp);
+
+        try (MultiTableWriter writer = conn.getMultiTable().newMultiTableWrite().createWriter()) {
+            writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "bucket-1"), sid, 1)).get();
+            writer.write(MultiTableWriteRecord.forAppend(tp, row(2, "bucket-0"), sid, 0)).get();
+            CompletableFuture<WriteResult> rejected =
+                    writer.write(
+                            MultiTableWriteRecord.forAppend(tp, row(3, "out-of-range"), sid, 2));
+            assertThatThrownBy(rejected::get)
+                    .isInstanceOf(ExecutionException.class)
+                    .rootCause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("bucket");
+        }
+
+        Map<Integer, List<GenericRow>> rowsByBucket = pollAppendRowsByBucket(tp, 2);
+        assertThat(rowsByBucket.get(1)).containsExactly(row(1, "bucket-1"));
+        assertThat(rowsByBucket.get(0)).containsExactly(row(2, "bucket-0"));
+    }
+
+    @Test
+    void testCopyLogTableToMatchingBuckets() throws Exception {
+        TablePath source = tableNames.tablePath("test_db", "mt_w_bucket_copy_source");
+        TablePath target = tableNames.tablePath("test_db", "mt_w_bucket_copy_target");
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(LOG_SCHEMA).distributedBy(3).build();
+        waitAllReplicasReady(createTable(source, descriptor, false), 3);
+        waitAllReplicasReady(createTable(target, descriptor, true), 3);
+        int sourceSchemaId = currentSchemaId(source);
+        int targetSchemaId = currentSchemaId(target);
+        Map<Integer, List<GenericRow>> expected = new HashMap<>();
+
+        try (MultiTableWriter writer = conn.getMultiTable().newMultiTableWrite().createWriter();
+                Table table = conn.getTable(source);
+                LogScanner scanner = table.newScan().createLogScanner()) {
+            for (int bucket = 0; bucket < 3; bucket++) {
+                List<GenericRow> rows = new ArrayList<>();
+                for (int i = 0; i < 2; i++) {
+                    GenericRow record = row(bucket * 2 + i, "source-" + bucket + "-" + i);
+                    rows.add(record);
+                    writer.write(
+                                    MultiTableWriteRecord.forAppend(
+                                            source, record, sourceSchemaId, bucket))
+                            .get();
+                }
+                expected.put(bucket, rows);
+            }
+
+            subscribeFromBeginning(scanner, table);
+            long deadline = System.currentTimeMillis() + 30_000;
+            int copied = 0;
+            while (copied < 6 && System.currentTimeMillis() < deadline) {
+                ScanRecords records = scanner.poll(Duration.ofSeconds(1));
+                for (TableBucket bucket : records.buckets()) {
+                    for (ScanRecord record : records.records(bucket)) {
+                        writer.write(
+                                        MultiTableWriteRecord.forAppend(
+                                                target,
+                                                copyRow(record.getRow(), 2),
+                                                targetSchemaId,
+                                                bucket.getBucket()))
+                                .get();
+                        copied++;
+                    }
+                }
+            }
+            assertThat(copied).isEqualTo(6);
+        }
+        assertThat(pollAppendRowsByBucket(target, 6)).isEqualTo(expected);
+    }
+
     @Test
     void testWriteMultipleLogTables() throws Exception {
-        TablePath tp1 = TablePath.of("test_db", "mt_w_multi_log1");
-        TablePath tp2 = TablePath.of("test_db", "mt_w_multi_log2");
+        TablePath tp1 = tableNames.tablePath("test_db", "mt_w_multi_log1");
+        TablePath tp2 = tableNames.tablePath("test_db", "mt_w_multi_log2");
         long id1 =
                 createTable(
                         tp1,
@@ -157,7 +252,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testWriteSinglePkTableUpsertAndDelete() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_pk");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_pk");
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(PK_SCHEMA).distributedBy(1).build();
         long tableId = createTable(tp, descriptor, false);
@@ -191,12 +286,198 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         }
     }
 
+    @Test
+    void testSequenceGroupConditionalDeletes() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "mt_conditional_delete");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("ts2", DataTypes.INT())
+                        .column("v2", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("first")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("second")
+                                        .sequenceBy("ts2")
+                                        .columns("v2")
+                                        .removeRecordOnDelete(true)
+                                        .build())
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(1).build();
+        waitAllReplicasReady(createTable(path, descriptor, false), 1);
+        int sid = currentSchemaId(path);
+        try (Table table = conn.getTable(path);
+                MultiTableWriter writer =
+                        conn.getMultiTable().newMultiTableWrite().createWriter()) {
+            Lookuper lookup = table.newLookup().createLookuper();
+            writer.write(MultiTableWriteRecord.forUpsert(path, row(1, 10, 42, 20, 7), sid)).get();
+            writer.write(MultiTableWriteRecord.forDelete(path, row(1, 9, null, 19, null), sid))
+                    .get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 10, 42, 20, 7));
+            writer.write(MultiTableWriteRecord.forDelete(path, row(1, 11, null, 19, null), sid))
+                    .get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 11, null, 20, 7));
+            writer.write(MultiTableWriteRecord.forUpsert(path, row(1, 12, 43, 19, 8), sid)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 12, 43, 20, 7));
+            writer.write(MultiTableWriteRecord.forDelete(path, row(1, 9, null, 21, null), sid))
+                    .get();
+            assertThat(lookupRow(lookup, row(1))).isNull();
+        }
+    }
+
+    @Test
+    void testExplicitBucketMustMatchBucketKeyRouting() throws Exception {
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_log_bucket_mismatch");
+        long tableId =
+                createTable(
+                        tp,
+                        TableDescriptor.builder().schema(LOG_SCHEMA).distributedBy(2, "id").build(),
+                        false);
+        waitAllReplicasReady(tableId, 2);
+        int sid = currentSchemaId(tp);
+
+        try (MultiTableWriter writer = conn.getMultiTable().newMultiTableWrite().createWriter()) {
+            CompletableFuture<WriteResult> bucket0 =
+                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "value"), sid, 0));
+            CompletableFuture<WriteResult> bucket1 =
+                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "value"), sid, 1));
+
+            assertThat(bucket0.isCompletedExceptionally())
+                    .isNotEqualTo(bucket1.isCompletedExceptionally());
+            CompletableFuture<WriteResult> rejected =
+                    bucket0.isCompletedExceptionally() ? bucket0 : bucket1;
+            CompletableFuture<WriteResult> accepted =
+                    bucket0.isCompletedExceptionally() ? bucket1 : bucket0;
+            assertThatThrownBy(rejected::get)
+                    .isInstanceOf(ExecutionException.class)
+                    .rootCause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("bucket");
+            accepted.get();
+            int bucketId = accepted == bucket0 ? 0 : 1;
+            assertThat(pollAppendRowsByBucket(tp, 1))
+                    .containsOnlyKeys(bucketId)
+                    .containsEntry(bucketId, Collections.singletonList(row(1, "value")));
+        }
+    }
+
+    @Test
+    void testBucketMetadataTimeoutCompletesWriteFutureExceptionally() throws Exception {
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_send_timeout");
+        createTable(
+                tp,
+                TableDescriptor.builder()
+                        .schema(LOG_SCHEMA)
+                        .partitionedBy("name")
+                        .distributedBy(1)
+                        .build(),
+                false);
+        int sid = currentSchemaId(tp);
+
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, true);
+        writerConf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, Duration.ZERO);
+        try (Connection writerConn = ConnectionFactory.createConnection(writerConf);
+                MultiTableWriter writer =
+                        writerConn.getMultiTable().newMultiTableWrite().createWriter()) {
+            CompletableFuture<WriteResult> result =
+                    writer.write(MultiTableWriteRecord.forAppend(tp, row(1, "new"), sid, 0));
+            assertThat(result).isCompletedExceptionally();
+            assertThatThrownBy(result::get)
+                    .isInstanceOf(ExecutionException.class)
+                    .rootCause()
+                    .isInstanceOf(TimeoutException.class)
+                    .hasMessageContaining("Could not resolve bucket metadata");
+        }
+    }
+
+    @Test
+    void testAutomaticWriteToMissingPartitionThrowsSynchronously() throws Exception {
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_missing_partition");
+        createTable(
+                tp,
+                TableDescriptor.builder()
+                        .schema(LOG_SCHEMA)
+                        .partitionedBy("name")
+                        .distributedBy(1)
+                        .build(),
+                false);
+        int sid = currentSchemaId(tp);
+
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, false);
+        try (Connection writerConn = ConnectionFactory.createConnection(writerConf);
+                MultiTableWriter writer =
+                        writerConn.getMultiTable().newMultiTableWrite().createWriter()) {
+            assertThatThrownBy(
+                            () ->
+                                    writer.write(
+                                            MultiTableWriteRecord.forAppend(tp, row(1, "p"), sid)))
+                    .rootCause()
+                    .isInstanceOf(PartitionNotExistException.class);
+        }
+    }
+
+    @Test
+    void testRecoverIdleWriterOnPrimaryKeyTable() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "idle_pk");
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder().schema(PK_SCHEMA).distributedBy(1).build(),
+                        false);
+        waitAllReplicasReady(tableId, 1);
+        int schemaId = currentSchemaId(path);
+        Configuration writerConf = new Configuration(clientConf);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, true);
+        writerConf.set(ConfigOptions.CLIENT_WRITER_RECOVER_ON_OUT_OF_ORDER_SEQUENCE, true);
+        try (Connection connection = ConnectionFactory.createConnection(writerConf);
+                MultiTableWriter writer =
+                        connection.getMultiTable().newMultiTableWrite().createWriter();
+                Table table = connection.getTable(path)) {
+            writer.write(MultiTableWriteRecord.forUpsert(path, row(7, "v1"), schemaId)).get();
+            FLUSS_CLUSTER_EXTENSION
+                    .waitAndGetLeaderReplica(new TableBucket(tableId, 0))
+                    .getLogTablet()
+                    .removeExpiredWriter(Long.MAX_VALUE);
+            CompletableFuture<?> update =
+                    writer.write(MultiTableWriteRecord.forUpsert(path, row(7, "v2"), schemaId));
+            writer.flush();
+            assertThat(update).isCompleted();
+            Lookuper lookuper = table.newLookup().createLookuper();
+            assertThat(lookupRow(lookuper, row(7)).getString(1).toString()).isEqualTo("v2");
+
+            // A fresh key on the same writer and bucket catches a sequence that failed to advance
+            // after the replay: the server would acknowledge it as a duplicate without storing it.
+            CompletableFuture<?> next =
+                    writer.write(MultiTableWriteRecord.forUpsert(path, row(8, "v3"), schemaId));
+            writer.flush();
+            assertThat(next).isCompleted();
+            InternalRow fresh = lookupRow(lookuper, row(8));
+            assertThat(fresh).isNotNull();
+            assertThat(fresh.getString(1).toString()).isEqualTo("v3");
+        }
+    }
+
     // ---------------------------------------------------------------- mix
 
     @Test
     void testWriteMixedLogAndPkTables() throws Exception {
-        TablePath logTp = TablePath.of("test_db", "mt_w_mix_log");
-        TablePath pkTp = TablePath.of("test_db", "mt_w_mix_pk");
+        TablePath logTp = tableNames.tablePath("test_db", "mt_w_mix_log");
+        TablePath pkTp = tableNames.tablePath("test_db", "mt_w_mix_pk");
         long logId =
                 createTable(
                         logTp,
@@ -236,7 +517,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testWritePartitionedTable() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_part");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_part");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -294,8 +575,8 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testCdcMirrorScanThenWrite() throws Exception {
-        TablePath src = TablePath.of("test_db", "mt_w_cdc_src");
-        TablePath dst = TablePath.of("test_db", "mt_w_cdc_dst");
+        TablePath src = tableNames.tablePath("test_db", "mt_w_cdc_src");
+        TablePath dst = tableNames.tablePath("test_db", "mt_w_cdc_dst");
         long srcId =
                 createTable(
                         src,
@@ -352,7 +633,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testWriteUnknownTableFailsFuture() throws Exception {
-        TablePath unknown = TablePath.of("test_db", "mt_w_unknown_table");
+        TablePath unknown = tableNames.tablePath("test_db", "mt_w_unknown_table");
         try (MultiTableWriter writer = conn.getMultiTable().newMultiTableWrite().createWriter()) {
             assertThatThrownBy(
                             () ->
@@ -362,15 +643,20 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
                                             .get())
                     .isInstanceOf(ExecutionException.class)
                     .rootCause()
-                    .hasMessageContaining("Table 'test_db.mt_w_unknown_table' does not exist.");
+                    .hasMessageContaining(
+                            ("Table '"
+                                    + tableNames
+                                            .tablePath("test_db", "mt_w_unknown_table")
+                                            .toString()
+                                    + "' does not exist."));
         }
     }
 
     @Test
     void testOperationIncompatibleWithTableKind() throws Exception {
         // DELETE on a log table must fail (log tables only accept APPEND).
-        TablePath logTp = TablePath.of("test_db", "mt_w_bad_ct_log");
-        TablePath pkTp = TablePath.of("test_db", "mt_w_bad_ct_pk");
+        TablePath logTp = tableNames.tablePath("test_db", "mt_w_bad_ct_log");
+        TablePath pkTp = tableNames.tablePath("test_db", "mt_w_bad_ct_pk");
         long logId =
                 createTable(
                         logTp,
@@ -414,7 +700,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
 
     @Test
     void testFlushAndClose() throws Exception {
-        TablePath tp = TablePath.of("test_db", "mt_w_flush_close");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_flush_close");
         long tableId =
                 createTable(
                         tp,
@@ -445,7 +731,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         // encoder, and a record tagged with the post-alter schemaId triggers a metadata
         // refresh + encoder rebuild so both batches end up readable with their original
         // shapes.
-        TablePath tp = TablePath.of("test_db", "mt_w_add_column");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_add_column");
         long tableId =
                 createTable(
                         tp,
@@ -527,7 +813,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
     void testWritersAreIsolatedAcrossWriterClients() throws Exception {
         // Each MultiTableWriter owns a dedicated WriterClient, so an outstanding batch of one
         // writer neither fails another writer's schema-bumped write nor is flushed by it.
-        TablePath tp = TablePath.of("test_db", "mt_w_isolated_writer_clients");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_isolated_writer_clients");
         long tableId =
                 createTable(
                         tp,
@@ -592,7 +878,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         // previous schema's records are still buffered, the old-schema batch is closed and a new
         // schema-specific batch is rolled automatically, so no explicit flush() is required at
         // the schema boundary.
-        TablePath tp = TablePath.of("test_db", "mt_w_schema_switch_roll");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_schema_switch_roll");
         long tableId =
                 createTable(
                         tp,
@@ -643,7 +929,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         // Regression test: consecutive records carrying the same historical schemaId must reuse
         // the cached encoding state &mdash; a single schema fetch, no per-row metadata refresh and
         // no per-row flush &mdash; so historical CDC records still batch normally.
-        TablePath tp = TablePath.of("test_db", "mt_w_hist_no_per_row_refresh");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_hist_no_per_row_refresh");
         long tableId =
                 createTable(
                         tp,
@@ -751,7 +1037,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         // table metadata and rebuilds encoders against the latest schema. If after the
         // refresh the record's schemaId is still ahead of the server's schemaId (i.e., the
         // caller is referencing a future / unknown schema), the write must fail.
-        TablePath tp = TablePath.of("test_db", "mt_w_bad_schema_id");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_bad_schema_id");
         long tableId =
                 createTable(
                         tp,
@@ -785,7 +1071,7 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         // than
         // the cached-latest fast path used by testWriteAfterAddColumn (which writes old rows BEFORE
         // the alter, while the cached latest still IS the old schema).
-        TablePath tp = TablePath.of("test_db", "mt_w_historical_schema");
+        TablePath tp = tableNames.tablePath("test_db", "mt_w_historical_schema");
         long tableId =
                 createTable(
                         tp,
@@ -929,6 +1215,30 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
                     }
                 }
             }
+        }
+        return result;
+    }
+
+    private Map<Integer, List<GenericRow>> pollAppendRowsByBucket(TablePath tp, int expected)
+            throws Exception {
+        Map<Integer, List<GenericRow>> result = new HashMap<>();
+        try (Table table = conn.getTable(tp);
+                LogScanner scanner = table.newScan().createLogScanner()) {
+            subscribeFromBeginning(scanner, table);
+            int fieldCount = table.getTableInfo().getRowType().getFieldCount();
+            long deadline = System.currentTimeMillis() + 30_000;
+            int count = 0;
+            while (count < expected && System.currentTimeMillis() < deadline) {
+                ScanRecords records = scanner.poll(Duration.ofSeconds(1));
+                for (TableBucket bucket : records.buckets()) {
+                    for (ScanRecord record : records.records(bucket)) {
+                        result.computeIfAbsent(bucket.getBucket(), ignored -> new ArrayList<>())
+                                .add(copyRow(record.getRow(), fieldCount));
+                        count++;
+                    }
+                }
+            }
+            assertThat(count).isEqualTo(expected);
         }
         return result;
     }

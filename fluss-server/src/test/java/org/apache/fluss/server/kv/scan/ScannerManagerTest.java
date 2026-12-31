@@ -212,15 +212,7 @@ class ScannerManagerTest {
         }
         kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(rows), null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-    }
-
-    @Test
-    void testCreateScanner_emptyBucket_returnsNull() throws Exception {
-        try (ScannerManager manager = createManager()) {
-            ScannerContext context = openAndRegister(manager);
-            assertThat(context).isNull();
-            assertThat(manager.activeScannerCount()).isEqualTo(0);
-        }
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
     }
 
     @Test

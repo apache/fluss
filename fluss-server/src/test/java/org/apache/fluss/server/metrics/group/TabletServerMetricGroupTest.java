@@ -28,11 +28,33 @@ import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /** Tests for {@link TabletServerMetricGroup}. */
 class TabletServerMetricGroupTest {
+
+    @Test
+    void testIndexMetricsSharedUntilLastBucketStops() {
+        TabletServerMetricGroup metrics =
+                new TabletServerMetricGroup(
+                        NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 0);
+        TablePath path = TablePath.of("database", "table");
+        TableBucket first = new TableBucket(2L, 0);
+        TableBucket second = new TableBucket(2L, 1);
+        TableMetricGroup group =
+                metrics.addIndexBucketMetricGroup(path, first, true).getTableMetricGroup();
+        assertThat(metrics.addIndexBucketMetricGroup(path, second, true).getTableMetricGroup())
+                .isSameAs(group);
+        assertThat(
+                        metrics.addIndexBucketMetricGroup(path, new TableBucket(3L, 0), true)
+                                .getTableMetricGroup())
+                .isNotSameAs(group);
+        metrics.removeIndexBucketMetricGroup(first);
+        assertThat(group.bucketGroupsCount()).isEqualTo(1);
+        metrics.removeIndexBucketMetricGroup(second);
+        assertThat(metrics.addIndexBucketMetricGroup(path, first, true).getTableMetricGroup())
+                .isNotSameAs(group);
+        metrics.close();
+    }
 
     @Test
     void testTotalMemoryCountsSharedCacheOnceAcrossRocksDBInstances() {
@@ -40,19 +62,15 @@ class TabletServerMetricGroupTest {
                 new TabletServerMetricGroup(
                         NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 0);
         TablePath tablePath = TablePath.of("database", "table");
-        RocksDBStatistics firstStatistics = mock(RocksDBStatistics.class);
-        RocksDBStatistics secondStatistics = mock(RocksDBStatistics.class);
-        when(firstStatistics.getTotalMemoryUsage()).thenReturn(10L);
-        when(secondStatistics.getTotalMemoryUsage()).thenReturn(20L);
 
         metricGroup
                 .addTableBucketMetricGroup(
                         PhysicalTablePath.of(tablePath), new TableBucket(1L, 0), true)
-                .registerRocksDBStatistics(firstStatistics);
+                .registerRocksDBStatistics(statistics(10L));
         metricGroup
                 .addTableBucketMetricGroup(
                         PhysicalTablePath.of(tablePath), new TableBucket(1L, 1), true)
-                .registerRocksDBStatistics(secondStatistics);
+                .registerRocksDBStatistics(statistics(20L));
         metricGroup.setSharedBlockCacheMetrics(() -> 100L, () -> 5L, 256L);
 
         assertThat(gaugeValue(metricGroup, MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL)).isEqualTo(130L);
@@ -87,6 +105,33 @@ class TabletServerMetricGroupTest {
         assertThat(gaugeValue(metricGroup, MetricNames.KV_WAL_MEMORY_POOL_USAGE)).isEqualTo(100L);
         assertThat(gaugeValue(metricGroup, MetricNames.KV_WAL_MEMORY_POOL_CAPACITY))
                 .isEqualTo(256L);
+    }
+
+    @Test
+    void testTotalMemoryIncludesIndexUntilBucketStops() {
+        TabletServerMetricGroup metrics =
+                new TabletServerMetricGroup(
+                        NOPMetricRegistry.INSTANCE, "cluster", "rack", "host", 0);
+        TablePath path = TablePath.of("database", "table");
+        TableBucket index = new TableBucket(2L, 0);
+        metrics.setSharedBlockCacheMetrics(() -> 100L, () -> 5L, 256L);
+        metrics.addTableBucketMetricGroup(PhysicalTablePath.of(path), new TableBucket(1L, 0), true)
+                .registerRocksDBStatistics(statistics(10L));
+        metrics.addIndexBucketMetricGroup(path, index, true)
+                .registerRocksDBStatistics(statistics(20L));
+        assertThat(gaugeValue(metrics, MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL)).isEqualTo(130L);
+        metrics.removeIndexBucketMetricGroup(index);
+        assertThat(gaugeValue(metrics, MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL)).isEqualTo(110L);
+        metrics.close();
+    }
+
+    private static RocksDBStatistics statistics(long usage) {
+        return new RocksDBStatistics(null, null, null, null, null) {
+            @Override
+            public long getTotalMemoryUsage() {
+                return usage;
+            }
+        };
     }
 
     private static Object gaugeValue(TabletServerMetricGroup metricGroup, String metricName) {

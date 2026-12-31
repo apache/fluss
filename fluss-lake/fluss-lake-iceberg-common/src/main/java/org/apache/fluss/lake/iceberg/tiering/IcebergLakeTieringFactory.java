@@ -59,7 +59,8 @@ public class IcebergLakeTieringFactory
         Catalog icebergCatalog = icebergCatalogProvider.get();
         try {
             Table icebergTable = icebergCatalog.loadTable(toIceberg(tableInfo.getLakeTablePath()));
-            IcebergPartitionSpecValidator.validate(icebergTable, tableInfo);
+            IcebergPartitionSpecValidator.validate(
+                    icebergTable.schema(), icebergTable.spec(), tableInfo);
         } finally {
             if (icebergCatalog instanceof AutoCloseable) {
                 IOUtils.closeQuietly(
@@ -76,8 +77,7 @@ public class IcebergLakeTieringFactory
     @Override
     public LakeCommitter<IcebergWriteResult, IcebergCommittable> createLakeCommitter(
             CommitterInitContext committerInitContext) throws IOException {
-        return new IcebergLakeCommitter(
-                icebergCatalogProvider, committerInitContext.tableInfo().getLakeTablePath());
+        return new IcebergLakeCommitter(icebergCatalogProvider, committerInitContext);
     }
 
     @Override

@@ -108,7 +108,9 @@ DELETE FROM pk_table WHERE shop_id = 10000 AND user_id = 123456;
 DELETE FROM pk_table WHERE total_amount > 100;
 ```
 
-If the `WHERE` clause consists only of equality predicates on every primary key column, the row is deleted directly by primary key. Otherwise, Fluss scans the table (pruned by any partition column predicates) and deletes all matching rows.
+If the table has no sequence groups and the `WHERE` clause consists only of equality predicates on every primary key column, the row is deleted directly by primary key. Otherwise, Fluss scans the table (pruned by any partition column predicates) and processes all matching rows.
+
+For tables with [Sequence Groups](/table-design/table-types/pk-table.md#sequence-groups), `DELETE FROM` clears protected columns and retains the row and its sequence values unless a group that accepts the delete has `sequence-group.<name>.remove-record-on-delete` enabled.
 
 :::note
 `DELETE FROM` respects the table's `table.delete.behavior` option: `disable` rejects the statement, and `ignore` succeeds without deleting any rows.
@@ -134,6 +136,8 @@ If the `WHERE` clause consists only of equality predicates on every primary key 
 
 :::note
 Primary key columns cannot be updated. For partitioned primary-key tables this includes the partition columns, which are always part of the primary key.
+
+`UPDATE` cannot modify sequence columns or the columns they protect. To correct values in a sequence group, use a [partial-column `INSERT INTO`](/table-design/table-types/pk-table.md#correcting-values-with-flink-sql).
 :::
 
 :::caution

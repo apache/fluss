@@ -29,6 +29,7 @@ import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandler;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInitializer;
+import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 
 import org.junit.jupiter.api.Test;
 
@@ -65,11 +66,19 @@ class NettyServerShutdownTest {
                         Collections.singletonList(testingProtocol(handler, channels)));
         TestingRequest first = new TestingRequest();
         TestingRequest second = new TestingRequest();
+        TestingRequest follower = new TestingRequest();
+        EmbeddedChannel firstChannel = new EmbeddedChannel();
+        EmbeddedChannel secondChannel = new EmbeddedChannel();
         try {
             server.start();
             assertThat(channels).hasSize(2);
-            channels.get(0)[0].putRequest(first);
-            channels.get(1)[0].putRequest(second);
+            RequestChannel firstGroup = channels.get(0)[0];
+            RequestChannel secondGroup = channels.get(1)[0];
+            RequestChannel.Connection firstConnection = firstGroup.newConnection(firstChannel);
+            RequestChannel.Connection secondConnection = secondGroup.newConnection(secondChannel);
+            firstConnection.enqueue(first);
+            firstConnection.enqueue(follower);
+            secondConnection.enqueue(second);
             first.started.get(10, TimeUnit.SECONDS);
             second.started.get(10, TimeUnit.SECONDS);
 
@@ -85,14 +94,20 @@ class NettyServerShutdownTest {
             assertThat(handler.closeCalls).hasValue(0);
 
             second.release.complete(null);
+            follower.started.get(10, TimeUnit.SECONDS);
+            assertThat(closed).isNotDone();
+            follower.release.complete(null);
             CompletableFuture.allOf(closed, closedAgain).get(10, TimeUnit.SECONDS);
             assertThat(first.bufferReleased).isCompleted();
             assertThat(second.bufferReleased).isCompleted();
             server.closeAsync().get(10, TimeUnit.SECONDS);
             assertThat(handler.closeCalls).hasValue(1);
         } finally {
+            firstChannel.finishAndReleaseAll();
+            secondChannel.finishAndReleaseAll();
             first.release.complete(null);
             second.release.complete(null);
+            follower.release.complete(null);
             server.closeAsync().handle((ignored, failure) -> null).get(10, TimeUnit.SECONDS);
         }
     }

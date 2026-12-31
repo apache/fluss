@@ -67,7 +67,7 @@ class RocksDBKvBuilderTest {
                                 tempDir.toFile(),
                                 rocksDBResourceContainer,
                                 rocksDBResourceContainer.getColumnOptions())
-                        .setCompactionFilterFactory(filterFactory);
+                        .setCompactionFilterFactorySupplier(() -> filterFactory);
 
         try {
             try (RocksDBKv ignored = rocksDBKvBuilder.build()) {
@@ -90,7 +90,7 @@ class RocksDBKvBuilderTest {
                                 null,
                                 rocksDBResourceContainer,
                                 rocksDBResourceContainer.getColumnOptions())
-                        .setCompactionFilterFactory(filterFactory);
+                        .setCompactionFilterFactorySupplier(() -> filterFactory);
 
         try {
             assertThatThrownBy(rocksDBKvBuilder::build).isInstanceOf(KvBuildingException.class);

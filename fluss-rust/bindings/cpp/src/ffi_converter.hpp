@@ -28,6 +28,17 @@
 namespace fluss {
 namespace utils {
 
+inline ffi::FfiConsumerGroupOptions to_ffi_group_options(const ConsumerGroupOptions* group,
+                                                         const ConsumerOffsetOptions& options) {
+    if (!group) return {};
+    return {true,
+            rust::String(group->group_id),
+            group->timeout_ms,
+            options.auto_commit_enabled,
+            options.auto_commit_interval_ms,
+            rust::String(options.auto_offset_reset)};
+}
+
 /// Flattened view of an `ARRAY<ARRAY<...<scalar>>>` element type, used by the
 /// data-writer path: `nesting` counts the ARRAY wrappers stripped to reach the
 /// leaf scalar, which `leaf_*` describe. A non-array input yields `nesting == 0`
@@ -124,6 +135,8 @@ inline DataType scalar_node_to_data_type(const ffi::FfiTypeNode& node) {
             return DataType::String();
         case TypeId::Bytes:
             return DataType::Bytes();
+        case TypeId::Variant:
+            return DataType::Variant();
         case TypeId::Date:
             return DataType::Date();
         case TypeId::Time:
@@ -231,6 +244,7 @@ inline ffi::FfiConfig to_ffi_config(const Configuration& config) {
     ffi_config.scanner_log_fetch_min_bytes = config.scanner_log_fetch_min_bytes;
     ffi_config.scanner_log_fetch_wait_max_time_ms = config.scanner_log_fetch_wait_max_time_ms;
     ffi_config.scanner_log_fetch_max_bytes_for_bucket = config.scanner_log_fetch_max_bytes_for_bucket;
+    ffi_config.scanner_log_check_crc = config.scanner_log_check_crc;
     ffi_config.writer_batch_timeout_ms = config.writer_batch_timeout_ms;
     ffi_config.writer_enable_idempotence = config.writer_enable_idempotence;
     ffi_config.writer_max_inflight_requests_per_bucket =
@@ -248,12 +262,15 @@ inline ffi::FfiConfig to_ffi_config(const Configuration& config) {
     ffi_config.security_sasl_username = rust::String(config.security_sasl_username);
     ffi_config.security_sasl_password = rust::String(config.security_sasl_password);
     ffi_config.lookup_queue_size = config.lookup_queue_size;
+    ffi_config.lookup_max_pending_operations = config.lookup_max_pending_operations;
     ffi_config.lookup_max_batch_size = config.lookup_max_batch_size;
     ffi_config.lookup_batch_timeout_ms = config.lookup_batch_timeout_ms;
     ffi_config.lookup_max_inflight_requests = config.lookup_max_inflight_requests;
     ffi_config.lookup_max_retries = config.lookup_max_retries;
     ffi_config.lookup_retry_backoff_ms = config.lookup_retry_backoff_ms;
     ffi_config.lookup_retry_max_backoff_ms = config.lookup_retry_max_backoff_ms;
+    ffi_config.filesystem_security_token_renewal_backoff_ms =
+        config.filesystem_security_token_renewal_backoff_ms;
     return ffi_config;
 }
 

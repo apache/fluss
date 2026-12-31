@@ -28,7 +28,7 @@ admin.create_table(&table_path, &table_descriptor, true).await?;
 ## Upserting Records
 
 ```rust
-use fluss::row::{GenericRow, InternalRow};
+use fluss::row::GenericRow;
 
 let table = conn.get_table(&table_path).await?;
 let table_upsert = table.new_upsert()?;
@@ -71,10 +71,11 @@ upsert_writer.flush().await?;
 
 ## Partial Updates
 
-Update only specific columns while preserving others.
+Update only specific columns while preserving others. Select the columns by
+index as shown below, or replace the first line with
+`let partial_upsert = table_upsert.partial_update_with_column_names(&["id", "age"])?;`.
 
 ```rust
-// By column indices
 let partial_upsert = table_upsert.partial_update(Some(vec![0, 2]))?;
 let partial_writer = partial_upsert.create_writer()?;
 
@@ -85,13 +86,52 @@ row.set_field(2, 27i64);   // age (will be updated)
 
 partial_writer.upsert(&row)?;
 partial_writer.flush().await?;
-
-// By column names
-let partial_upsert = table_upsert.partial_update_with_column_names(&["id", "age"])?;
-let partial_writer = partial_upsert.create_writer()?;
 ```
 
+## Using Auto-Increment Columns
+
+Use a string key such as `uid` to look up a numeric ID assigned by the server.
+In this separate table, `uid_int` is a non-key `BIGINT` column (`INT` also works).
+Create a partial-update writer that omits `uid_int`. A full-row writer is rejected,
+even if you intend to pass a null value.
+
+```rust
+use fluss::row::DataGetters;
+
+let schema = Schema::builder()
+    .column("uid", DataTypes::string())
+    .column("region", DataTypes::string())
+    .column("uid_int", DataTypes::bigint())
+    .primary_key(vec!["uid"])?
+    .enable_auto_increment("uid_int")?
+    .build()?;
+let path = TablePath::new("fluss", "user_ids");
+let descriptor = TableDescriptor::builder().schema(schema).build()?;
+admin.create_table(&path, &descriptor, false).await?;
+let user_ids_table = conn.get_table(&path).await?;
+
+let writer = user_ids_table.new_upsert()?
+    .partial_update_with_column_names(&["uid", "region"])?
+    .create_writer()?;
+let mut row = GenericRow::new(3);
+row.set_field(0, "alice");
+row.set_field(1, "eu");
+writer.upsert(&row)?.await?;
+
+let mut key = GenericRow::new(1);
+key.set_field(0, "alice");
+let lookuper = user_ids_table.new_lookup()?.create_lookuper()?;
+let result = lookuper.lookup(&key).await?;
+if let Some(row) = result.get_single_row()? {
+    println!("uid_int={}", row.get_long(2)?);
+}
+```
+
+See the [complete example](https://github.com/apache/fluss/blob/main/fluss-rust/crates/examples/src/example_auto_increment_table.rs) for multiple keys.
+
 ## Looking Up Records
+
+Look up the integer key `1` in the original `users` table.
 
 ```rust
 let lookuper = table.new_lookup()?.create_lookuper()?;
@@ -133,6 +173,7 @@ to stream CDC events. Each `ScanRecord` carries a `ChangeType`:
 
 ```rust
 use fluss::client::EARLIEST_OFFSET;
+use fluss::row::DataGetters as _;
 use std::time::Duration;
 
 let table = conn.get_table(&table_path).await?;
@@ -160,8 +201,41 @@ loop {
 
 With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a
 key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only
-`+U` on update. To resume from a previously committed position rather than the
-start, `subscribe` at a specific offset instead of `EARLIEST_OFFSET`.
+`+U` on update. To resume from a group’s saved position, see [Consumer Groups](./consumer-groups.md).
+
+## Reading a KV Snapshot
+
+For a primary key table with the `COMPACTED` KV format, enable the `kv-snapshot`
+feature of `fluss-rs` and the [storage backend](../installation.md#feature-flags)
+that holds the snapshot. This example reads one persisted snapshot of bucket 0 on
+a non-partitioned table. It does not include changes made after the snapshot.
+
+```rust
+use fluss::metadata::TableBucket;
+
+let latest = admin.get_latest_kv_snapshots(table.table_path(), None).await?;
+let snapshot_id = latest.latest_snapshots.iter()
+    .find(|s| s.bucket_id == 0)
+    .and_then(|s| s.snapshot_id);
+if let Some(id) = snapshot_id {
+    let bucket = TableBucket::new(latest.table_id, 0);
+    let mut reader = table.create_kv_snapshot_reader(bucket, id).await?;
+    while let Some(batch) = reader.next_batch(1024).await? {
+        println!("{} rows", batch.num_rows());
+    }
+    let next = reader.log_offset();
+    reader.close();
+    let scanner = table.new_scan().create_log_scanner()?;
+    scanner.subscribe(0, next).await?;
+    // Continue with the changelog polling loop above.
+} else {
+    println!("No persisted snapshot for bucket 0 yet");
+}
+```
+
+Start the changelog at `log_offset()` itself: it already points past the snapshot.
+The download lease protects the snapshot files, not the log. To combine a snapshot
+and its log tail into a current view, see [UnionRead](./union-read.md).
 
 ## Prefix Lookup
 

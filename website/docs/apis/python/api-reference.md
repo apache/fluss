@@ -14,14 +14,22 @@ Complete API reference for the Fluss Python client.
 | `writer_request_max_size`             | `writer.request-max-size`             | Get/set max request size in bytes                                                       |
 | `writer_acks`                         | `writer.acks`                         | Get/set acknowledgment setting (`"all"` for all replicas)                               |
 | `writer_retries`                      | `writer.retries`                      | Get/set number of retries on failure                                                    |
+| `writer_enable_idempotence` | `writer.enable-idempotence` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. Default: `true`. |
+| `writer_max_inflight_requests_per_bucket` | `writer.max-inflight-requests-per-bucket` | Maximum concurrent requests per bucket for idempotent writes. Default: `5`. |
+| `writer_retry_backoff_ms` | `writer.retry-backoff-ms` | Initial delay in ms before retrying a batch rejected with a retriable error. Default: `100`. |
+| `writer_retry_max_backoff_ms` | `writer.retry-max-backoff-ms` | Exponential backoff cap in ms **before** ±20% jitter. With the default cap of 1,000 ms, the actual delay can approach 1,200 ms. |
+| `writer_buffer_memory_size` | `writer.buffer.memory-size` | Write buffer in bytes shared across the connection (64 MiB). Must fit at least one batch. Default: `67108864`. |
+| `writer_buffer_wait_timeout_ms` | `writer.buffer.wait-timeout-ms` | Maximum wait for free buffer space in ms. Zero fails immediately if full. Default: unlimited. |
 | `writer_batch_size`                   | `writer.batch-size`                   | Get/set write batch size in bytes. Upper bound when dynamic sizing is on; fixed batch size when off |
 | `writer_dynamic_batch_size_enabled`   | `writer.dynamic-batch-size.enabled`   | Get/set whether the per-table dynamic batch size estimator is enabled (default `true`)  |
 | `writer_dynamic_batch_size_min`       | `writer.dynamic-batch-size-min`       | Get/set the lower bound for the dynamic batch size estimator (default 256 KB; ignored when disabled) |
 | `writer_batch_timeout_ms`             | `writer.batch-timeout-ms`             | Get/set max time in ms to wait for a writer batch to fill up before sending             |
+| `writer_kv_backpressure_max_throttle_ms` | `writer.kv-backpressure.max-throttle-ms` | Get/set maximum per-bucket KV backpressure throttle in milliseconds (default `3000`) |
 | `writer_bucket_no_key_assigner`       | `writer.bucket.no-key-assigner`       | Get/set bucket assignment strategy (`"sticky"` or `"round_robin"`)                      |
 | `writer_dynamic_create_partition_enabled` | `writer.dynamic-create-partition.enabled` | Get/set whether a write creates a partition that doesn't exist yet (default `true`); when `false`, such writes fail with `ErrorCode.PARTITION_NOT_EXISTS` |
 | `scanner_remote_log_prefetch_num`     | `scanner.remote-log.prefetch-num`     | Get/set number of remote log segments to prefetch                                       |
 | `remote_file_download_thread_num`     | `remote-file.download-thread-num`     | Get/set number of threads for remote log downloads                                      |
+| `filesystem_security_token_renewal_backoff_ms` | `filesystem.security-token.renewal-backoff-ms` | Positive retry delay in milliseconds after a failed filesystem token renewal (default `30000`). Until the first token is obtained, the delay is capped at 5 seconds for all errors. |
 | `scanner_remote_log_read_concurrency` | `scanner.remote-log.read-concurrency` | Get/set streaming read concurrency within a remote log file                             |
 | `scanner_io_tmp_dir`                  | `scanner.io.tmpdir`                  | Parent for remote log downloads; `None` uses the OS temporary directory plus `/fluss`                |
 | `scanner_log_max_poll_records`        | `scanner.log.max-poll-records`        | Get/set max number of records returned in a single poll()                               |
@@ -29,6 +37,7 @@ Complete API reference for the Fluss Python client.
 | `scanner_log_fetch_min_bytes`         | `scanner.log.fetch.min-bytes`         | Get/set minimum bytes the server must accumulate before returning a fetch response      |
 | `scanner_log_fetch_wait_max_time_ms`  | `scanner.log.fetch.wait-max-time-ms`  | Get/set maximum time (ms) the server may wait to satisfy min-bytes                      |
 | `scanner_log_fetch_max_bytes_for_bucket` | `scanner.log.fetch.max-bytes-for-bucket` | Get/set maximum bytes per fetch response per bucket for LogScanner                |
+| `scanner_log_check_crc`               | `scanner.log.check-crc`               | Get/set whether the CRC of fetched log batches is checked (default `true`); batches the server projected are not checked |
 | `lookup_queue_size`                   | `lookup.queue-size`                   | Get/set send queue capacity; new lookups wait when it is full. Each bucket also holds up to this many lookups while waiting for a leader; additional lookups for that bucket fail immediately with a buffer exhaustion error (default `25600`) |
 | `lookup_max_batch_size`               | `lookup.max-batch-size`               | Get/set maximum number of lookups merged into one request (default `128`)               |
 | `lookup_batch_timeout_ms`             | `lookup.batch-timeout-ms`             | Get/set maximum time in ms a lookup waits for its batch to fill (default `100`)         |
@@ -42,6 +51,7 @@ Complete API reference for the Fluss Python client.
 | `security_sasl_mechanism`             | `security.sasl.mechanism`             | Get/set SASL mechanism (only `"PLAIN"` is supported)                                    |
 | `security_sasl_username`              | `security.sasl.username`              | Get/set SASL username (required when protocol is `"sasl"`)                              |
 | `security_sasl_password`              | `security.sasl.password`              | Get/set SASL password (required when protocol is `"sasl"`)                              |
+| `security_sasl_authorization_id`      | `security.sasl.authorization-id`      | Get/set the SASL/PLAIN user to act as; requires a server-side proxy grant. `None` or empty uses the authenticated user |
 
 ## `FlussConnection`
 
@@ -108,6 +118,7 @@ Supports `async with` statement (async context manager).
 
 | Method                                                   |  Description                                                        |
 |----------------------------------------------------------|---------------------------------------------------------------------|
+| `.with_fixed_schema(fixed_schema: bool) -> TableScan` | Align log batches to the scanner schema. Defaults to `False`; projections always use a fixed schema. |
 | `.project(indices) -> TableScan`                         | Project columns by index                                            |
 | `.project_by_name(names) -> TableScan`                   | Project columns by name                                             |
 | `.limit(n) -> TableScan`                                 | Set a positive row limit (enables `create_bucket_batch_scanner`; rejected by log scanners) |
@@ -241,8 +252,8 @@ Builder for creating a `PrefixLookuper`. Obtain via `TableLookup.lookup_by(colum
 | `.unsubscribe_partition(partition_id, bucket_id)`             | Unsubscribe from a partition bucket                                              |
 | `await .poll(timeout_ms) -> ScanRecords`                      | Poll individual records (record scanner only)                                    |
 | `await .poll_arrow(timeout_ms) -> pa.Table`                   | Poll as Arrow Table (batch scanner only)                                         |
-| `await .poll_record_batch(timeout_ms) -> list[RecordBatch]`   | Poll batches with metadata (batch scanner only)                                  |
-| `.to_arrow_batch_reader() -> pa.RecordBatchReader`            | Lazy Arrow RecordBatchReader reading until latest offsets (batch scanner only)    |
+| `await .poll_record_batch(timeout_ms) -> list[RecordBatch]`   | Poll batches with [per-bucket offsets](./example/log-tables.md#saving-progress-per-bucket) and schema IDs (batch scanner only)                                  |
+| `.to_arrow_batch_reader() -> pa.RecordBatchReader`            | [Blocking reader](./example/log-tables.md#reading-one-arrow-batch-at-a-time) up to the latest offsets at creation (batch scanner only). |
 | `await .to_arrow() -> pa.Table`                               | Read all subscribed data as Arrow Table (batch scanner only)                     |
 | `await .to_pandas() -> pd.DataFrame`                          | Read all subscribed data as DataFrame (batch scanner only)                       |
 
@@ -337,10 +348,11 @@ for record in scan_records:
 no single timestamp, which is the case for a limit scan because it merges several
 log batches into one Arrow batch.
 
-`.schema_id` is the ID of the schema the log batch was written with. It can differ
-from the schema of the batch's columns, because by default the scanner aligns every
-batch to the table schema it was created with. It is `fluss.NO_SCHEMA_ID` (`-1`)
-for a limit scan, which merges several log batches into one.
+`.schema_id` identifies the schema used to write the log batch. By default,
+unprojected `poll_record_batch()` results can retain different write-time schemas.
+With a projection or [`with_fixed_schema(True)`](./example/log-tables.md#reading-after-a-schema-change),
+the returned columns can differ from the source schema. A limit scan combines batches
+and reports `fluss.NO_SCHEMA_ID` (`-1`).
 
 ## `Schema`
 

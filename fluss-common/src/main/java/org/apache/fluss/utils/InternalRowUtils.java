@@ -140,6 +140,78 @@ public class InternalRowUtils {
     }
 
     /**
+     * Compares a field in two rows. Callers must ensure both rows have a non-null value at the
+     * field position.
+     */
+    @FunctionalInterface
+    public interface FieldComparator {
+        /**
+         * Returns a negative value, zero, or a positive value as the first field compares to the
+         * second.
+         */
+        int compare(InternalRow x, InternalRow y);
+    }
+
+    /** Creates a comparator for non-null values at the given field position. */
+    public static FieldComparator createFieldComparator(DataType fieldType, int fieldPos) {
+        DataTypeRoot type = fieldType.getTypeRoot();
+        switch (type) {
+            case BOOLEAN:
+                return (x, y) -> Boolean.compare(x.getBoolean(fieldPos), y.getBoolean(fieldPos));
+            case TINYINT:
+                return (x, y) -> Byte.compare(x.getByte(fieldPos), y.getByte(fieldPos));
+            case SMALLINT:
+                return (x, y) -> Short.compare(x.getShort(fieldPos), y.getShort(fieldPos));
+            case INTEGER:
+            case DATE:
+            case TIME_WITHOUT_TIME_ZONE:
+                return (x, y) -> Integer.compare(x.getInt(fieldPos), y.getInt(fieldPos));
+            case BIGINT:
+                return (x, y) -> Long.compare(x.getLong(fieldPos), y.getLong(fieldPos));
+            case FLOAT:
+                return (x, y) -> Float.compare(x.getFloat(fieldPos), y.getFloat(fieldPos));
+            case DOUBLE:
+                return (x, y) -> Double.compare(x.getDouble(fieldPos), y.getDouble(fieldPos));
+            case DECIMAL:
+            case CHAR:
+            case STRING:
+            case BINARY:
+            case BYTES:
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                InternalRow.FieldGetter getter = InternalRow.createFieldGetter(fieldType, fieldPos);
+                return (x, y) -> compare(getter.getFieldOrNull(x), getter.getFieldOrNull(y), type);
+            default:
+                throw new IllegalArgumentException("Incomparable type: " + type);
+        }
+    }
+
+    /** Returns whether {@link #compare(Object, Object, DataTypeRoot)} supports this type. */
+    public static boolean isComparable(DataTypeRoot type) {
+        switch (type) {
+            case BOOLEAN:
+            case TINYINT:
+            case SMALLINT:
+            case INTEGER:
+            case BIGINT:
+            case FLOAT:
+            case DOUBLE:
+            case DECIMAL:
+            case CHAR:
+            case STRING:
+            case BINARY:
+            case BYTES:
+            case DATE:
+            case TIME_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
      * Compares two objects based on their data type.
      *
      * @param x the first object
@@ -151,6 +223,9 @@ public class InternalRowUtils {
     public static int compare(Object x, Object y, DataTypeRoot type) {
         int ret;
         switch (type) {
+            case BOOLEAN:
+                ret = Boolean.compare((boolean) x, (boolean) y);
+                break;
             case DECIMAL:
                 Decimal xDD = (Decimal) x;
                 Decimal yDD = (Decimal) y;

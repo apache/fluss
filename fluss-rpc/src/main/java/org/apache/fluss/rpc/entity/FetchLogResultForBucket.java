@@ -36,8 +36,10 @@ public class FetchLogResultForBucket extends ResultForBucket {
     private final @Nullable RemoteLogFetchInfo remoteLogFetchInfo;
     private final @Nullable LogRecords records;
     private final long highWatermark;
+    @Nullable private final Long syncIndexWatermark;
     private final long filteredEndOffset;
     private final long minRetainOffset;
+    private final long allIndexAckedOffset;
 
     private FetchLogResultForBucket(
             TableBucket tableBucket,
@@ -46,13 +48,17 @@ public class FetchLogResultForBucket extends ResultForBucket {
             long highWatermark,
             long filteredEndOffset,
             long minRetainOffset,
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark,
             ApiError error) {
         super(tableBucket, error);
         this.remoteLogFetchInfo = remoteLogFetchInfo;
         this.records = records;
         this.highWatermark = highWatermark;
+        this.syncIndexWatermark = syncIndexWatermark;
         this.filteredEndOffset = filteredEndOffset;
         this.minRetainOffset = minRetainOffset;
+        this.allIndexAckedOffset = allIndexAckedOffset;
     }
 
     /** Creates a successful local fetch result. */
@@ -62,6 +68,19 @@ public class FetchLogResultForBucket extends ResultForBucket {
             long highWatermark,
             long filteredEndOffset,
             long minRetainOffset) {
+        return records(
+                tableBucket, records, highWatermark, filteredEndOffset, minRetainOffset, -1L, null);
+    }
+
+    /** Creates a local fetch result with follower offsets. */
+    public static FetchLogResultForBucket records(
+            TableBucket tableBucket,
+            LogRecords records,
+            long highWatermark,
+            long filteredEndOffset,
+            long minRetainOffset,
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
         checkArgument(minRetainOffset >= -1L, "Min retain offset must be at least -1.");
         return new FetchLogResultForBucket(
                 tableBucket,
@@ -70,19 +89,34 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 highWatermark,
                 filteredEndOffset,
                 minRetainOffset,
+                allIndexAckedOffset,
+                syncIndexWatermark,
                 ApiError.NONE);
     }
 
     /** Creates a successful remote fetch result. */
     public static FetchLogResultForBucket remote(
             TableBucket tableBucket, RemoteLogFetchInfo remoteLogFetchInfo, long highWatermark) {
+        return remote(tableBucket, remoteLogFetchInfo, highWatermark, -1L, -1L, null);
+    }
+
+    /** Creates a remote fetch result with follower offsets. */
+    public static FetchLogResultForBucket remote(
+            TableBucket tableBucket,
+            RemoteLogFetchInfo remoteLogFetchInfo,
+            long highWatermark,
+            long minRetainOffset,
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
         return new FetchLogResultForBucket(
                 tableBucket,
                 checkNotNull(remoteLogFetchInfo, "remote log fetch info can not be null"),
                 null,
                 highWatermark,
                 -1L,
-                -1L,
+                minRetainOffset,
+                allIndexAckedOffset,
+                syncIndexWatermark,
                 ApiError.NONE);
     }
 
@@ -90,12 +124,21 @@ public class FetchLogResultForBucket extends ResultForBucket {
     public static FetchLogResultForBucket empty(
             TableBucket tableBucket, long highWatermark, long filteredEndOffset) {
         return new FetchLogResultForBucket(
-                tableBucket, null, null, highWatermark, filteredEndOffset, -1L, ApiError.NONE);
+                tableBucket,
+                null,
+                null,
+                highWatermark,
+                filteredEndOffset,
+                -1L,
+                -1L,
+                null,
+                ApiError.NONE);
     }
 
     /** Creates a failed fetch result. */
     public static FetchLogResultForBucket error(TableBucket tableBucket, ApiError error) {
-        return new FetchLogResultForBucket(tableBucket, null, null, -1L, -1L, -1L, error);
+        return new FetchLogResultForBucket(
+                tableBucket, null, null, -1L, -1L, -1L, -1L, null, error);
     }
 
     /**
@@ -129,6 +172,17 @@ public class FetchLogResultForBucket extends ResultForBucket {
         return highWatermark;
     }
 
+    /** Returns the exclusive SYNC read limit when supplied by the server. */
+    @Nullable
+    public Long getSyncIndexWatermark() {
+        return syncIndexWatermark;
+    }
+
+    /** Returns the exclusive offset visible to the reader. */
+    public long getReadBoundaryOffset() {
+        return syncIndexWatermark != null ? syncIndexWatermark : highWatermark;
+    }
+
     /**
      * Returns whether a filtered end offset is set, indicating that server-side filtering was
      * applied and all batches were filtered out.
@@ -145,13 +199,26 @@ public class FetchLogResultForBucket extends ResultForBucket {
         return filteredEndOffset;
     }
 
-    /** Returns whether a KV snapshot retention boundary is included in this fetch result. */
+    /** Returns whether the leader supplied a WAL retention boundary. */
     public boolean hasMinRetainOffset() {
         return minRetainOffset >= 0;
     }
 
-    /** Returns the KV snapshot retention boundary included in this fetch result. */
+    /** Returns the leader's safe WAL retention boundary, or -1 if absent. */
     public long getMinRetainOffset() {
         return minRetainOffset;
+    }
+
+    /** Returns whether the leader supplied index progress, including zero. */
+    public boolean hasAllIndexAckedOffset() {
+        return allIndexAckedOffset >= 0;
+    }
+
+    /**
+     * Returns the exclusive end of the source prefix acknowledged by every secondary index,
+     * including ASYNC indexes. Zero is valid and -1 indicates an absent field.
+     */
+    public long getAllIndexAckedOffset() {
+        return allIndexAckedOffset;
     }
 }

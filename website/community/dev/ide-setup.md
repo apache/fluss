@@ -227,6 +227,8 @@ run configuration, or create a test that calls the `main()` method of the exampl
 For the Rust client under `fluss-rust/`, we recommend [RustRover](https://www.jetbrains.com/rust/).
 
 1. Open RustRover, choose **Open**, and select the `fluss-rust/` directory as the project root so Cargo resolves the workspace.
-2. RustRover uses the toolchain pinned in `fluss-rust/rust-toolchain.toml` (install it with `rustup` if prompted).
+2. RustRover uses the toolchain selected by `fluss-rust/rust-toolchain.toml` (install it with `rustup` if prompted).
 3. Enable **Rustfmt** and **Clippy** under Settings → Rust so local formatting and lints match CI (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`).
-4. Apply the Apache license header to new files — the boilerplate is in `fluss-rust/copyright.txt`; configure it under Settings → Editor → Copyright.
+4. Under Settings → Editor → Copyright → Copyright Profiles, create an Apache profile using
+   `fluss-rust/copyright.txt`. Select it as the default and choose line comments under
+   Copyright → Formatting → Rust.

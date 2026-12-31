@@ -40,7 +40,7 @@ CALL [catalog_name.]sys.add_acl(
 
 - `resource` (required): The resource to grant permissions on. Use `cluster`, `database:<database_name>`, `table:<database_name>.<table_name>`, or `group:<group_id>`. Legacy forms such as `cluster.<database_name>` remain supported. A concrete group ID uses the same naming rules as a table name: 1–200 ASCII letters, digits, underscores, or hyphens, and must not start with `__`.
 - `permission` (required): The permission type to grant. Valid values are `'ALLOW'` or `'DENY'`.
-- `principal` (required): The principal to grant permissions to, in the format `'Type:Name'` (e.g., `'User:Alice'`).
+- `principal` (required): The principal to grant permissions to, in the format `'Type:Name'` (e.g., `'User:Alice'`). The name may contain colons, e.g. `'User:spiffe://example.org/fluss'`.
 - `operation` (required): The operation type to grant. Valid values include `'READ'`, `'WRITE'`, `'CREATE'`, `'DELETE'`, `'ALTER'`, `'DESCRIBE'`, `'CLUSTER_ACTION'`, `'IDEMPOTENT_WRITE'`.
 - `host` (optional): The host from which the principal can access the resource. Defaults to `'*'` (all hosts).
 
@@ -621,18 +621,20 @@ CALL [catalog_name.]sys.list_rebalance(
 
 - `rebalanceId` (optional): The rebalance ID to query. If omitted, returns the progress of the most recent rebalance operation. The rebalance ID is returned when calling the `rebalance` procedure.
 
-**Returns:** An array of strings containing:
-- Rebalance ID: The unique identifier of the rebalance operation
-- Rebalance total status: The overall status of the rebalance. Possible values are:
+**Returns:** At most one row with the following columns:
+- `rebalance_id`: The unique identifier of the rebalance operation
+- `rebalance_status`: The overall status of the rebalance. Possible values are:
     - `NOT_STARTED`: The rebalance has been created but not yet started
     - `REBALANCING`: The rebalance is currently in progress
     - `COMPLETED`: The rebalance has successfully completed
     - `FAILED`: The rebalance has failed
     - `CANCELED`: The rebalance has been canceled
-- Rebalance progress: The completion percentage (e.g., `75.5%`)
-- Rebalance detail progress for bucket: Detailed progress information for each bucket being moved
+- `rebalance_progress`: The completion percentage (e.g., `75.5%`)
+- `rebalance_plan`: Detailed progress information for each bucket being moved, as JSON
+- `started_at`: The time the rebalance was started, rendered in the session time zone (set `table.local-time-zone` to control it). `NULL` if unknown
+- `completed_at`: The time the rebalance reached a final status, rendered in the session time zone (set `table.local-time-zone` to control it). `NULL` while the rebalance is still in progress
 
-If no rebalance is found, returns empty line.
+If no rebalance has run, returns no rows.
 
 **Example:**
 
@@ -736,6 +738,36 @@ An example result after `ALTER TABLE my_db.orders SET ('bucket.num' = '8')` on a
 +I[1001, 2024-01, 4]
 +I[1002, 2024-02, 4]
 +I[1003, 2024-03, 8]
+```
+
+## Lake Table Procedures
+
+### enable_fluss_on_lake_table
+
+Create a datalake-enabled Fluss table from an existing Paimon table.
+See [Enable Fluss on an Existing Paimon Table](../streaming-lakehouse/datalake-formats/paimon.md#enable-fluss-on-an-existing-paimon-table) for details.
+
+**Syntax:**
+
+```sql
+CALL [catalog_name.]sys.enable_fluss_on_lake_table(
+  'database.table' [, 'key1=value1,key2=value2']
+);
+```
+
+**Parameters:**
+
+- `table` (required): `database.table`, or `table` in the Fluss catalog's default database.
+- `options` (optional): Comma-separated Fluss table options in `key=value` form.
+
+**Returns:** A success message, or `JobID=<id>` if a Flink job is needed and `table.dml-sync` is `false`.
+
+**Example:**
+
+```sql title="Flink SQL"
+CALL fluss_catalog.sys.enable_fluss_on_lake_table(
+  'analytics.events', 'table.datalake.freshness=30s'
+);
 ```
 
 ## kv snapshot lease

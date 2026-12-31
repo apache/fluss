@@ -18,6 +18,7 @@
 package org.apache.fluss.server.coordinator.event;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.metadata.TableBucketReplica;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metrics.DescriptiveStatisticsHistogram;
@@ -225,6 +226,9 @@ public final class CoordinatorEventManager implements EventManager {
         inLock(
                 putLock,
                 () -> {
+                    if (thread.isShutdownInitiated() && rejectPendingEvent(event)) {
+                        return;
+                    }
                     try {
                         QueuedEvent queuedEvent =
                                 new QueuedEvent(event, System.currentTimeMillis());
@@ -238,6 +242,7 @@ public final class CoordinatorEventManager implements EventManager {
                                 event,
                                 event.getClass());
                     } catch (InterruptedException e) {
+                        rejectPendingEvent(event);
                         LOG.error("Fail to put coordinator event {}.", event, e);
                     }
                 });
@@ -247,9 +252,24 @@ public final class CoordinatorEventManager implements EventManager {
         inLock(
                 putLock,
                 () -> {
-                    queue.clear();
+                    QueuedEvent pending;
+                    while ((pending = queue.poll()) != null) {
+                        rejectPendingEvent(pending.event);
+                    }
                     put(event);
                 });
+    }
+
+    private static boolean rejectPendingEvent(CoordinatorEvent event) {
+        if (event instanceof CoordinatorEventWithResult<?>) {
+            ((CoordinatorEventWithResult<?>) event)
+                    .getResultFuture()
+                    .completeExceptionally(
+                            new NotCoordinatorLeaderException(
+                                    "Coordinator could not process the pending event."));
+            return true;
+        }
+        return false;
     }
 
     private class CoordinatorEventThread extends ShutdownableThread {

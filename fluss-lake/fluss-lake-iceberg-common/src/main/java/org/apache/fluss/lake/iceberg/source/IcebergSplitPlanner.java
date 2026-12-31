@@ -24,17 +24,23 @@ import org.apache.fluss.lake.iceberg.utils.IcebergCatalogUtils;
 import org.apache.fluss.lake.iceberg.utils.IcebergPartitionSpecUtils;
 import org.apache.fluss.lake.source.Planner;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionField;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.expressions.BoundPredicate;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.ExpressionVisitors;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
 
 import javax.annotation.Nullable;
 
@@ -44,9 +50,6 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 
@@ -71,26 +74,44 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
         List<IcebergSplit> splits = new ArrayList<>();
         Catalog catalog = IcebergCatalogUtils.createIcebergCatalog(icebergConfig);
         Table table = catalog.loadTable(toIceberg(tablePath));
-        Function<FileScanTask, List<String>> partitionExtract = createPartitionExtractor(table);
-        Function<FileScanTask, Integer> bucketExtractor = createBucketExtractor(table);
         TableScan tableScan = table.newScan().useSnapshot(snapshotId);
         if (filter != null) {
-            Set<String> filterColumns = referencedColumns(filter);
+            Expression snapshotFilter =
+                    removeMissingColumns(filter, table.schema(), tableScan.schema());
+            Set<String> filterColumns = referencedColumns(snapshotFilter);
             if (!filterColumns.isEmpty()) {
                 tableScan = tableScan.includeColumnStats(filterColumns);
             }
-            tableScan = tableScan.filter(filter);
+            tableScan = tableScan.filter(snapshotFilter);
         }
         try (CloseableIterable<FileScanTask> tasks = tableScan.planFiles()) {
-            tasks.forEach(
-                    task ->
-                            splits.add(
-                                    new IcebergSplit(
-                                            task,
-                                            bucketExtractor.apply(task),
-                                            partitionExtract.apply(task))));
+            tasks.forEach(task -> splits.add(toSplit(task)));
         }
         return splits;
+    }
+
+    /**
+     * Removes the conditions on columns added after the snapshot, because Iceberg can't evaluate
+     * them. This only prunes fewer files, since the engine filters the rows again.
+     */
+    private static Expression removeMissingColumns(
+            Expression expression, Schema currentSchema, Schema snapshotSchema) {
+        if (snapshotSchema.schemaId() == currentSchema.schemaId()) {
+            return expression;
+        }
+        List<Integer> snapshotColumnIds = new ArrayList<>();
+        for (Types.NestedField column : currentSchema.columns()) {
+            // Iceberg 1.10 rejects the IDs of ROW, ARRAY and MAP columns.
+            if (column.type().isPrimitiveType()
+                    && column.name().equals(snapshotSchema.findColumnName(column.fieldId()))) {
+                snapshotColumnIds.add(column.fieldId());
+            }
+        }
+        return ExpressionUtil.extractByIdInclusive(
+                expression,
+                currentSchema,
+                true,
+                snapshotColumnIds.stream().mapToInt(Integer::intValue).toArray());
     }
 
     @VisibleForTesting
@@ -141,45 +162,30 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
         return result;
     }
 
-    private Function<FileScanTask, Integer> createBucketExtractor(Table table) {
-        List<PartitionField> partitionFields = table.spec().fields();
-        if (partitionFields.isEmpty()) {
-            return task -> -1;
-        }
-
-        // Only a bucket(bucketKey) transform carries a physical bucket value in the partition
-        // tuple.
-        // A legacy identity(__bucket) partition or a bucket-unaware user partition has none.
-        int bucketFieldIndex = partitionFields.size() - 1;
-        if (!IcebergPartitionSpecUtils.isBucketTransform(partitionFields.get(bucketFieldIndex))) {
-            return task -> -1;
-        }
-        return task -> task.file().partition().get(bucketFieldIndex, Integer.class);
+    static IcebergSplit toSplit(FileScanTask task) {
+        Tuple2<List<String>, Integer> bucket = partitionAndBucket(task.spec(), task.partition());
+        return new IcebergSplit(task, bucket.f1, bucket.f0);
     }
 
-    private Function<FileScanTask, List<String>> createPartitionExtractor(Table table) {
-        List<PartitionField> partitionFields = table.spec().fields();
-        if (partitionFields.isEmpty()) {
-            return task -> Collections.emptyList();
+    static Tuple2<List<String>, Integer> partitionAndBucket(PartitionSpec spec, StructLike values) {
+        List<PartitionField> fields = spec.fields();
+        int count = fields.size();
+        int bucket = -1;
+        if (count > 0) {
+            PartitionField last = fields.get(count - 1);
+            if (IcebergPartitionSpecUtils.isBucketTransform(last)) {
+                bucket = values.get(count - 1, Integer.class);
+                count--;
+            } else if (IcebergPartitionSpecUtils.isFlussBucketField(spec.schema(), last)) {
+                // Legacy identity(__bucket) is not a physical bucket transform.
+                count--;
+            }
         }
-
-        // The trailing field is the Fluss bucket (legacy identity(__bucket) or a bucket(bucketKey)
-        // transform); everything before it is the Fluss partition columns.
-        PartitionField lastField = partitionFields.get(partitionFields.size() - 1);
-        int partitionColCount =
-                IcebergPartitionSpecUtils.isFlussBucketField(table.schema(), lastField)
-                        ? partitionFields.size() - 1
-                        : partitionFields.size();
-
-        if (partitionColCount == 0) {
-            return task -> Collections.emptyList();
+        // Fluss currently supports only string partition keys for Iceberg tables.
+        List<String> partition = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            partition.add(values.get(i, String.class));
         }
-        List<Integer> partitionFieldIndices =
-                IntStream.range(0, partitionColCount).boxed().collect(Collectors.toList());
-        return task ->
-                partitionFieldIndices.stream()
-                        // since currently, only string partition is supported
-                        .map(index -> task.partition().get(index, String.class))
-                        .collect(Collectors.toList());
+        return Tuple2.of(partition, bucket);
     }
 }

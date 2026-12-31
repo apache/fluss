@@ -20,13 +20,13 @@ package org.apache.fluss.server.tablet.consumer.group;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
-import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
+import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.KvFormat;
@@ -50,7 +50,6 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.metadata.BucketMetadata;
-import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
@@ -82,7 +81,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
-import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_PATH;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.GROUP_METADATA_PREFIX;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.GROUP_METADATA_RECORD_TYPE;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.OFFSET_COMMIT_RECORD_TYPE;
@@ -149,19 +147,19 @@ public final class ConsumerGroupManager {
     public void onTableMetadataUpdate(List<TableMetadata> tables) {
         for (TableMetadata table : tables) {
             TableInfo info = table.getTableInfo();
-            if (SystemTables.CONSUMER_OFFSETS.equals(info.getTablePath())) {
+            if (table.isDeleted() && info.getTableId() != DELETED_TABLE_ID) {
+                CompletableFuture<TableInfo> current = tableInitFuture.get();
+                TableInfo cached = getInitializedTableOrNull(current);
+                if (cached != null && cached.getTableId() == info.getTableId()) {
+                    tableInitFuture.compareAndSet(current, null);
+                }
+            } else if (SystemTables.CONSUMER_OFFSETS.equals(info.getTablePath())) {
                 if (info.getTableId() == DELETED_TABLE_ID) {
                     tableInitFuture.set(null);
                 } else if (metadataCache.getBucketCountEpoch(info.getTableId()).orElse(-1L)
                         == info.getBucketCountEpoch()) {
                     // Use only a bucket layout accepted by the metadata cache.
                     tableInitFuture.set(CompletableFuture.completedFuture(info));
-                }
-            } else if (DELETED_TABLE_PATH.equals(info.getTablePath())) {
-                CompletableFuture<TableInfo> current = tableInitFuture.get();
-                TableInfo cached = getInitializedTableOrNull();
-                if (cached != null && cached.getTableId() == info.getTableId()) {
-                    tableInitFuture.compareAndSet(current, null);
                 }
             }
         }
@@ -176,15 +174,15 @@ public final class ConsumerGroupManager {
     }
 
     @Nullable
-    private TableInfo getInitializedTableOrNull() {
-        CompletableFuture<TableInfo> current = tableInitFuture.get();
+    private static TableInfo getInitializedTableOrNull(
+            @Nullable CompletableFuture<TableInfo> current) {
         return current == null
                 ? null
                 : current.handle((tableInfo, error) -> tableInfo).getNow(null);
     }
 
     private TableInfo getInitializedTableOrThrow() {
-        TableInfo info = getInitializedTableOrNull();
+        TableInfo info = getInitializedTableOrNull(tableInitFuture.get());
         if (info == null) {
             throw new ConsumerGroupOwnerNotAvailableException(
                     "Table metadata for "
@@ -255,14 +253,7 @@ public final class ConsumerGroupManager {
                                                     "Group owner node "
                                                             + leaderId
                                                             + " is not registered in ZooKeeper"));
-            ServerNode owner =
-                    new ServerInfo(
-                                    leaderId,
-                                    registration.getRack(),
-                                    registration.getEndpoints(),
-                                    ServerType.TABLET_SERVER,
-                                    registration.getResource())
-                            .node(listenerName);
+            ServerNode owner = registration.toServerInfo(leaderId).node(listenerName);
             if (owner == null) {
                 throw new ConsumerGroupOwnerNotAvailableException(
                         "Group owner node "
@@ -368,6 +359,7 @@ public final class ConsumerGroupManager {
                             .schema(ConsumerOffsetSchema.getTableSchema())
                             .logFormat(LogFormat.COMPACTED)
                             .distributedBy(bucketCount, ConsumerOffsetSchema.getBucketKeyColumn())
+                            .property(ConfigOptions.TABLE_CHANGELOG_IMAGE, ChangelogImage.WAL)
                             .property(
                                     ConfigOptions.TABLE_LOG_TTL,
                                     offsetsConfig.getOffsetsRetention())

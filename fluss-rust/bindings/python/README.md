@@ -18,4 +18,4 @@
 
 # Fluss Python Client
 
-For full documentation, see the [Python user guide](../../website/docs/user-guide/python/).
+For full documentation, see the [Python user guide](../../../website/docs/apis/python/).

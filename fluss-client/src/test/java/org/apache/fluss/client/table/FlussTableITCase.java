@@ -28,14 +28,19 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.DeleteResult;
+import org.apache.fluss.client.table.writer.RetractResult;
 import org.apache.fluss.client.table.writer.TableWriter;
+import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.TestFileSystem;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
@@ -47,12 +52,19 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.TestData;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.indexed.IndexedRow;
+import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.tablet.TabletServer;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.BigIntType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -63,18 +75,22 @@ import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.client.table.scanner.batch.BatchScanUtils.collectRows;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -82,25 +98,28 @@ import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
-import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
-import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.record.TestData.DATA3_SCHEMA_PK;
 import static org.apache.fluss.testutils.DataTestUtils.assertRowValueEquals;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.keyRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** IT case for {@link FlussTable}. */
 class FlussTableITCase extends ClientToServerITCaseBase {
 
+    private final TestTableNames tableNames = new TestTableNames();
+    private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
+    private final TablePath data1TablePathPk = tableNames.tablePath(TestData.DATA1_TABLE_PATH_PK);
+
     @Test
     void testGetDescriptor() throws Exception {
-        createTable(DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK, false);
+        createTable(data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK, false);
         // get table descriptor.
-        Table table = conn.getTable(DATA1_TABLE_PATH_PK);
+        Table table = conn.getTable(data1TablePathPk);
         TableInfo tableInfo = table.getTableInfo();
 
         // the created table info will be applied with additional replica factor property
@@ -119,8 +138,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testAppendOnly() throws Exception {
-        createTable(DATA1_TABLE_PATH, DATA1_TABLE_DESCRIPTOR, false);
-        try (Table table = conn.getTable(DATA1_TABLE_PATH)) {
+        createTable(data1TablePath, DATA1_TABLE_DESCRIPTOR, false);
+        try (Table table = conn.getTable(data1TablePath)) {
             AppendWriter appendWriter = table.newAppend().createWriter();
             appendWriter.append(row(1, "a")).get();
         }
@@ -138,7 +157,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                                 .logFormat(LogFormat.INDEXED)
                                 .build()
                         : DATA1_TABLE_DESCRIPTOR;
-        createTable(DATA1_TABLE_PATH, desc, false);
+        createTable(data1TablePath, desc, false);
         Configuration config = new Configuration(clientConf);
         // only 1kb memory size, and 64 bytes page size.
         config.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, new MemorySize(2048));
@@ -146,7 +165,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         config.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, new MemorySize(256));
         int expectedSize = 20;
         try (Connection conn = ConnectionFactory.createConnection(config)) {
-            Table table = conn.getTable(DATA1_TABLE_PATH);
+            Table table = conn.getTable(data1TablePath);
             AppendWriter appendWriter = table.newAppend().createWriter();
             BinaryString value = BinaryString.fromString(StringUtils.repeat("a", 100));
             // should exceed the buffer size, but append successfully
@@ -176,11 +195,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @Test
     void testPollOnce() throws Exception {
         TableDescriptor desc = DATA1_TABLE_DESCRIPTOR;
-        createTable(DATA1_TABLE_PATH, desc, false);
+        createTable(data1TablePath, desc, false);
         Configuration config = new Configuration(clientConf);
         int expectedSize = 20;
         try (Connection conn = ConnectionFactory.createConnection(config)) {
-            Table table = conn.getTable(DATA1_TABLE_PATH);
+            Table table = conn.getTable(data1TablePath);
             AppendWriter appendWriter = table.newAppend().createWriter();
             BinaryString value = BinaryString.fromString(StringUtils.repeat("a", 100));
             // should exceed the buffer size, but append successfully
@@ -212,7 +231,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     void testUpsertWithSmallBuffer() throws Exception {
         TableDescriptor desc =
                 TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(1, "a").build();
-        createTable(DATA1_TABLE_PATH, desc, false);
+        createTable(data1TablePath, desc, false);
         Configuration config = new Configuration(clientConf);
         // only 1kb memory size, and 64 bytes page size.
         config.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, new MemorySize(2048));
@@ -220,7 +239,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         config.set(ConfigOptions.CLIENT_WRITER_BATCH_SIZE, new MemorySize(256));
         int expectedSize = 20;
         try (Connection conn = ConnectionFactory.createConnection(config)) {
-            Table table = conn.getTable(DATA1_TABLE_PATH);
+            Table table = conn.getTable(data1TablePath);
             UpsertWriter upsertWriter = table.newUpsert().createWriter();
             BinaryString value = BinaryString.fromString(StringUtils.repeat("a", 100));
             // should exceed the buffer size, but append successfully
@@ -249,7 +268,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testPutAndLookup() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_put_and_lookup_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_put_and_lookup_table");
         createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
 
         Table table = conn.getTable(tablePath);
@@ -269,7 +288,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                 TableDescriptor.builder().schema(schema).distributedBy(3, "b").build();
         // create the table
         TablePath data1PkTablePath2 =
-                TablePath.of(DATA1_TABLE_PATH_PK.getDatabaseName(), "test_pk_table_2");
+                tableNames.tablePath(data1TablePathPk.getDatabaseName(), "test_pk_table_2");
         createTable(data1PkTablePath2, tableDescriptor, true);
 
         // now, check put/lookup data
@@ -301,8 +320,152 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testLookupAfterTableDropped() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_lookup_after_table_dropped");
+        createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
+
+        Table table = conn.getTable(tablePath);
+        verifyPutAndLookup(table, new Object[] {1, "a"});
+        Lookuper lookuper = table.newLookup().createLookuper();
+
+        admin.dropTable(tablePath, false).get();
+
+        // The tablet servers delete the replicas asynchronously, so a lookup can still succeed
+        // right after the drop.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(lookuper.lookup(row(1)))
+                                .failsWithin(Duration.ofMinutes(1))
+                                .withThrowableOfType(ExecutionException.class)
+                                .withCauseInstanceOf(TableNotExistException.class));
+    }
+
+    @Test
+    void testLookupAfterTableRecreated() throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_lookup_after_table_recreated");
+        createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
+
+        Table table = conn.getTable(tablePath);
+        verifyPutAndLookup(table, new Object[] {1, "a"});
+        Lookuper lookuper = table.newLookup().createLookuper();
+
+        admin.dropTable(tablePath, false).get();
+        admin.createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false).get();
+
+        // The tablet servers delete the replicas asynchronously, so a lookup can still succeed
+        // right after the drop.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(lookuper.lookup(row(1)))
+                                .failsWithin(Duration.ofMinutes(1))
+                                .withThrowableOfType(ExecutionException.class)
+                                .withCauseInstanceOf(TableNotExistException.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testLookupAfterPartitionedTableDropped(boolean recreate) throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_lookup_after_partitioned_table_dropped");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.STRING())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.STRING())
+                        .primaryKey("dt", "a")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("dt")
+                        .distributedBy(2, "a")
+                        .build();
+        createTable(tablePath, descriptor, false);
+
+        Table table = conn.getTable(tablePath);
+        verifyPutAndLookup(table, new Object[] {"2026-01-06", 1, "a"});
+        // The lookuper caches the id of the partition.
+        Lookuper lookuper = table.newLookup().createLookuper();
+        assertThat(lookuper.lookup(row("2026-01-06", 1)).get().getRowList()).hasSize(1);
+
+        admin.dropTable(tablePath, false).get();
+        if (recreate) {
+            admin.createTable(tablePath, descriptor, false).get();
+        }
+
+        // A lookup must not report a missing key for a table that no longer exists.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(lookuper.lookup(row("2026-01-06", 1)))
+                                .failsWithin(Duration.ofMinutes(1))
+                                .withThrowableOfType(ExecutionException.class)
+                                .withCauseInstanceOf(TableNotExistException.class));
+    }
+
+    @Test
+    void testWriteAfterTableRecreatedWithFewerBuckets() throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath(
+                        "test_db_1", "test_write_after_table_recreated_with_fewer_buckets");
+        createTable(
+                tablePath,
+                TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(4, "a").build(),
+                false);
+        long oldTableId = admin.getTableInfo(tablePath).get().getTableId();
+
+        // The writer and the connection cache the layout of the table with 4 buckets.
+        UpsertWriter writer = conn.getTable(tablePath).newUpsert().createWriter();
+        writer.upsert(row(0, "a")).get();
+
+        admin.dropTable(tablePath, false).get();
+        admin.createTable(
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(DATA1_SCHEMA_PK)
+                                .distributedBy(1, "a")
+                                .build(),
+                        false)
+                .get();
+        // Writes must not reach the replicas of the dropped table, which the tablet servers
+        // delete asynchronously.
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    for (TabletServer server : FLUSS_CLUSTER_EXTENSION.getTabletServers()) {
+                        for (int bucket = 0; bucket < 4; bucket++) {
+                            assertThat(
+                                            server.getReplicaManager()
+                                                    .getReplica(
+                                                            new TableBucket(oldTableId, bucket)))
+                                    .isInstanceOf(ReplicaManager.NoneReplica.class);
+                        }
+                    }
+                });
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tablePath);
+
+        // The records are routed with the old table id over 4 buckets, of which only bucket 0
+        // exists in the re-created table.
+        List<CompletableFuture<UpsertResult>> futures = new ArrayList<>();
+        for (int key = 0; key < 20; key++) {
+            futures.add(writer.upsert(row(key, "b")));
+        }
+        assertThat(CompletableFuture.runAsync(writer::flush)).succeedsWithin(Duration.ofMinutes(1));
+        for (CompletableFuture<UpsertResult> future : futures) {
+            assertThat(future)
+                    .failsWithin(Duration.ZERO)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(TableNotExistException.class)
+                    .withMessageContaining("recreate the writer");
+        }
+    }
+
+    @Test
     void testPutAndPrefixLookup() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_put_and_prefix_lookup_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_put_and_prefix_lookup_table");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -431,7 +594,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @Test
     void testInvalidPrefixLookup() throws Exception {
         // First, test the bucket keys not a prefix subset of primary keys.
-        TablePath tablePath = TablePath.of("test_db_1", "test_invalid_prefix_lookup_1");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_invalid_prefix_lookup_1");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -448,12 +611,16 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         assertThatThrownBy(() -> table.newLookup().lookupBy("a", "c").createLookuper())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(
-                        "Can not perform prefix lookup on table 'test_db_1.test_invalid_prefix_lookup_1', "
+                        ("Can not perform prefix lookup on table '"
+                                + tableNames
+                                        .tablePath("test_db_1", "test_invalid_prefix_lookup_1")
+                                        .toString()
+                                + "', "
                                 + "because the bucket keys [a, c] is not a prefix subset of the "
-                                + "physical primary keys [a, b, c] (excluded partition fields if present).");
+                                + "physical primary keys [a, b, c] (excluded partition fields if present)."));
 
         // Second, test the lookup column names in PrefixLookup not a subset of primary keys.
-        tablePath = TablePath.of("test_db_1", "test_invalid_prefix_lookup_2");
+        tablePath = tableNames.tablePath("test_db_1", "test_invalid_prefix_lookup_2");
         schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -471,21 +638,33 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         assertThatThrownBy(() -> table2.newLookup().lookupBy("a", "d").createLookuper())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(
-                        "Can not perform prefix lookup on table 'test_db_1.test_invalid_prefix_lookup_2', "
-                                + "because the lookup columns [a, d] must contain all bucket keys [a, b] in order.");
+                        ("Can not perform prefix lookup on table '"
+                                + tableNames
+                                        .tablePath("test_db_1", "test_invalid_prefix_lookup_2")
+                                        .toString()
+                                + "', "
+                                + "because the lookup columns [a, d] must contain all bucket keys [a, b] in order."));
 
         // wrong bucket key order
         assertThatThrownBy(() -> table2.newLookup().lookupBy("b", "a").createLookuper())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(
-                        "Can not perform prefix lookup on table 'test_db_1.test_invalid_prefix_lookup_2', "
-                                + "because the lookup columns [b, a] must contain all bucket keys [a, b] in order.");
+                        ("Can not perform prefix lookup on table '"
+                                + tableNames
+                                        .tablePath("test_db_1", "test_invalid_prefix_lookup_2")
+                                        .toString()
+                                + "', "
+                                + "because the lookup columns [b, a] must contain all bucket keys [a, b] in order."));
 
         assertThatThrownBy(() -> table2.newLookup().lookupBy("a", "b", "c").createLookuper())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(
-                        "Can not perform prefix lookup on table 'test_db_1.test_invalid_prefix_lookup_2', "
-                                + "because the lookup columns [a, b, c] equals the physical primary keys [a, b, c]. Please use primary key lookup (Lookuper without lookupBy) instead.");
+                        ("Can not perform prefix lookup on table '"
+                                + tableNames
+                                        .tablePath("test_db_1", "test_invalid_prefix_lookup_2")
+                                        .toString()
+                                + "', "
+                                + "because the lookup columns [a, b, c] equals the physical primary keys [a, b, c]. Please use primary key lookup (Lookuper without lookupBy) instead."));
     }
 
     @Test
@@ -511,7 +690,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .build();
         // create the table
         TablePath tablePath =
-                TablePath.of(DATA1_TABLE_PATH_PK.getDatabaseName(), "test_pk_table_auto_inc");
+                tableNames.tablePath(data1TablePathPk.getDatabaseName(), "test_pk_table_auto_inc");
         createTable(tablePath, tableDescriptor, true);
         Table autoIncTable = conn.getTable(tablePath);
         Object[][] records = {
@@ -657,7 +836,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .build();
         // create the table
         TablePath tablePath =
-                TablePath.of(DATA1_TABLE_PATH_PK.getDatabaseName(), "test_pk_table_auto_inc");
+                tableNames.tablePath(data1TablePathPk.getDatabaseName(), "test_pk_table_auto_inc");
         createTable(tablePath, tableDescriptor, true);
         Table autoIncTable = conn.getTable(tablePath);
         Object[][] records = {
@@ -684,7 +863,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testLookupWithInsertIfNotExists() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_invalid_insert_lookup_table");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_invalid_insert_lookup_table");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -702,10 +881,14 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         () -> invalidTable.newLookup().enableInsertIfNotExists().createLookuper())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(
-                        "Lookup with insertIfNotExists enabled cannot be created for table 'test_db_1.test_invalid_insert_lookup_table', "
-                                + "because it contains non-nullable columns that are not primary key columns or auto increment columns: [d].");
+                        ("Lookup with insertIfNotExists enabled cannot be created for table '"
+                                + tableNames
+                                        .tablePath("test_db_1", "test_invalid_insert_lookup_table")
+                                        .toString()
+                                + "', "
+                                + "because it contains non-nullable columns that are not primary key columns or auto increment columns: [d]."));
 
-        tablePath = TablePath.of("test_db_1", "test_insert_lookup_table");
+        tablePath = tableNames.tablePath("test_db_1", "test_insert_lookup_table");
         schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -789,7 +972,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testLookupForNotReadyTable() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_lookup_unready_table_t1");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_lookup_unready_table_t1");
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(10).build();
         long tableId = createTable(tablePath, descriptor, true);
@@ -806,11 +989,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     void testLimitScanPrimaryTable() throws Exception {
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(1).build();
-        long tableId = createTable(DATA1_TABLE_PATH_PK, descriptor, true);
+        long tableId = createTable(data1TablePathPk, descriptor, true);
         int insertSize = 10;
         int limitSize = 5;
         try (Connection conn = ConnectionFactory.createConnection(clientConf)) {
-            Table table = conn.getTable(DATA1_TABLE_PATH_PK);
+            Table table = conn.getTable(data1TablePathPk);
             UpsertWriter upsertWriter = table.newUpsert().createWriter();
 
             List<Object[]> expectedRows = new ArrayList<>();
@@ -857,12 +1040,12 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     void testLimitScanLogTable() throws Exception {
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(DATA1_SCHEMA).distributedBy(1).build();
-        long tableId = createTable(DATA1_TABLE_PATH, descriptor, true);
+        long tableId = createTable(data1TablePath, descriptor, true);
 
         int insertSize = 10;
         int limitSize = 5;
         try (Connection conn = ConnectionFactory.createConnection(clientConf)) {
-            Table table = conn.getTable(DATA1_TABLE_PATH);
+            Table table = conn.getTable(data1TablePath);
             AppendWriter appendWriter = table.newAppend().createWriter();
 
             List<Object[]> expectedRows = new ArrayList<>();
@@ -918,10 +1101,10 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .build();
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder().schema(schema).distributedBy(3, "a").build();
-        createTable(DATA1_TABLE_PATH_PK, tableDescriptor, true);
+        createTable(data1TablePathPk, tableDescriptor, true);
 
         // test put a full row
-        Table table = conn.getTable(DATA1_TABLE_PATH_PK);
+        Table table = conn.getTable(data1TablePathPk);
         verifyPutAndLookup(table, new Object[] {1, "a", 1, true});
 
         // partial update columns: a, b
@@ -959,6 +1142,177 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testSequenceGroupPartialUpdate() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.BIGINT())
+                        .column("tie", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("other", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts", "tie")
+                                        .columns("a", "b")
+                                        .build())
+                        .build();
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                false);
+        try (Table table = conn.getTable(data1TablePathPk)) {
+            UpsertWriter grouped =
+                    table.newUpsert().partialUpdate("id", "ts", "tie", "a", "b").createWriter();
+            grouped.upsert(row(1, 100L, 2, 3, 4, null)).get();
+            UpsertWriter other = table.newUpsert().partialUpdate("id", "other").createWriter();
+            other.upsert(row(1, null, null, null, null, 5)).get();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)))
+                    .isEqualTo(
+                            compactedRow(schema.getRowType(), new Object[] {1, 100L, 2, 3, 4, 5}));
+
+            assertThatThrownBy(
+                            () -> table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("does not have a merge engine configured");
+            Lookuper lookup = table.newLookup().createLookuper();
+            RowType type = schema.getRowType();
+            grouped.delete(row(1, 100L, 3, null, null, null)).get();
+            grouped.upsert(row(1, 100L, 2, 7, 8, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 100L, 3, null, null, 5));
+            other.delete(row(1, null, null, null, null, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 100L, 3, null, null, null));
+            other.upsert(row(2, null, null, null, null, 5)).get();
+            other.delete(row(2, null, null, null, null, null)).get();
+            assertThat(lookupRow(lookup, row(2))).isNull();
+
+            for (String[] columns :
+                    new String[][] {
+                        {"id", "ts", "tie"}, {"id", "ts", "a", "b"}, {"id", "ts", "tie", "a"}
+                    }) {
+                Upsert partial = table.newUpsert().partialUpdate(columns);
+                assertThatThrownBy(partial::createWriter)
+                        .as("target columns %s", Arrays.asList(columns))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("sequence group");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = KvFormat.class,
+            names = {"COMPACTED", "INDEXED"})
+    void testSparseConditionalDelete(KvFormat format) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("other", DataTypes.INT().copy(false))
+                        .column("ts", DataTypes.INT().copy(false))
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
+                        .build();
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder().schema(schema).kvFormat(format).distributedBy(1).build(),
+                false);
+        try (Table table = conn.getTable(data1TablePathPk)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, 7, 10, 42)).get();
+            writer.delete(row(1, null, 11, null)).get();
+            assertThatRow(lookupRow(table.newLookup().createLookuper(), row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 7, 11, null));
+            assertThatThrownBy(() -> writer.delete(row(1, null, null, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Sequence column 'ts' must not be null.");
+        }
+    }
+
+    @Test
+    void testSequenceGroupWritesAfterAddColumn() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("ts2", DataTypes.INT())
+                        .column("v2", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("first")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("second")
+                                        .sequenceBy("ts2")
+                                        .columns("v2")
+                                        .removeRecordOnDelete(true)
+                                        .build())
+                        .build();
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                false);
+        try (Table oldTable = conn.getTable(data1TablePathPk)) {
+            UpsertWriter full = oldTable.newUpsert().createWriter();
+            full.upsert(row(3, 10, 42, 20, 7)).get();
+            full.upsert(row(4, 10, 42, 20, 7)).get();
+            UpsertWriter partial =
+                    oldTable.newUpsert().partialUpdate("id", "ts", "v", "ts2", "v2").createWriter();
+            TableChange addColumn =
+                    TableChange.addColumn(
+                            "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last());
+            admin.alterTable(data1TablePathPk, Collections.singletonList(addColumn), false).get();
+
+            try (Table table = conn.getTable(data1TablePathPk)) {
+                RowType rowType = table.getTableInfo().getSchema().getRowType();
+                Lookuper lookup = table.newLookup().createLookuper();
+                UpsertWriter writer = table.newUpsert().createWriter();
+                writer.delete(row(3, 11, null, 19, null, null)).get();
+                assertThatRow(lookupRow(lookup, row(3)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(3, 11, null, 20, 7, null));
+                writer.delete(row(4, 9, null, 19, null, null)).get();
+                assertThat(lookupRow(lookup, row(4))).isNotNull();
+                writer.delete(row(4, 9, null, 20, null, null)).get();
+                assertThat(lookupRow(lookup, row(4))).isNull();
+                writer.upsert(row(4, 8, 43, 18, 7, null)).get();
+                assertThat(lookupRow(lookup, row(4))).isNotNull();
+                writer.upsert(row(1, 100, 7, null, null, 42)).get();
+
+                // Both writes lose the sequence comparison, but only the full write targets extra.
+                partial.upsert(row(1, 90, 8, null, null)).get();
+                assertThatRow(lookupRow(lookup, row(1)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(1, 100, 7, null, null, 42));
+                full.upsert(row(1, 90, 8, null, null)).get();
+                assertThatRow(lookupRow(lookup, row(1)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(1, 100, 7, null, null, null));
+
+                partial.upsert(row(2, null, 8, null, null)).get();
+                assertThat(lookupRow(lookup, row(2))).isNull();
+                full.upsert(row(2, null, 8, null, null)).get();
+                assertThatRow(lookupRow(lookup, row(2)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(2, null, null, null, null, null));
+            }
+        }
+    }
+
+    @Test
     void testInvalidPartialUpdate() throws Exception {
         Schema schema =
                 Schema.newBuilder()
@@ -969,9 +1323,9 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .build();
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder().schema(schema).distributedBy(3, "a").build();
-        createTable(DATA1_TABLE_PATH_PK, tableDescriptor, true);
+        createTable(data1TablePathPk, tableDescriptor, true);
 
-        try (Table table = conn.getTable(DATA1_TABLE_PATH_PK)) {
+        try (Table table = conn.getTable(data1TablePathPk)) {
             // the target columns doesn't contain the primary column, should
             // throw exception
             assertThatThrownBy(() -> table.newUpsert().partialUpdate("b").createWriter())
@@ -987,11 +1341,19 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                             "Partial Update requires all columns except primary key to be nullable, but column c is NOT NULL.");
             assertThatThrownBy(() -> table.newUpsert().partialUpdate("a", "d").createWriter())
                     .hasMessage(
-                            "Can not find target column: d for table test_db_1.test_pk_table_1.");
+                            ("Can not find target column: d for table "
+                                    + tableNames
+                                            .tablePath("test_db_1", "test_pk_table_1")
+                                            .toString()
+                                    + "."));
             assertThatThrownBy(
                             () -> table.newUpsert().partialUpdate(new int[] {0, 3}).createWriter())
                     .hasMessage(
-                            "Invalid target column index: 3 for table test_db_1.test_pk_table_1. The table only has 3 columns.");
+                            ("Invalid target column index: 3 for table "
+                                    + tableNames
+                                            .tablePath("test_db_1", "test_pk_table_1")
+                                            .toString()
+                                    + ". The table only has 3 columns."));
         }
 
         // test invalid auto increment column upsert
@@ -1005,7 +1367,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .build();
         tableDescriptor = TableDescriptor.builder().schema(schema).distributedBy(3, "a").build();
         TablePath tablePath =
-                TablePath.of("test_db_1", "test_invalid_auto_increment_column_upsert");
+                tableNames.tablePath("test_db_1", "test_invalid_auto_increment_column_upsert");
         createTable(tablePath, tableDescriptor, true);
         try (Table table = conn.getTable(tablePath)) {
             assertThatThrownBy(() -> table.newUpsert().createWriter())
@@ -1020,11 +1382,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testDelete() throws Exception {
-        createTable(DATA1_TABLE_PATH_PK, DATA1_TABLE_DESCRIPTOR_PK, false);
+        createTable(data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK, false);
 
         // put key.
         InternalRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
-        try (Table table = conn.getTable(DATA1_TABLE_PATH_PK)) {
+        try (Table table = conn.getTable(data1TablePathPk)) {
             UpsertWriter upsertWriter = table.newUpsert().createWriter();
             upsertWriter.upsert(row).get();
             Lookuper lookuper = table.newLookup().createLookuper();
@@ -1049,11 +1411,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         int bucketNumber = 10;
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder().schema(DATA1_SCHEMA).distributedBy(bucketNumber).build();
-        createTable(DATA1_TABLE_PATH, tableDescriptor, false);
+        createTable(data1TablePath, tableDescriptor, false);
 
         // append data.
         GenericRow row = row(1, "a");
-        try (Table table = conn.getTable(DATA1_TABLE_PATH)) {
+        try (Table table = conn.getTable(data1TablePath)) {
             AppendWriter appendWriter = table.newAppend().createWriter();
             appendWriter.append(row).get();
 
@@ -1112,10 +1474,10 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             builder.kvFormat(KvFormat.fromString(kvFormat));
         }
         TableDescriptor tableDescriptor = builder.build();
-        createTable(DATA1_TABLE_PATH, tableDescriptor, false);
+        createTable(data1TablePath, tableDescriptor, false);
 
         int expectedSize = 30;
-        try (Table table = conn.getTable(DATA1_TABLE_PATH)) {
+        try (Table table = conn.getTable(data1TablePath)) {
             TableWriter tableWriter;
             if (append) {
                 tableWriter = table.newAppend().createWriter();
@@ -1138,7 +1500,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         }
 
         // fetch data.
-        try (Table table = conn.getTable(DATA1_TABLE_PATH);
+        try (Table table = conn.getTable(data1TablePath);
                 LogScanner logScanner = createLogScanner(table)) {
             subscribeFromBeginning(logScanner, table);
             int count = 0;
@@ -1183,7 +1545,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .schema(schema)
                         .logFormat(LogFormat.fromString(format))
                         .build();
-        TablePath tablePath = TablePath.of("test_db_1", "test_append_and_project");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_append_and_project");
         createTable(tablePath, tableDescriptor, false);
 
         try (Table table = conn.getTable(tablePath)) {
@@ -1263,7 +1625,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .schema(schema)
                         .property(ConfigOptions.TABLE_LOG_FORMAT.key(), changelogFormat)
                         .build();
-        TablePath tablePath = TablePath.of("test_db_1", "test_pk_table_1");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_pk_table_1");
         createTable(tablePath, tableDescriptor, false);
 
         int batches = 3;
@@ -1367,7 +1729,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .primaryKey("a")
                         .build();
         TableDescriptor tableDescriptor = TableDescriptor.builder().schema(schema).build();
-        TablePath tablePath = TablePath.of("test_db_1", "test_pk_table_1");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_pk_table_1");
         createTable(tablePath, tableDescriptor, false);
 
         int batches = 3;
@@ -1480,8 +1842,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     void testInvalidColumnProjection() throws Exception {
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder().schema(DATA1_SCHEMA).logFormat(LogFormat.INDEXED).build();
-        createTable(DATA1_TABLE_PATH, tableDescriptor, false);
-        Table table = conn.getTable(DATA1_TABLE_PATH);
+        createTable(data1TablePath, tableDescriptor, false);
+        Table table = conn.getTable(data1TablePath);
 
         // validation on projection
         assertThatThrownBy(() -> createLogScanner(table, new int[] {1, 2, 3, 4, 5}))
@@ -1571,7 +1933,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .build();
         RowType rowType = DATA1_SCHEMA_PK.getRowType();
         TablePath tablePath =
-                TablePath.of("test_db_1", "test_skip_unchanged_upserts_" + skipUnchanged);
+                tableNames.tablePath("test_db_1", "test_skip_unchanged_upserts_" + skipUnchanged);
         createTable(tablePath, tableDescriptor, false);
 
         try (Table table = conn.getTable(tablePath)) {
@@ -1637,7 +1999,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .property(ConfigOptions.TABLE_UPSERT_SKIP_UNCHANGED, true)
                         .build();
         RowType rowType = schema.getRowType();
-        TablePath tablePath = TablePath.of("test_db_1", "test_skip_unchanged_partial_update");
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_skip_unchanged_partial_update");
         createTable(tablePath, tableDescriptor, false);
 
         try (Table table = conn.getTable(tablePath)) {
@@ -1711,7 +2074,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .property(ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_TYPE.key(), compression)
                         .property(ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_ZSTD_LEVEL.key(), level)
                         .build();
-        TablePath tablePath = TablePath.of("test_db_1", "test_arrow_" + compression + level);
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_arrow_" + compression + level);
         createTable(tablePath, tableDescriptor, false);
 
         try (Connection conn = ConnectionFactory.createConnection(clientConf);
@@ -1899,7 +2263,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .kvFormat(KvFormat.COMPACTED)
                         .logFormat(LogFormat.COMPACTED)
                         .build();
-        TablePath tablePath = TablePath.of("test_db_1", "test_pk_compacted_upsert_poll");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_pk_compacted_upsert_poll");
         createTable(tablePath, tableDescriptor, false);
 
         int expectedSize = 30;
@@ -1978,7 +2342,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .kvFormat(KvFormat.COMPACTED)
                         .logFormat(LogFormat.COMPACTED)
                         .build();
-        TablePath tablePath = TablePath.of("test_db_1", "test_pk_compacted_update_delete");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_pk_compacted_update_delete");
         createTable(tablePath, tableDescriptor, false);
 
         try (Table table = conn.getTable(tablePath)) {
@@ -2038,7 +2402,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .kvFormat(KvFormat.COMPACTED)
                         .logFormat(LogFormat.COMPACTED)
                         .build();
-        TablePath path = TablePath.of("test_db_1", "test_pk_compacted_latest");
+        TablePath path = tableNames.tablePath("test_db_1", "test_pk_compacted_latest");
         long tableId = createTable(path, td, false);
         FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
 
@@ -2081,7 +2445,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @Test
     void testUpsertAndDeleteReturnLogEndOffset() throws Exception {
         // Create a PK table with single bucket for predictable offset tracking
-        TablePath tablePath = TablePath.of("test_db_1", "test_upsert_delete_log_end_offset");
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_upsert_delete_log_end_offset");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -2128,7 +2493,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @Test
     void testBatchedUpsertReturnsSameLogEndOffset() throws Exception {
         // Test that multiple records in the same batch receive the same log end offset
-        TablePath tablePath = TablePath.of("test_db_1", "test_batched_upsert_log_end_offset");
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_batched_upsert_log_end_offset");
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -2173,5 +2539,241 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             assertThat(result2.getLogEndOffset()).isEqualTo(3);
             assertThat(result3.getLogEndOffset()).isEqualTo(3);
         }
+    }
+
+    @Test
+    void testRetractAppliesSum() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_sum_table");
+        createTable(tablePath, aggSumTableDescriptor(), false);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+            // accumulate 10 + 5 = 15, then retract the contribution of 5.
+            upsertWriter.upsert(row(1, 10L)).get();
+            upsertWriter.upsert(row(1, 5L)).get();
+            upsertWriter.retract(row(1, 5L)).get();
+
+            Lookuper lookuper = table.newLookup().createLookuper();
+            InternalRow result = lookupRow(lookuper, row(1));
+            assertThat(result).isNotNull();
+            assertThat(result.getLong(1)).isEqualTo(10L);
+
+            upsertWriter.retract(row(2, 5L)).get();
+            InternalRow negativeResult = lookupRow(lookuper, row(2));
+            assertThat(negativeResult).isNotNull();
+            assertThat(negativeResult.getLong(1)).isEqualTo(-5L);
+
+            upsertWriter.upsert(row(2, 5L)).get();
+            InternalRow zeroResult = lookupRow(lookuper, row(2));
+            assertThat(zeroResult).isNotNull();
+            assertThat(zeroResult.getLong(1)).isZero();
+        }
+    }
+
+    @Test
+    void testUpsertAndRetractShareTypedBatch() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "retract_batch");
+        createTable(path, aggSumTableDescriptor(), false);
+        Configuration config = new Configuration(clientConf);
+        config.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofMinutes(1));
+
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Table table = connection.getTable(path)) {
+            Lookuper lookup = table.newLookup().createLookuper();
+            UpsertWriter writer = table.newUpsert().createWriter();
+            CompletableFuture<RetractResult> first = writer.retract(row(1, 2L));
+            writer.flush();
+            RetractResult firstResult = first.get();
+            assertThat(firstResult)
+                    .isEqualTo(
+                            new RetractResult(
+                                    firstResult.getBucket(), firstResult.getLogEndOffset()));
+            assertThat(firstResult)
+                    .hasSameHashCodeAs(
+                            new RetractResult(
+                                    firstResult.getBucket(), firstResult.getLogEndOffset()));
+            assertThat(firstResult.toString()).contains("RetractResult{");
+
+            CompletableFuture<UpsertResult> upsert = writer.upsert(row(1, 10L));
+            CompletableFuture<RetractResult> retract = writer.retract(row(1, 3L));
+            writer.flush();
+            assertThat(retract.get().getLogEndOffset()).isEqualTo(upsert.get().getLogEndOffset());
+            assertThat(lookupRow(lookup, row(1)).getLong(1)).isEqualTo(5L);
+        }
+    }
+
+    @Test
+    void testRetractClientSideValidation() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "overwrite_retract");
+        createTable(path, aggSumTableDescriptor(), false);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
+            assertThatThrownBy(() -> writer.retract(row(1, 5L)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("RETRACT")
+                    .hasMessageContaining("OVERWRITE");
+            writer.upsert(row(1, 8L)).get();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).getLong(1))
+                    .isEqualTo(8L);
+        }
+        Configuration nonIdempotentConf = new Configuration(clientConf);
+        nonIdempotentConf.set(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE, false);
+        try (Connection connection = ConnectionFactory.createConnection(nonIdempotentConf);
+                Table table = connection.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            assertThatThrownBy(() -> writer.retract(row(1, 10L)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("client.writer.enable-idempotence");
+        }
+
+        TablePath nonAggregationPath = tableNames.tablePath("test_db_1", "retract_non_agg");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT())
+                        .primaryKey("id")
+                        .build();
+        admin.createTable(
+                        nonAggregationPath, TableDescriptor.builder().schema(schema).build(), false)
+                .get();
+        try (Table table = conn.getTable(nonAggregationPath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            assertThatThrownBy(() -> writer.retract(row(1, 10L)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("AGGREGATION merge engine");
+        }
+    }
+
+    @Test
+    void testMergeMapRetractMissingKeyProducesNoUpdate() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "merge_map_missing_key");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "attrs",
+                                DataTypes.MAP(DataTypes.INT(), DataTypes.INT()),
+                                AggFunctions.MERGE_MAP())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path);
+                LogScanner scanner = table.newScan().createLogScanner()) {
+            scanner.subscribeFromBeginning(0);
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, GenericMap.of(2, 20, 1, 10))).get();
+            writer.retract(row(1, GenericMap.of(3, 30))).get();
+            Lookuper lookup = table.newLookup().createLookuper();
+            assertThat(lookupRow(lookup, row(1)).getMap(1).keyArray().toIntArray())
+                    .containsExactlyInAnyOrder(1, 2);
+            long end = writer.retract(row(1, GenericMap.of(2, 20))).get().getLogEndOffset();
+            InternalRow result = lookupRow(lookup, row(1));
+            assertThat(result.getMap(1).keyArray().toIntArray()).containsExactly(1);
+            assertThat(result.getMap(1).valueArray().toIntArray()).containsExactly(10);
+            List<ChangeType> changes = new ArrayList<>();
+            long last = -1;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (last < end - 1 && System.nanoTime() < deadline) {
+                for (ScanRecord record : scanner.poll(Duration.ofSeconds(1))) {
+                    changes.add(record.getChangeType());
+                    last = record.logOffset();
+                }
+            }
+            assertThat(last).isGreaterThanOrEqualTo(end - 1);
+            assertThat(changes)
+                    .containsExactly(
+                            ChangeType.INSERT, ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER);
+        }
+    }
+
+    @Test
+    void testRetractArithmeticFailureIdentifiesRecord() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_arithmetic_failure");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("factor", DataTypes.BIGINT(), AggFunctions.PRODUCT())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                tablePath,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property(ConfigOptions.TABLE_MERGE_ENGINE, MergeEngineType.AGGREGATION)
+                        .build(),
+                false);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, 12L)).get();
+            TableInfo tableInfo = table.getTableInfo();
+            byte[] encodedKey =
+                    KeyEncoder.ofPrimaryKeyEncoder(
+                                    tableInfo.getRowType(),
+                                    tableInfo.getPhysicalPrimaryKeys(),
+                                    tableInfo.getTableConfig(),
+                                    tableInfo.isDefaultBucketKey())
+                            .encodeKey(row(1, 0L));
+            assertThatThrownBy(() -> writer.retract(row(1, 0L)).get())
+                    .rootCause()
+                    .isInstanceOf(InvalidKvMutationException.class)
+                    .hasMessageContaining("tableId=" + table.getTableInfo().getTableId())
+                    .hasMessageContaining("encoded primary key " + Arrays.toString(encodedKey))
+                    .hasMessageContaining("factor")
+                    .hasMessageContaining("product");
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).getLong(1))
+                    .isEqualTo(12L);
+        }
+    }
+
+    @Test
+    void testRetractHonorsPersistedFieldIgnoreRule() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_retract_ignore_field");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .column(
+                                "maximum",
+                                DataTypes.INT(),
+                                AggFunctions.MAX().withIgnoreRetract(true))
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                tablePath,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .build(),
+                false);
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, 100L, 9)).get();
+            writer.retract(row(1, 30L, 7)).get();
+            InternalRow result = lookupRow(table.newLookup().createLookuper(), row(1));
+            assertThat(result.getLong(1)).isEqualTo(70L);
+            assertThat(result.getInt(2)).isEqualTo(9);
+        }
+    }
+
+    /** An aggregation merge engine table with a SUM column, used by the retract tests. */
+    private static TableDescriptor aggSumTableDescriptor() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        return TableDescriptor.builder()
+                .schema(schema)
+                .property(ConfigOptions.TABLE_MERGE_ENGINE.key(), "aggregation")
+                .build();
     }
 }

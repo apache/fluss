@@ -28,9 +28,9 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
+import static org.apache.fluss.config.FlussConfigUtils.getDefaultRemoteDataDir;
 import static org.apache.fluss.config.FlussConfigUtils.validateRemoteDataDirs;
 
 /**
@@ -46,10 +46,15 @@ import static org.apache.fluss.config.FlussConfigUtils.validateRemoteDataDirs;
  */
 public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseable {
 
+    // ZooKeeperClient uses the startup directory for legacy tables and partitions, even when
+    // replaying a dynamic configuration persisted by an older coordinator.
+    private final String defaultRemoteDataDir;
+
     private volatile RemoteDirSelector remoteDirSelector;
     private Configuration currentConfiguration;
 
     public RemoteDirDynamicLoader(Configuration configuration) {
+        this.defaultRemoteDataDir = getDefaultRemoteDataDir(configuration);
         this.currentConfiguration = configuration;
         this.remoteDirSelector = createRemoteDirSelector(configuration);
     }
@@ -60,38 +65,36 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
 
     @Override
     public void validate(Configuration newConfig) throws ConfigException {
-        // Validate new remote data dirs contain all old remote data dirs
-        Optional<List<String>> newRemoteDataDirsOp =
-                newConfig.getOptional(ConfigOptions.REMOTE_DATA_DIRS);
-        if (newRemoteDataDirsOp.isPresent()) {
-            List<String> oldRemoteDataDirs =
-                    currentConfiguration.get(ConfigOptions.REMOTE_DATA_DIRS);
-            // When old remote.data.dirs is empty, the cluster was using remote.data.dir
-            // as the sole directory. Ensure it is included in new remote.data.dirs.
-            if (oldRemoteDataDirs.isEmpty()) {
-                String oldRemoteDataDir = currentConfiguration.get(ConfigOptions.REMOTE_DATA_DIR);
-                if (oldRemoteDataDir != null) {
-                    oldRemoteDataDirs = Collections.singletonList(oldRemoteDataDir);
-                }
-            }
-            Set<String> newRemoteDataDirs = new HashSet<>(newRemoteDataDirsOp.get());
-            if (!newRemoteDataDirs.containsAll(oldRemoteDataDirs)) {
-                throw new ConfigException(
-                        String.format(
-                                "New %s: %s must contain all existing remote data directories: %s. "
-                                        + "If you want the Fluss cluster to stop transferring data to a certain path, "
-                                        + "keep it in %s and set its weight to 0 in %s.",
-                                ConfigOptions.REMOTE_DATA_DIRS.key(),
-                                newRemoteDataDirsOp.get(),
-                                oldRemoteDataDirs,
-                                ConfigOptions.REMOTE_DATA_DIRS.key(),
-                                ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key()));
-            }
+        List<String> oldRemoteDataDirs = getEffectiveRemoteDataDirs(currentConfiguration);
+        List<String> newRemoteDataDirs = getEffectiveRemoteDataDirs(newConfig);
+        Set<String> newRemoteDataDirsSet = new HashSet<>(newRemoteDataDirs);
+        if (!newRemoteDataDirsSet.containsAll(oldRemoteDataDirs)) {
+            throw new ConfigException(
+                    String.format(
+                            "New %s: %s must contain all existing remote data directories: %s. "
+                                    + "If you want the Fluss cluster to stop transferring data to a certain path, "
+                                    + "keep it in %s and set its weight to 0 in %s.",
+                            ConfigOptions.REMOTE_DATA_DIRS.key(),
+                            newRemoteDataDirs,
+                            oldRemoteDataDirs,
+                            ConfigOptions.REMOTE_DATA_DIRS.key(),
+                            ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key()));
+        }
+        // During startup replay, DynamicServerConfig.applyToServerReconfigurables calls
+        // reconfigure() even if validate() throws (skipErrorConfig=true). This loads the
+        // order persisted by an older coordinator into currentConfiguration so unrelated
+        // updates can proceed until the operator puts the default directory first.
+        if (!newRemoteDataDirs.equals(oldRemoteDataDirs)
+                && !defaultRemoteDataDir.equals(newRemoteDataDirs.get(0))) {
+            throw new ConfigException(
+                    String.format(
+                            "The first entry in %s must remain %s because legacy tables and "
+                                    + "partitions use it as their default remote data directory.",
+                            ConfigOptions.REMOTE_DATA_DIRS.key(), defaultRemoteDataDir));
         }
 
-        Configuration mergedConfig = mergeConfigurations(currentConfiguration, newConfig);
         try {
-            validateRemoteDataDirs(mergedConfig);
+            validateRemoteDataDirs(newConfig);
         } catch (IllegalConfigurationException e) {
             throw new ConfigException(e.getMessage());
         }
@@ -102,10 +105,8 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
         if (strategyChanged(newConfig)
                 || remoteDataDirsChanged(newConfig)
                 || weightsChanged(newConfig)) {
-            // Create a new container with the merged configuration
-            Configuration mergedConfig = mergeConfigurations(currentConfiguration, newConfig);
-            this.remoteDirSelector = createRemoteDirSelector(mergedConfig);
-            this.currentConfiguration = mergedConfig;
+            this.remoteDirSelector = createRemoteDirSelector(newConfig);
+            this.currentConfiguration = newConfig;
         }
     }
 
@@ -120,8 +121,13 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
             case ROUND_ROBIN:
                 return new RoundRobinRemoteDirSelector(remoteDataDir, remoteDataDirs);
             case WEIGHTED_ROUND_ROBIN:
-                return new WeightedRoundRobinRemoteDirSelector(
-                        remoteDataDir, remoteDataDirs, weights);
+                try {
+                    return new WeightedRoundRobinRemoteDirSelector(
+                            remoteDataDir, remoteDataDirs, weights);
+                } catch (IllegalArgumentException e) {
+                    // ZooKeeper config replay can continue after a validation failure.
+                    throw new ConfigException(e.getMessage(), e);
+                }
             default:
                 throw new IllegalArgumentException(
                         "Unsupported remote data directory select strategy: " + strategy);
@@ -140,6 +146,18 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
         return hasConfigChanged(newConfig, ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS);
     }
 
+    private List<String> getEffectiveRemoteDataDirs(Configuration configuration) {
+        List<String> remoteDataDirs = configuration.get(ConfigOptions.REMOTE_DATA_DIRS);
+        if (!remoteDataDirs.isEmpty()) {
+            return remoteDataDirs;
+        }
+
+        String remoteDataDir = configuration.get(ConfigOptions.REMOTE_DATA_DIR);
+        return remoteDataDir == null
+                ? Collections.emptyList()
+                : Collections.singletonList(remoteDataDir);
+    }
+
     /**
      * Checks if a specific configuration option has changed in the new config.
      *
@@ -149,23 +167,7 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
      * @return true if the configuration has changed
      */
     private <T> boolean hasConfigChanged(Configuration newConfig, ConfigOption<T> option) {
-        return newConfig
-                .getOptional(option)
-                .map(newValue -> !Objects.equals(newValue, currentConfiguration.get(option)))
-                .orElse(false);
-    }
-
-    /**
-     * Merges the current configuration with new configuration values.
-     *
-     * @param current the current configuration
-     * @param updates the configuration updates to apply
-     * @return a new merged configuration
-     */
-    private Configuration mergeConfigurations(Configuration current, Configuration updates) {
-        Configuration merged = new Configuration(current);
-        updates.toMap().forEach(merged::setString);
-        return merged;
+        return !Objects.equals(newConfig.get(option), currentConfiguration.get(option));
     }
 
     @Override

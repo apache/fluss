@@ -19,6 +19,7 @@ package org.apache.fluss.utils;
 
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.DataTypeRoot;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -28,6 +29,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 import static java.time.temporal.ChronoField.NANO_OF_SECOND;
 
@@ -37,7 +39,33 @@ import static java.time.temporal.ChronoField.NANO_OF_SECOND;
  */
 public class PartitionNameConverters {
 
+    private static final Pattern HEX = Pattern.compile("(?:[0-9a-fA-F]{2})+");
+    private static final Pattern DATE = Pattern.compile("\\d{1,4}-\\d{1,2}-\\d{1,2}");
+    private static final Pattern TIME =
+            Pattern.compile("(?:[01]?\\d|2[0-3])-[0-5]?\\d-[0-5]?\\d_\\d{1,3}");
+    private static final Pattern TIMESTAMP =
+            Pattern.compile(DATE.pattern() + "(?:-\\d{1,2}){0,3}(?:_\\d{0,9})?");
+
     private PartitionNameConverters() {}
+
+    // Only check new names. The legacy parsers below can ignore trailing fields, normalize
+    // out of range times or silently decode non-hex digits in existing partitions.
+    static boolean hasValidFormat(String value, DataTypeRoot type) {
+        switch (type) {
+            case BINARY:
+            case BYTES:
+                return HEX.matcher(value).matches();
+            case DATE:
+                return DATE.matcher(value).matches();
+            case TIME_WITHOUT_TIME_ZONE:
+                return TIME.matcher(value).matches();
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return TIMESTAMP.matcher(value).matches();
+            default:
+                return true;
+        }
+    }
 
     public static String hexString(byte[] bytes) {
         StringBuilder hexString = new StringBuilder();

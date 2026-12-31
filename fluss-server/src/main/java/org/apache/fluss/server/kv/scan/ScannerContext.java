@@ -19,42 +19,39 @@ package org.apache.fluss.server.kv.scan;
 
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.row.encode.KvValueLayout;
-import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
-import org.apache.fluss.server.utils.ResourceGuard;
+import org.apache.fluss.record.DefaultValueRecordBatch;
+import org.apache.fluss.server.kv.KvValueReader;
+import org.apache.fluss.server.kv.KvVisibilityFilter;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKv.ScanCursor;
 import org.apache.fluss.utils.IOUtils;
 
-import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
-import io.github.fluss_contrib.rocksdb.Snapshot;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Server-side state for a single KV full-scan session: a pinned RocksDB {@link Snapshot}, a {@link
- * RocksIterator} cursor, and a {@link ResourceGuard.Lease} that keeps the underlying RocksDB alive
- * for the lifetime of the scan.
+ * A KV scan session owns a private cursor and retains the committed snapshot across batches.
  *
- * <p>Cursor methods ({@link #advance()}, {@link #isValid()}, {@link #currentValue()}) are
- * single-threaded; callers must hold the {@link #tryAcquireForUse()} flag while mutating cursor or
- * sequence-id state. {@link #close()} is thread-safe and fences on that flag.
+ * <p>Callers must acquire exclusive use via {@link #tryAcquireForUse()} before accessing the cursor
+ * or updating the call sequence ID.
  */
 @NotThreadSafe
 public class ScannerContext implements Closeable {
     private final String scannerId;
     private final byte[] scannerIdBytes;
     private final TableBucket tableBucket;
-    private final KvValueLayout kvValueLayout;
-    private final RocksDBKv rocksDBKv;
-    private final RocksIterator iterator;
-    private final ReadOptions readOptions;
-    private final Snapshot snapshot;
-    private final ResourceGuard.Lease resourceLease;
+    private final KvValueReader valueReader;
+    private final ScanCursor cursor;
+    private final Closeable snapshotReference;
+    @Nullable private final KvVisibilityFilter visibilityFilter;
+    @Nullable private byte[] currentValue;
 
     /** Log offset captured when the snapshot was opened. */
     private final long logOffset;
@@ -75,27 +72,24 @@ public class ScannerContext implements Closeable {
     public ScannerContext(
             String scannerId,
             TableBucket tableBucket,
-            RocksDBKv rocksDBKv,
-            RocksIterator iterator,
-            ReadOptions readOptions,
-            Snapshot snapshot,
-            ResourceGuard.Lease resourceLease,
+            ScanCursor cursor,
+            Closeable snapshotReference,
             long limit,
             long logOffset,
             long initialAccessTimeMs,
-            KvValueLayout kvValueLayout) {
+            KvValueReader valueReader,
+            @Nullable KvVisibilityFilter visibilityFilter) {
+        this.valueReader = valueReader;
         this.scannerId = scannerId;
         this.scannerIdBytes = scannerId.getBytes(StandardCharsets.UTF_8);
         this.tableBucket = tableBucket;
-        this.kvValueLayout = kvValueLayout;
-        this.rocksDBKv = rocksDBKv;
-        this.iterator = iterator;
-        this.readOptions = readOptions;
-        this.snapshot = snapshot;
-        this.resourceLease = resourceLease;
+        this.cursor = cursor;
+        this.snapshotReference = snapshotReference;
         this.remainingLimit = limit <= 0 ? -1L : limit;
         this.logOffset = logOffset;
         this.lastAccessTime = initialAccessTimeMs;
+        this.visibilityFilter = visibilityFilter;
+        advanceToNextVisible();
     }
 
     /** Log offset captured when the snapshot was opened. */
@@ -116,24 +110,43 @@ public class ScannerContext implements Closeable {
         return tableBucket;
     }
 
-    /** Returns the physical layout of values read by this scanner. */
-    public KvValueLayout getKvValueLayout() {
-        return kvValueLayout;
-    }
-
     public boolean isValid() {
-        return iterator.isValid() && remainingLimit != 0;
+        return cursor.iterator().isValid() && remainingLimit != 0;
     }
 
     public byte[] currentValue() {
-        return iterator.value();
+        return visibilityFilter == null ? cursor.iterator().value() : currentValue;
+    }
+
+    /**
+     * Appends the current row without advancing the cursor. The caller must hold exclusive use and
+     * ensure {@link #isValid()} is {@code true}.
+     */
+    public void appendCurrentValue(DefaultValueRecordBatch.Builder builder) throws IOException {
+        valueReader.appendValueBody(cursor.iterator()::key, currentValue(), builder);
     }
 
     /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */
     public void advance() {
-        iterator.next();
+        cursor.iterator().next();
         if (remainingLimit > 0) {
             remainingLimit--;
+        }
+        advanceToNextVisible();
+    }
+
+    private void advanceToNextVisible() {
+        if (visibilityFilter == null) {
+            return;
+        }
+        currentValue = null;
+        while (isValid()) {
+            byte[] value = cursor.iterator().value();
+            if (visibilityFilter.isVisible(value)) {
+                currentValue = value;
+                return;
+            }
+            cursor.iterator().next();
         }
     }
 
@@ -147,7 +160,7 @@ public class ScannerContext implements Closeable {
      */
     public void checkIteratorStatus() {
         try {
-            iterator.status();
+            cursor.iterator().status();
         } catch (RocksDBException e) {
             throw new KvStorageException(
                     "RocksDB iterator error during scan for bucket " + tableBucket, e);
@@ -180,7 +193,7 @@ public class ScannerContext implements Closeable {
     /**
      * Tries to claim exclusive use of the cursor. Returns {@code false} if another thread already
      * holds it, or if {@link #close()} has been initiated. Every successful acquire MUST be paired
-     * with {@link #releaseAfterUse()} in a {@code finally}, otherwise {@code close()} blocks.
+     * with {@link #releaseAfterUse()} in a {@code finally} block.
      */
     public boolean tryAcquireForUse() {
         if (closed.get()) {
@@ -189,7 +202,7 @@ public class ScannerContext implements Closeable {
         if (!inUse.compareAndSet(false, true)) {
             return false;
         }
-        // Re-check after the CAS in case close() flipped `closed` in between; let close() proceed.
+        // Re-check after the CAS in case close() flipped `closed` in between.
         if (closed.get()) {
             inUse.set(false);
             return false;
@@ -197,11 +210,7 @@ public class ScannerContext implements Closeable {
         return true;
     }
 
-    /**
-     * Releases the flag obtained via {@link #tryAcquireForUse()}. MUST be called BEFORE any path
-     * that may trigger {@link #close()} on the same thread, otherwise {@code close()} self-
-     * deadlocks on its inUse fence.
-     */
+    /** Releases exclusive access to the cursor for the next request. */
     public void releaseAfterUse() {
         inUse.set(false);
     }
@@ -209,13 +218,9 @@ public class ScannerContext implements Closeable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
-            // force close the inUse fence so any racing tryAcquireForUse() calls
             inUse.set(false);
-            IOUtils.closeQuietly(iterator);
-            IOUtils.closeQuietly(readOptions);
-            IOUtils.closeQuietly(() -> rocksDBKv.getDb().releaseSnapshot(snapshot));
-            IOUtils.closeQuietly(snapshot);
-            IOUtils.closeQuietly(resourceLease);
+            IOUtils.closeQuietly(cursor);
+            IOUtils.closeQuietly(snapshotReference);
         }
     }
 }

@@ -13,54 +13,36 @@ tokio = { version = "1", features = ["full"] }
 
 ## Feature Flags
 
+In-memory and local filesystem storage are enabled by default. To read remote data,
+replace the `fluss-rs` dependency above with **one** entry that enables the needed backends:
+
 ```toml
-[dependencies]
-# Default: memory and filesystem storage
-fluss-rs = "1.0.0"
-
-# With S3 storage support
-fluss-rs = { version = "0.1", features = ["storage-s3"] }
-
-# With OSS storage support
-fluss-rs = { version = "0.1", features = ["storage-oss"] }
-
-# All storage backends
-fluss-rs = { version = "0.1", features = ["storage-all"] }
+fluss-rs = { version = "1.0.0", features = ["storage-s3", "storage-oss"] }
 ```
 
-Available features:
-- `storage-memory` (default: In-memory storage)
-- `storage-fs` (default: Local filesystem storage)
-- `storage-s3` (Amazon S3 storage)
-- `storage-oss` (Alibaba OSS storage)
-- `storage-all` (All storage backends)
+Use `storage-s3` for Amazon S3, `storage-oss` for Alibaba Cloud OSS, or `storage-all` for
+all storage backends.
 
 ## Git or Path Dependency
 
-For development against unreleased changes:
+For features documented in **Next** but not yet released, replace the registry dependency
+with the Git dependency below. To test local changes, use the commented alternative instead.
 
 ```toml
 [dependencies]
-# From Git
-fluss = { git = "https://github.com/apache/fluss.git", package = "fluss-rs" }
-
-# From local path
-fluss = { path = "/path/to/fluss/fluss-rust/crates/fluss", package = "fluss-rs" }
+fluss-rs = { git = "https://github.com/apache/fluss.git", branch = "main" }
+# fluss-rs = { path = "/path/to/fluss/fluss-rust/crates/fluss" }
+tokio = { version = "1", features = ["full"] }
 ```
-
-> **Note:** When using `git` or `path` dependencies, the `package = "fluss-rs"` field is required so that Cargo resolves the correct package while still allowing `use fluss::...` imports.
 
 ## Building from Source
 
-**Prerequisites:** Rust 1.85+
+With Rust installed via rustup, run:
 
 ```bash
 git clone https://github.com/apache/fluss.git
 cd fluss/fluss-rust
+cargo build --locked -p fluss-rs
 ```
 
-Build:
-
-```bash
-cargo build --workspace --all-targets
-```
+Try the [write and read example](./example/index.md).

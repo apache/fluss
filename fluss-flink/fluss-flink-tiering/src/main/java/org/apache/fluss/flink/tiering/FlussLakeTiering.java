@@ -28,7 +28,9 @@ import org.apache.flink.configuration.RestartStrategyOptions;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 
@@ -44,9 +46,8 @@ import static org.apache.fluss.utils.PropertiesUtils.extractPrefix;
  * <p>This class is responsible for parsing configuration parameters, initializing the Flink
  * execution environment, and coordinating the construction of the tiering pipeline.
  *
- * <p>Extensibility: Customization of Flink execution environment and configurations is supported
- * through the {@link LakeTieringDecoratorPlugin} SPI mechanism. Different environments (e.g.,
- * internal vs. public cloud) can provide their own decorator implementations.
+ * <p>Deployments can customize the Flink execution environment, configurations and job builder
+ * through the {@link LakeTieringDecoratorPlugin} SPI.
  */
 public class FlussLakeTiering {
 
@@ -116,31 +117,32 @@ public class FlussLakeTiering {
         return new HashMap<>(params.toMap());
     }
 
+    /** Submits the tiering job after applying the configured decorators. */
     protected void run() throws Exception {
-        // Load and apply all available decorator plugins
-        loadAndApplyDecoratorPlugins();
-
-        // build and run lake tiering job
-        JobClient jobClient =
-                LakeTieringJobBuilder.newBuilder(
-                                execEnv, flussConfig, lakeConfig, lakeTieringConfig, dataLake)
-                        .build();
+        JobClient jobClient = createJobBuilder().build();
 
         System.out.printf(
                 "Starting data tiering service from Fluss to %s, jobId is %s.....%n",
                 dataLake, jobClient.getJobID());
     }
 
-    /**
-     * Loads all available {@link LakeTieringDecoratorPlugin} implementations and applies their
-     * decorators in sequence.
-     *
-     * <p>All available plugins will be loaded and their decorators will be called in the order they
-     * are discovered by the ServiceLoader. This allows multiple decorators to be applied
-     * sequentially, where each decorator can further customize the Flink execution environment and
-     * configurations.
-     */
-    protected void loadAndApplyDecoratorPlugins() {
+    LakeTieringJobBuilder createJobBuilder() {
+        List<LakeTieringDecorator> decorators = loadDecorators();
+        for (LakeTieringDecorator decorator : decorators) {
+            decorator.decorate(execEnv, flussConfig, lakeConfig, lakeTieringConfig, dataLake);
+        }
+
+        LakeTieringJobBuilder builder =
+                LakeTieringJobBuilder.newBuilder(
+                        execEnv, flussConfig, lakeConfig, lakeTieringConfig, dataLake);
+        for (LakeTieringDecorator decorator : decorators) {
+            decorator.customizeJobBuilder(builder, dataLake);
+        }
+        return builder;
+    }
+
+    private static List<LakeTieringDecorator> loadDecorators() {
+        List<LakeTieringDecorator> decorators = new ArrayList<>();
         ServiceLoader<LakeTieringDecoratorPlugin> serviceLoader =
                 ServiceLoader.load(
                         LakeTieringDecoratorPlugin.class,
@@ -149,8 +151,8 @@ public class FlussLakeTiering {
             String identifier = plugin.identifier();
             System.out.printf(
                     "Applying LakeTieringDecoratorPlugin with identifier: %s%n", identifier);
-            LakeTieringDecorator decorator = plugin.createLakeTieringDecorator();
-            decorator.decorate(execEnv, flussConfig, lakeConfig, lakeTieringConfig, dataLake);
+            decorators.add(plugin.createLakeTieringDecorator());
         }
+        return decorators;
     }
 }

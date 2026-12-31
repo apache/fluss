@@ -21,7 +21,7 @@ use crate::error::{GatewayError, GatewayResult};
 use fluss::metadata::{
     ArrayType, BigIntType, BinaryType, BooleanType, BytesType, CharType, DataField, DataType,
     DateType, DecimalType, DoubleType, FloatType, IntType, MapType, RowType, SmallIntType,
-    StringType, TimeType, TimestampLTzType, TimestampType, TinyIntType,
+    StringType, TimeType, TimestampLTzType, TimestampType, TinyIntType, VariantType,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::openapi::{RefOr, Schema};
@@ -112,6 +112,10 @@ pub enum WireDataType {
         #[serde(default = "default_nullable", skip_serializing_if = "is_true")]
         nullable: bool,
     },
+    Variant {
+        #[serde(default = "default_nullable", skip_serializing_if = "is_true")]
+        nullable: bool,
+    },
     Binary {
         #[serde(default = "default_nullable", skip_serializing_if = "is_true")]
         nullable: bool,
@@ -182,6 +186,7 @@ impl WireDataType {
             | Self::String { nullable }
             | Self::Date { nullable }
             | Self::Bytes { nullable }
+            | Self::Variant { nullable }
             | Self::Char { nullable, .. }
             | Self::Decimal { nullable, .. }
             | Self::Time { nullable, .. }
@@ -233,6 +238,7 @@ impl From<&DataType> for WireDataType {
                 precision: value.precision(),
             },
             DataType::Bytes(_) => Self::Bytes { nullable },
+            DataType::Variant(_) => Self::Variant { nullable },
             DataType::Binary(value) => Self::Binary {
                 nullable,
                 length: value.length(),
@@ -327,6 +333,9 @@ fn to_native(data_type: WireDataType, depth: usize) -> GatewayResult<DataType> {
             TimestampLTzType::with_nullable(nullable, precision).map_err(invalid_type)?,
         ),
         WireDataType::Bytes { nullable } => DataType::Bytes(BytesType::with_nullable(nullable)),
+        WireDataType::Variant { nullable } => {
+            DataType::Variant(VariantType::with_nullable(nullable))
+        }
         WireDataType::Binary { nullable, length } => {
             DataType::Binary(BinaryType::with_nullable(nullable, length))
         }
@@ -477,6 +486,7 @@ mod tests {
             json!({"type": "TIMESTAMP_WITHOUT_TIME_ZONE", "precision": 6}),
             json!({"type": "TIMESTAMP_WITH_LOCAL_TIME_ZONE", "nullable": false, "precision": 9}),
             json!({"type": "BYTES"}),
+            json!({"type": "VARIANT"}),
             json!({"type": "BINARY", "nullable": false, "length": 16}),
             json!({"type": "ARRAY", "element_type": {"type": "STRING", "nullable": false}}),
             json!({"type": "MAP", "nullable": false, "key_type": {"type": "STRING", "nullable": false}, "value_type": {"type": "INTEGER"}}),

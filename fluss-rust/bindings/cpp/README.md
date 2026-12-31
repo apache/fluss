@@ -4,10 +4,10 @@ C++ bindings for Fluss, built on top of the [fluss-rust](../../crates/fluss) cli
 
 ## Requirements
 
-- Rust (see [rust-toolchain.toml](../../rust-toolchain.toml) at repo root)
+- Rust 1.95+
 - C++17-capable compiler
-- CMake 3.18+ and/or Bazel
-- Apache Arrow (for Arrow-based APIs)
+- CMake 3.22+ and/or Bazel
+- Apache Arrow C++; UnionRead also requires libclang and, on Linux, the OpenSSL development package
 
 ## Build
 
@@ -73,8 +73,56 @@ not apply to `CreateBucketBatchScanner()`.
   [examples/kv_changelog_example.cpp](examples/kv_changelog_example.cpp) demonstrate
   primary-key table access.
 - The website documentation includes the
-  [C++ API reference](../../website/docs/user-guide/cpp/api-reference.md) and
-  [log-table examples](../../website/docs/user-guide/cpp/example/log-tables.md).
+  [C++ API reference](../../../website/docs/apis/cpp/api-reference.md) and
+  [log-table examples](../../../website/docs/apis/cpp/example/log-tables.md).
+
+For fan-out key lookups, `Lookuper::LookupAsync` and `Lookuper::Poll` return
+completed requests in completion order without requiring one pending handle per
+request:
+
+```cpp
+std::vector<fluss::LookupCompletion> completed;
+size_t next = 0;
+size_t submitted = 0;
+while (next < keys.size() || submitted != 0) {
+    while (next < keys.size()) {
+        auto result = lookuper.LookupAsync(keys[next], next);
+        if (result.Ok()) {
+            ++next;
+            ++submitted;
+        } else if (result.error_code == fluss::ErrorCode::QUEUE_FULL) {
+            break;
+        } else {
+            ++next;
+        }
+    }
+    if (submitted != 0) {
+        auto poll_result = lookuper.Poll(1000, completed, 128);
+        if (!poll_result.Ok()) {
+            throw std::runtime_error(poll_result.error_message);
+        }
+        // Poll replaces `completed`, so process this batch before polling again.
+        for (const auto& completion : completed) {
+            if (!completion.result.Ok()) {
+                throw std::runtime_error(completion.result.error_message);
+            }
+        }
+        submitted -= completed.size();
+    }
+}
+```
+
+Each completion carries the caller's request ID, a per-lookup `Result`, and the
+lookup result. `PrefixLookuper::PrefixLookupAsync` and its `Poll` overload
+provide the same behavior for prefix lookups.
+The number of outstanding asynchronous lookups is controlled by
+`Configuration::lookup_max_pending_operations`, independently of the core
+lookup batching queue `lookup_queue_size`. When async capacity is full,
+`LookupAsync` returns `ErrorCode::QUEUE_FULL`; callers should poll and retry that
+submission before submitting more work.
+A finished lookup counts toward this limit until `Poll` returns it.
+`Poll` replaces its output vector and returns at most the caller-selected number
+of completions per call (1024 by default).
 
 The SDK executes `WriteCallback` (`void(const WriteCompletion&)`) on one shared
 worker, serially in dispatch order and off the I/O threads. `WriteCompletion.result`
@@ -92,7 +140,7 @@ limit is full, callback-based submissions wait or fail according to
 Callback-capacity and buffer waits share `client.writer.buffer.wait-timeout`.
 Zero makes those waits fail fast; this is not a deadline for the entire API call,
 ACKs, retries, or callback execution. See the
-[buffer sizing guidance](../../website/docs/user-guide/cpp/api-reference.md#sizing-callback-capacity-and-write-buffers)
+[buffer sizing guidance](../../../website/docs/apis/cpp/api-reference.md#sizing-callback-capacity-and-write-buffers)
 for independent capacity and byte budgets. Callback worker initialization failure
 rejects the submission before any data is accepted; there is no parallel fallback.
 
@@ -107,7 +155,7 @@ pending callbacks finish, acting as a barrier. A callback that never returns han
 Calling it from a write callback is rejected before flushing. If a write flush
 returns an error, keep callback state alive; if
 it succeeds, still check individual write results.
-See the [callback guarantees and recovery guidance](../../website/docs/user-guide/cpp/api-reference.md#write-guarantees-and-recovery)
+See the [callback guarantees and recovery guidance](../../../website/docs/apis/cpp/api-reference.md#write-guarantees-and-recovery)
 for result semantics, callback implementation, and shutdown requirements.
 
 For a bounded log scan, pass the per-bucket offset ranges directly to `TableScan`. The returned
@@ -181,6 +229,56 @@ completion before reporting a timeout. This means an already-complete reader ret
 with a non-positive timeout. The reader remains valid after timeout if a caller has an explicit
 resume policy, but unconditional retry is not the intended usage. `NextBatch()` remains the
 per-poll API for engines that need to check cancellation between batches.
+
+### Bounded and streaming UnionRead
+
+UnionRead is enabled by default. To build without its Paimon and RocksDB dependencies,
+use `-DFLUSS_ENABLE_UNION_READ=OFF` with CMake or `--define fluss_union_read=false` with Bazel.
+
+Capture and save the boundary once. For a bounded read, call `CreateBoundedUnionReader`
+and read Arrow batches until `Finished`. To follow changes after the snapshot, use
+`CreateStreamingUnionReader`. PK streaming requires `table.changelog.image=FULL`;
+include the key columns explicitly for a keyed sink.
+
+The application supplies the error handling, staging and commit functions below.
+
+```cpp
+std::vector<uint8_t> context;
+Check(table.CaptureUnionReadContext(context));
+auto scan = table.NewScan();
+scan.ProjectByName({"id", "price"}).Filter(fluss::Col("price").GreaterThan(100));
+fluss::UnionReadReader reader;
+Check(scan.CreateStreamingUnionReader(context, reader));
+fluss::UnionReadEvent event;
+for (;;) {
+    Check(reader.Next(1000, event));
+    switch (event.kind) {
+        case fluss::UnionReadKind::Snapshot: Stage(event.task_token, event.snapshot); break;
+        case fluss::UnionReadKind::SnapshotTaskFinished:
+            CommitStagedTask(event.task_token); break;
+        case fluss::UnionReadKind::SnapshotFinished:
+            CommitBootstrap(context, *event.checkpoint); break;
+        case fluss::UnionReadKind::Changes:
+            ApplyAndCheckpoint(event.changes, event.next_offsets); break;
+        case fluss::UnionReadKind::BucketSnapshot: StageBucket(*event.bucket, event.snapshot); break;
+        case fluss::UnionReadKind::BucketReady: CommitBucket(event.next_offsets.front()); break;
+        case fluss::UnionReadKind::SchemaChanged: ObserveSchema(event.observed_schema_id); break;
+        case fluss::UnionReadKind::PartitionsDropped:
+            RemoveBucketsFromCheckpoint(event.next_offsets); break;
+        case fluss::UnionReadKind::TimedOut: continue;
+        case fluss::UnionReadKind::Finished: return;
+    }
+}
+```
+
+If bootstrap fails, discard incomplete tasks and pass only tokens saved with their
+staged rows to `ResumeUnionReadBootstrap`. At `SnapshotFinished`, publish the
+snapshot and checkpoint together. For each `Changes` event, commit the rows and
+merge the supplied offsets into the checkpoint, even if no rows matched.
+Use `ResumeStreamingUnionReader` with the saved boundary and checkpoint to resume.
+
+See the [UnionRead API reference](../../../website/docs/apis/cpp/api-reference.md#bounded-and-streaming-unionread)
+for partition discovery, memory limits and reader options.
 
 ## TODO
 

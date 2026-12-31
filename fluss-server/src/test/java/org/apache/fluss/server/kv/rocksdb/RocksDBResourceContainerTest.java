@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv.rocksdb;
 
+import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
@@ -26,17 +27,22 @@ import org.apache.fluss.server.kv.KvManager;
 import io.github.fluss_contrib.rocksdb.BlockBasedTableConfig;
 import io.github.fluss_contrib.rocksdb.BloomFilter;
 import io.github.fluss_contrib.rocksdb.Cache;
+import io.github.fluss_contrib.rocksdb.CacheEntryRole;
+import io.github.fluss_contrib.rocksdb.CacheUsageDecision;
 import io.github.fluss_contrib.rocksdb.Checkpoint;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.Env;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
 import io.github.fluss_contrib.rocksdb.LRUCache;
 import io.github.fluss_contrib.rocksdb.Options;
+import io.github.fluss_contrib.rocksdb.OptionsUtil;
+import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
@@ -49,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -59,11 +66,104 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
+import static org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer.resolveMaxBackgroundJobs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests to guard {@link org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer}. */
 class RocksDBResourceContainerTest {
+
+    @Test
+    void testBottommostFileCompactionDelay(@TempDir Path dbPath) throws Exception {
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer();
+                Options options =
+                        new Options(container.getDbOptions(), container.getColumnOptions())
+                                .setCreateIfMissing(true);
+                RocksDB db = RocksDB.open(options, dbPath.toString())) {
+            String file = OptionsUtil.getLatestOptionsFileName(db.getName(), Env.getDefault());
+            assertThat(Files.readAllLines(dbPath.resolve(file)))
+                    .extracting(String::trim)
+                    .contains("bottommost_file_compaction_delay=2592000");
+        }
+    }
+
+    @Test
+    void testManagedMemoryConfigurationMatrix() throws Exception {
+        Configuration conf = new Configuration();
+        ConfigOption<MemorySize> budgetPerReplica =
+                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA;
+        ConfigOption<Double> flushThresholdRatio =
+                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO;
+        conf.set(budgetPerReplica, MemorySize.ZERO);
+        conf.set(flushThresholdRatio, Double.NaN);
+        RocksDBResourceContainer.validateConfiguration(conf);
+        conf.removeConfig(budgetPerReplica);
+
+        conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE, MemorySize.ofMebiBytes(64));
+        for (double ratio : new double[] {Double.NaN, 0, 1.1}) {
+            conf.set(flushThresholdRatio, ratio);
+            assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                    .hasMessageContaining(flushThresholdRatio.key());
+        }
+        conf.removeConfig(flushThresholdRatio);
+        conf.set(budgetPerReplica, MemorySize.ZERO);
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .hasMessageContaining(budgetPerReplica.key());
+        conf.removeConfig(budgetPerReplica);
+        conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.ZERO);
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .hasMessageContaining(ConfigOptions.KV_METADATA_BLOCK_SIZE.key());
+        conf.removeConfig(ConfigOptions.KV_METADATA_BLOCK_SIZE);
+
+        conf.setString("kv.rocksdb.bloom-filter.block-based-mode", "true");
+        conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, false);
+        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, false);
+        conf.set(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER, false);
+        conf.set(ConfigOptions.KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE, false);
+        RocksDB.loadLibrary();
+        RocksDBMemoryManager manager =
+                new RocksDBMemoryManager(64L * 1024 * 1024, 8L * 1024 * 1024, 0.5);
+        try (RocksDBMemoryManager.Lease lease = manager.acquire(1, 8L * 1024 * 1024);
+                RocksDBResourceContainer container =
+                        RocksDBResourceContainer.forManagedMemory(
+                                conf,
+                                null,
+                                false,
+                                KvManager.getDefaultRateLimiter(),
+                                lease,
+                                null)) {
+            BlockBasedTableConfig options =
+                    (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
+            assertThat(options.cacheIndexAndFilterBlocks()).isTrue();
+            assertThat(options.cacheIndexAndFilterBlocksWithHighPriority()).isTrue();
+            assertThat(options.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
+            assertThat(options.partitionFilters()).isTrue();
+            assertThat(options.pinTopLevelIndexAndFilter()).isTrue();
+            assertThat(options.pinL0FilterAndIndexBlocksInCache()).isTrue();
+            for (CacheEntryRole role :
+                    Arrays.asList(
+                            CacheEntryRole.BLOCK_BASED_TABLE_READER,
+                            CacheEntryRole.FILE_METADATA,
+                            CacheEntryRole.FILTER_CONSTRUCTION)) {
+                assertThat(options.cacheUsageCharged(role))
+                        .as("Managed charge for %s", role)
+                        .isEqualTo(CacheUsageDecision.ENABLED);
+            }
+        }
+    }
+
+    @Test
+    void testManagedContributionsSaturateWithoutLosingLiveCounts() {
+        RocksDB.loadLibrary();
+        long maximum = MemorySize.ofMebiBytes(64).getBytes();
+        RocksDBMemoryManager manager = new RocksDBMemoryManager(maximum, maximum, 0.5);
+        try (RocksDBMemoryManager.Lease first = manager.acquire(1, Long.MAX_VALUE);
+                RocksDBMemoryManager.Lease second = manager.acquire(1, Long.MAX_VALUE)) {
+            assertThat(manager.getCapacity()).isEqualTo(maximum);
+            manager.updateTable(1, 3);
+            assertThat(manager.getCapacity()).isEqualTo(6);
+        }
+    }
 
     @Test
     void testFailedOpenReleasesSharedStatistics(@TempDir Path directory) throws Exception {
@@ -86,12 +186,31 @@ class RocksDBResourceContainerTest {
     }
 
     @Test
+    void testStatisticsWithoutInMemoryStatsHistory() throws Exception {
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), null, true)) {
+            DBOptions dbOptions = container.getDbOptions();
+            assertThat(dbOptions.statistics()).isNotNull();
+            assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+
+        RocksDBStatisticsRegistry registry = new RocksDBStatisticsRegistry();
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), null, true)) {
+            container.useSharedStatistics(registry.acquire(1));
+            DBOptions dbOptions = container.getDbOptions();
+            assertThat(dbOptions.statistics()).isNotNull();
+            assertThat(dbOptions.statsPersistPeriodSec()).isZero();
+        }
+    }
+
+    @Test
     void testPartitioningDefaultsAndOverrides() throws Exception {
         for (boolean caching : new boolean[] {false, true}) {
             for (Boolean partitioning : new Boolean[] {null, false, true}) {
                 Configuration conf = new Configuration();
                 conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, caching);
-                conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
+                conf.setString("kv.rocksdb.bloom-filter.block-based-mode", "ignored");
                 if (partitioning != null) {
                     conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioning);
                 }
@@ -107,55 +226,42 @@ class RocksDBResourceContainerTest {
                                             ? IndexType.kTwoLevelIndexSearch
                                             : IndexType.kBinarySearch);
                     assertThat(table.partitionFilters()).isEqualTo(enabled);
-                    assertThat(table.cacheIndexAndFilterBlocksWithHighPriority()).isFalse();
-                    assertThat(table.pinTopLevelIndexAndFilter()).isFalse();
-                    assertThat(table.pinL0FilterAndIndexBlocksInCache()).isFalse();
                 }
             }
         }
     }
 
     @Test
-    void testInvalidMetadataOptions() {
+    void testPartitioningRequiresPositiveMetadataBlockSize() {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
-        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, true);
-        assertThatThrownBy(
-                        () -> {
-                            try (RocksDBResourceContainer ignored =
-                                    new RocksDBResourceContainer(conf, null)) {
-                                // The constructor must reject invalid options.
-                            }
-                        })
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(
-                        "kv.rocksdb.bloom-filter.block-based-mode must be false to use partitioned Bloom filters.");
-        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, false);
         conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.ZERO);
-        assertThatThrownBy(
-                        () -> {
-                            try (RocksDBResourceContainer ignored =
-                                    new RocksDBResourceContainer(conf, null)) {
-                                // The constructor must reject invalid options.
-                            }
-                        })
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("must be positive");
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .hasMessageContaining(ConfigOptions.KV_METADATA_BLOCK_SIZE.key());
     }
 
-    @Test
-    void testPartitionedIndexWithoutBloomFilter() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void testPartitionedIndexBloomFilters(boolean wholeKey, boolean prefix) throws Exception {
+        boolean filterEnabled = wholeKey || prefix;
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
-        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, true);
-        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
+        conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, !filterEnabled);
+        PrefixLayout layout = prefix ? PrefixLayout.of(PrefixLayout.fixed(1)) : null;
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(
+                        conf, null, false, KvManager.getDefaultRateLimiter(), null, null, layout)) {
             BlockBasedTableConfig table =
                     (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
             assertThat(table.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
-            assertThat(table.partitionFilters()).isFalse();
-            assertThat(table.filterPolicy()).isNull();
+            assertThat(table.partitionFilters()).isEqualTo(filterEnabled);
+            if (filterEnabled) {
+                assertThat(table.filterPolicy()).isInstanceOf(BloomFilter.class);
+                assertThat(table.wholeKeyFiltering()).isEqualTo(wholeKey);
+            } else {
+                assertThat(table.filterPolicy()).isNull();
+            }
         }
     }
 
@@ -362,6 +468,49 @@ class RocksDBResourceContainerTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "0, 2", "1, 2", "2, 2", "3, 2", "4, 3", "8, 6", "12, 9", "16, 12", "20, 15", "22, 16",
+        "24, 16", "32, 16", "64, 16"
+    })
+    void testAutoSizedMaxBackgroundJobs(int cpus, int expectedJobs) {
+        assertThat(resolveMaxBackgroundJobs(-1, cpus)).isEqualTo(expectedJobs);
+    }
+
+    @Test
+    void testDefaultMaxBackgroundJobs() throws Exception {
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer()) {
+            assertThat(container.getDbOptions().maxBackgroundJobs())
+                    .isBetween(2, 16)
+                    .isEqualTo(
+                            resolveMaxBackgroundJobs(
+                                    -1, Runtime.getRuntime().availableProcessors()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4, 20})
+    void testExplicitMaxBackgroundJobs(int configuredThreads) {
+        assertThat(resolveMaxBackgroundJobs(configuredThreads, 8)).isEqualTo(configuredThreads);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -2})
+    void testInvalidMaxBackgroundJobs(int configuredThreads) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_MAX_BACKGROUND_THREADS, configuredThreads);
+
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("kv.rocksdb.thread.num");
+        assertThatThrownBy(() -> new RocksDBResourceContainer(conf, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("kv.rocksdb.thread.num");
+        assertThatThrownBy(() -> resolveMaxBackgroundJobs(configuredThreads, 8))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("kv.rocksdb.thread.num");
+    }
+
     @Test
     void testConfigurationOptionsFromConfig() throws Exception {
         Configuration configuration = new Configuration();
@@ -396,6 +545,7 @@ class RocksDBResourceContainerTest {
 
             DBOptions dbOptions = optionsContainer.getDbOptions();
             assertThat(dbOptions.maxOpenFiles()).isEqualTo(-1);
+            assertThat(dbOptions.maxBackgroundJobs()).isEqualTo(4);
             assertThat(dbOptions.useDirectReads()).isTrue();
             assertThat(dbOptions.useDirectIoForFlushAndCompaction()).isTrue();
             assertThat(dbOptions.infoLogLevel()).isEqualTo(InfoLogLevel.DEBUG_LEVEL);
@@ -430,8 +580,7 @@ class RocksDBResourceContainerTest {
     }
 
     @Test
-    void testCacheIndexAndFilterBlocksConfig() throws Exception {
-        // Test the Fluss defaults (all false).
+    void testTableOptionsDefaultsAndOverrides() throws Exception {
         Configuration defaultConfig = new Configuration();
         try (RocksDBResourceContainer container =
                 new RocksDBResourceContainer(defaultConfig, null)) {
@@ -439,21 +588,23 @@ class RocksDBResourceContainerTest {
             BlockBasedTableConfig tableConfig =
                     (BlockBasedTableConfig) columnOptions.tableFormatConfig();
 
-            // All default values should be false (RocksDB defaults)
             assertThat(tableConfig.cacheIndexAndFilterBlocks()).isFalse();
-            assertThat(tableConfig.cacheIndexAndFilterBlocksWithHighPriority()).isFalse();
+            for (CacheEntryRole role : CacheEntryRole.values()) {
+                assertThat(tableConfig.cacheUsageCharged(role))
+                        .isEqualTo(CacheUsageDecision.FALLBACK);
+            }
+            assertThat(tableConfig.cacheIndexAndFilterBlocksWithHighPriority()).isTrue();
             assertThat(tableConfig.pinL0FilterAndIndexBlocksInCache()).isFalse();
-            assertThat(tableConfig.pinTopLevelIndexAndFilter()).isFalse();
+            assertThat(tableConfig.pinTopLevelIndexAndFilter()).isTrue();
         }
 
-        // Test with custom values (all true)
         Configuration customConfig = new Configuration();
         customConfig.setString(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS.key(), "true");
         customConfig.setString(
-                ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS_WITH_HIGH_PRIORITY.key(), "true");
+                ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS_WITH_HIGH_PRIORITY.key(), "false");
         customConfig.setString(
                 ConfigOptions.KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE.key(), "true");
-        customConfig.setString(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER.key(), "true");
+        customConfig.setString(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER.key(), "false");
 
         try (RocksDBResourceContainer container =
                 new RocksDBResourceContainer(customConfig, null)) {
@@ -462,9 +613,9 @@ class RocksDBResourceContainerTest {
                     (BlockBasedTableConfig) columnOptions.tableFormatConfig();
 
             assertThat(tableConfig.cacheIndexAndFilterBlocks()).isTrue();
-            assertThat(tableConfig.cacheIndexAndFilterBlocksWithHighPriority()).isTrue();
+            assertThat(tableConfig.cacheIndexAndFilterBlocksWithHighPriority()).isFalse();
             assertThat(tableConfig.pinL0FilterAndIndexBlocksInCache()).isTrue();
-            assertThat(tableConfig.pinTopLevelIndexAndFilter()).isTrue();
+            assertThat(tableConfig.pinTopLevelIndexAndFilter()).isFalse();
         }
     }
 

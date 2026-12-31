@@ -20,14 +20,13 @@ package org.apache.fluss.spark
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.client.table.Table
 import org.apache.fluss.spark.read.{FlussMicroBatchStream, FlussSourceOffset}
+import org.apache.fluss.spark.util.SparkStreamingTestSupport.{MemoryStream, StreamExecution, StreamingSourceRelation}
 import org.apache.fluss.spark.write.{FlussAppendDataWriter, FlussUpsertDataWriter}
 import org.apache.fluss.utils.json.TableBucketOffsets
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.streaming.{Offset, SparkDataStream}
-import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2Relation
-import org.apache.spark.sql.execution.streaming.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.streaming.{StreamTest, Trigger}
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
@@ -38,7 +37,10 @@ import java.io.File
 import scala.collection.JavaConverters._
 
 class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
+
   import testImplicits._
+
+  private def testTableName: String = scopedTableName("t")
 
   /**
    * Will run streaming write twice with same checkpoint dir and verify each write results
@@ -100,10 +102,48 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
     }
   }
 
+  test("read: checkpoint recovery resumes offsets across existing partitions") {
+    withTable("checkpoint_rows") {
+      sql("CREATE TABLE checkpoint_rows (id INT, value STRING, part STRING) PARTITIONED BY (part)")
+      withTempDir {
+        root =>
+          val checkpoint = new File(root, "checkpoint").getAbsolutePath
+          val output = new File(root, "output").getAbsolutePath
+          def copyAvailable(): Unit = {
+            val query = spark.readStream
+              .option("scan.startup.mode", "earliest")
+              .table("checkpoint_rows")
+              .writeStream
+              .format("parquet")
+              .option("checkpointLocation", checkpoint)
+              .start(output)
+            try {
+              query.processAllAvailable()
+            } finally {
+              query.stop()
+            }
+          }
+
+          sql("INSERT INTO checkpoint_rows VALUES (1, 'before-1', 'p1'), (2, 'before-2', 'p2')")
+          copyAvailable()
+          checkAnswer(
+            spark.read.parquet(output),
+            Row(1, "before-1", "p1") :: Row(2, "before-2", "p2") :: Nil)
+
+          sql("INSERT INTO checkpoint_rows VALUES (3, 'after-1', 'p1'), (4, 'after-2', 'p2')")
+          copyAvailable()
+          checkAnswer(
+            spark.read.parquet(output),
+            Row(1, "before-1", "p1") :: Row(2, "before-2", "p2") ::
+              Row(3, "after-1", "p1") :: Row(4, "after-2", "p2") :: Nil)
+      }
+    }
+  }
+
   test("write: write to log table") {
-    withTable("t") {
-      val tablePath = createTablePath("t")
-      spark.sql(s"CREATE TABLE t (id bigint, data string)")
+    withTable(testTableName) {
+      val tablePath = createTablePath(testTableName)
+      spark.sql(s"CREATE TABLE $testTableName (id bigint, data string)")
       val table = loadFlussTable(tablePath)
       assert(!table.getTableInfo.hasPrimaryKey)
       assert(!table.getTableInfo.hasBucketKey)
@@ -115,16 +155,17 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
       val input2 = Seq((4L, "d"), (5L, "e"), (6L, "f"))
       val expect1 = input1.map(r => ("+A", r._1, r._2))
       val expect2 = (input1 ++ input2).map(r => ("+A", r._1, r._2))
-      runTestWithStream("t", input1, input2, expect1, expect2)
+      runTestWithStream(testTableName, input1, input2, expect1, expect2)
     }
   }
 
   test("write: write to primary key table") {
-    withTable("t") {
-      val tablePath = createTablePath("t")
-      spark.sql(s"""
-                   |CREATE TABLE t (id bigint, data string) TBLPROPERTIES("primary.key" = "id")
-                   |""".stripMargin)
+    withTable(testTableName) {
+      val tablePath = createTablePath(testTableName)
+      spark.sql(
+        s"""
+           |CREATE TABLE $testTableName (id bigint, data string) TBLPROPERTIES("primary.key" = "id")
+           |""".stripMargin)
       val table = loadFlussTable(tablePath)
       assert(table.getTableInfo.hasBucketKey)
       assert(table.getTableInfo.hasPrimaryKey)
@@ -144,15 +185,15 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
         ("+U", 1L, "d"),
         ("+I", 5L, "e"),
         ("+I", 6L, "f"))
-      runTestWithStream("t", input1, input2, expect1, expect2)
+      runTestWithStream(testTableName, input1, input2, expect1, expect2)
     }
   }
 
   test("read: log table") {
-    val tableName = "t"
+    val tableName = testTableName
     withTable(tableName) {
-      sql("CREATE TABLE t (id int, data string)")
-      sql("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+      sql(s"CREATE TABLE $testTableName (id int, data string)")
+      sql(s"INSERT INTO $testTableName VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
       val schema = StructType(Seq(StructField("id", IntegerType), StructField("data", StringType)))
 
@@ -186,10 +227,10 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
   }
 
   test("read: log partition table") {
-    val tableName = "t"
+    val tableName = testTableName
     withTable(tableName) {
-      sql("CREATE TABLE t (id int, data string, pt string) PARTITIONED BY (pt)")
-      sql("INSERT INTO t VALUES (1, 'a', '11'), (2, 'b', '11'), (3, 'c', '22')")
+      sql(s"CREATE TABLE $testTableName (id int, data string, pt string) PARTITIONED BY (pt)")
+      sql(s"INSERT INTO $testTableName VALUES (1, 'a', '11'), (2, 'b', '11'), (3, 'c', '22')")
 
       val schema = StructType(
         Seq(
@@ -231,11 +272,12 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
   }
 
   test("read: primary key table") {
-    val tableName = "t"
+    val tableName = testTableName
     withTable(tableName) {
       sql(
-        "CREATE TABLE t (pk1 int, pk2 string, id int, data string) TBLPROPERTIES('primary.key' = 'pk1, pk2',  'bucket.num' = 1)")
-      sql("INSERT INTO t VALUES (1, 'a', 11, 'aa'), (2, 'b', 22, 'bb'), (3, 'c', 33, 'cc')")
+        s"CREATE TABLE $testTableName (pk1 int, pk2 string, id int, data string) TBLPROPERTIES('primary.key' = 'pk1, pk2',  'bucket.num' = 1)")
+      sql(
+        s"INSERT INTO $testTableName VALUES (1, 'a', 11, 'aa'), (2, 'b', 22, 'bb'), (3, 'c', 33, 'cc')")
 
       val schema = StructType(
         Seq(
@@ -278,12 +320,12 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
   }
 
   test("read: primary key partition table") {
-    val tableName = "t"
+    val tableName = testTableName
     withTable(tableName) {
       sql(
-        "CREATE TABLE t (pk1 int, pk2 string, id int, data string, dt string) PARTITIONED BY(dt) TBLPROPERTIES('primary.key' = 'pk1, pk2, dt',  'bucket.num' = 1)")
+        s"CREATE TABLE $testTableName (pk1 int, pk2 string, id int, data string, dt string) PARTITIONED BY(dt) TBLPROPERTIES('primary.key' = 'pk1, pk2, dt',  'bucket.num' = 1)")
       sql(
-        "INSERT INTO t VALUES (1, 'a', 11, 'aa', 'a'), (2, 'b', 22, 'bb', 'b'), (3, 'c', 33, 'cc', 'b')")
+        s"INSERT INTO $testTableName VALUES (1, 'a', 11, 'aa', 'a'), (2, 'b', 22, 'bb', 'b'), (3, 'c', 33, 'cc', 'b')")
 
       val schema = StructType(
         Seq(
@@ -362,7 +404,7 @@ class SparkStreamingTest extends FlussSparkTestBase with StreamTest {
         "Cannot add data when there is no query for finding the active fluss stream source")
       val sources: Seq[FlussMicroBatchStream] = {
         query.get.logicalPlan.collect {
-          case r: StreamingDataSourceV2Relation if r.stream.isInstanceOf[FlussMicroBatchStream] =>
+          case r: StreamingSourceRelation if r.stream.isInstanceOf[FlussMicroBatchStream] =>
             r.stream
         }
       }.distinct.map(_.asInstanceOf[FlussMicroBatchStream])

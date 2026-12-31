@@ -97,9 +97,11 @@ tests:
             configMap:
               name: fluss-conf-file
         template: templates/sts-tablet.yaml
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{POD_NAME\}\.coordinator-server-hs\.'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124
         template: templates/sts-coordinator.yaml
 
 ---
@@ -233,13 +235,17 @@ tests:
 
   - it: should advertise the unique Service FQDN
     asserts:
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{POD_NAME\}\.alpha-fluss-coordinator-server-hs\.'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).alpha-fluss-coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124
         template: templates/sts-coordinator.yaml
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: 'ADVERTISED_LISTENERS="CLIENT://\$\{POD_NAME\}\.alpha-fluss-tablet-server-hs\.'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_CLIENT
+            value: $(POD_NAME).alpha-fluss-tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9124
         template: templates/sts-tablet.yaml
 
 ---

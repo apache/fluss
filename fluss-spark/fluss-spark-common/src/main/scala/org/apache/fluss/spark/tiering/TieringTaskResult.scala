@@ -44,6 +44,8 @@ import org.apache.fluss.metadata.{TableBucket, TablePath}
  *   the maximum timestamp encountered during processing
  * @param numberOfSplits
  *   total number of splits in this tiering round
+ * @param baseLakeSnapshotId
+ *   lake snapshot on which the split was planned
  */
 case class SerializedTaskResult(
     tablePath: TablePath,
@@ -53,7 +55,8 @@ case class SerializedTaskResult(
     writeResultVersion: Int,
     logEndOffset: Long,
     maxTimestamp: Long,
-    numberOfSplits: Int)
+    numberOfSplits: Int,
+    baseLakeSnapshotId: Long)
   extends Serializable {
 
   def toWriteResult(
@@ -70,7 +73,9 @@ case class SerializedTaskResult(
       result,
       logEndOffset,
       maxTimestamp,
-      numberOfSplits)
+      numberOfSplits,
+      null,
+      baseLakeSnapshotId)
   }
 }
 
@@ -87,7 +92,8 @@ object SerializedTaskResult {
       serializer.getVersion,
       result.logEndOffset(),
       result.maxTimestamp(),
-      result.numberOfWriteResults()
+      result.numberOfWriteResults(),
+      result.baseLakeSnapshotId()
     )
   }
 }

@@ -39,6 +39,16 @@ defmodule Fluss.ConfigTest do
     assert config.connection_max_idle_time_ms == 0
   end
 
+  test "set_filesystem_security_token_renewal_backoff_ms/2 requires a positive delay" do
+    config = Fluss.Config.new("localhost:9123")
+    updated = Fluss.Config.set_filesystem_security_token_renewal_backoff_ms(config, 2_500)
+    assert updated.filesystem_security_token_renewal_backoff_ms == 2_500
+
+    assert_raise FunctionClauseError, fn ->
+      Fluss.Config.set_filesystem_security_token_renewal_backoff_ms(config, 0)
+    end
+  end
+
   test "set_lookup_batch_timeout_ms/2 sets the lookup batch timeout" do
     config =
       Fluss.Config.new("localhost:9123")
@@ -119,6 +129,14 @@ defmodule Fluss.ConfigTest do
         Fluss.Config.set_scanner_io_tmp_dir(Fluss.Config.default(), path)
       end
     end
+  end
+
+  test "set_scanner_log_check_crc/2 sets whether batch CRCs are checked" do
+    config =
+      Fluss.Config.new("localhost:9123")
+      |> Fluss.Config.set_scanner_log_check_crc(false)
+
+    assert config.scanner_log_check_crc == false
   end
 
   test "set_scanner_log_fetch_max_bytes/2 sets the fetch max bytes" do

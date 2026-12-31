@@ -70,6 +70,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
@@ -141,6 +142,26 @@ class HudiTieringTest {
             assertThat(writeClientConf.get("fs.s3a.endpoint")).isEqualTo("http://localhost:9000");
             assertThat(writeClientConf.get("fs.s3a.access.key")).isEqualTo("test-access-key");
             assertThat(writeClientConf.get("fs.s3a.secret.key")).isEqualTo("test-secret-key");
+        }
+    }
+
+    @Test
+    void testPositionDeletesAreUnsupported() throws Exception {
+        TablePath tablePath = TablePath.of("hudi", "test_position_deletes_unsupported");
+        TableDescriptor tableDescriptor = createLogTableDescriptor();
+        hudiLakeCatalog.createTable(
+                tablePath, tableDescriptor, new TestingLakeCatalogContext(tableDescriptor));
+        TableInfo tableInfo = TableInfo.of(tablePath, 1L, 0, tableDescriptor, null, 1L, 1L);
+
+        try (LakeWriter<HudiWriteResult> writer =
+                hudiLakeTieringFactory.createLakeWriter(
+                        new TestingWriterInitContext(
+                                tablePath, new TableBucket(1L, 0), tableInfo, 0, 0L))) {
+            assertThatThrownBy(
+                            () ->
+                                    writer.writePositionDeletes(
+                                            "data-0.parquet", LongStream.of(1L).iterator()))
+                    .isInstanceOf(UnsupportedOperationException.class);
         }
     }
 

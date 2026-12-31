@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.coordinator.LakeTableHelper;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
@@ -66,7 +67,8 @@ import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogSegment;
 import org.apache.fluss.server.log.LogTablet;
@@ -80,7 +82,6 @@ import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataField;
@@ -98,6 +99,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -109,6 +111,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -306,6 +310,76 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                     tableInfo,
                     row(1, "us", ORIGINAL_PARTITION, "v1"));
         }
+    }
+
+    @Test
+    void testHistoricalPutCompletesDelayedFollowerFetch() throws Exception {
+        int followerId = TABLET_SERVER_ID + 1;
+        TableInfo tableInfo =
+                registerHistoricalTableAndBecomeLeader(
+                        ChangelogImage.WAL, false, Arrays.asList(TABLET_SERVER_ID, followerId));
+        Replica replica = replicaManager.getReplicaOrException(TABLE_BUCKET);
+        long fetchOffset = replica.getLocalLogEndOffset();
+
+        // Followers read up to the log end offset, so a KV flush alone does not wake them.
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> followerFetch =
+                new CompletableFuture<>();
+        replicaManager.fetchLogRecords(
+                new FetchParamsBuilder(followerId, Integer.MAX_VALUE)
+                        .withMinFetchBytes(1)
+                        .withMaxWaitMs(Duration.ofMinutes(3).toMillis())
+                        .build(),
+                Collections.singletonMap(
+                        TABLE_BUCKET, new FetchReqInfo(TABLE_ID, fetchOffset, Integer.MAX_VALUE)),
+                null,
+                followerFetch::complete);
+        assertThat(followerFetch).isNotDone();
+        CompletableFuture<Integer> delayedWritesAtWakeup =
+                followerFetch.thenApply(
+                        ignored -> replicaManager.getDelayedWriteManager().numDelayed());
+
+        // A full-row upsert with the WAL changelog image does not need a lake lookup.
+        CompletableFuture<List<PutKvResultForBucket>> putResponse = new CompletableFuture<>();
+        replicaManager.putHistoricalRecordsToKv(
+                (int) Duration.ofMinutes(3).toMillis(),
+                -1,
+                Collections.singletonList(
+                        new PutKvDataForBucket(
+                                TABLE_BUCKET,
+                                batch(
+                                        tableInfo.getRowType(),
+                                        upsert(1, "us", ORIGINAL_PARTITION, "v1")),
+                                ORIGINAL_PARTITION)),
+                null,
+                MergeMode.DEFAULT,
+                ApiKeys.PUT_KV.highestSupportedVersion,
+                putResponse::complete);
+
+        FetchLogResultForBucket fetchResult =
+                followerFetch.get(10, TimeUnit.SECONDS).get(TABLE_BUCKET);
+        assertThat(fetchResult.succeeded()).isTrue();
+        assertThat(fetchResult.records().sizeInBytes()).isPositive();
+        assertThat(delayedWritesAtWakeup.get(10, TimeUnit.SECONDS)).isOne();
+        assertThat(putResponse).isNotDone();
+
+        long logEndOffset = replica.getLocalLogEndOffset();
+        assertThat(logEndOffset).isGreaterThan(fetchOffset);
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> acknowledgment =
+                new CompletableFuture<>();
+        replicaManager.fetchLogRecords(
+                new FetchParamsBuilder(followerId, Integer.MAX_VALUE).withMinFetchBytes(0).build(),
+                Collections.singletonMap(
+                        TABLE_BUCKET, new FetchReqInfo(TABLE_ID, logEndOffset, Integer.MAX_VALUE)),
+                null,
+                acknowledgment::complete);
+        assertThat(acknowledgment).isDone();
+        FetchLogResultForBucket ackResult = acknowledgment.join().get(TABLE_BUCKET);
+        assertThat(ackResult.succeeded()).isTrue();
+        assertThat(ackResult.recordsOrEmpty().sizeInBytes()).isZero();
+        assertThat(putResponse.get(1, TimeUnit.MINUTES))
+                .singleElement()
+                .satisfies(result -> assertThat(result.failed()).isFalse());
+        assertThat(replica.getLogHighWatermark()).isEqualTo(logEndOffset);
     }
 
     @Test
@@ -935,11 +1009,11 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                     new Object[] {
                                         1, "us", ANOTHER_ORIGINAL_PARTITION, "another-v1"
                                     })));
-            new LakeTableHelper(zkClient, DEFAULT_REMOTE_DATA_DIR)
-                    .registerLakeTableSnapshotV1(
-                            TABLE_ID,
-                            new LakeTableSnapshot(
-                                    1L, Collections.singletonMap(TABLE_BUCKET, lakeCommitOffset)));
+            LakeTableHelper.registerLakeTableSnapshotV1(
+                    zkClient,
+                    TABLE_ID,
+                    new LakeTableSnapshot(
+                            1L, Collections.singletonMap(TABLE_BUCKET, lakeCommitOffset)));
             assertThat(replica.getLakeLogEndOffset()).isEqualTo(-1L);
 
             // Dropping the leader KV tablet forces promotion to rebuild the historical overlay.
@@ -985,7 +1059,12 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThat(replica.getKvSnapshotManager()).isNull();
             assertThat(recoveredKvTablet.getFlushedLogOffset())
                     .isEqualTo(replica.getLogHighWatermark());
-            assertThat(recoveredKvTablet.getRocksDBKv().limitScan(10)).hasSize(2);
+            List<byte[]> recoveredValues = new ArrayList<>();
+            try (RocksDBKv.ReadView view = recoveredKvTablet.getRocksDBKv().openReadView()) {
+                view.forEachPrefixUpTo(
+                        new byte[0], 10, null, (key, value) -> recoveredValues.add(value));
+            }
+            assertThat(recoveredValues).hasSize(2);
             // The lake-only value is not replayed locally; newer WAL values and tombstones are.
             assertThat(
                             recoveredKvTablet.lookupHistoricalLocal(
@@ -1076,6 +1155,74 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
     }
 
     @Test
+    void testShutdownCancelsLakeLookupWithoutDamagingWal() throws Exception {
+        TableInfo tableInfo = registerHistoricalTableAndBecomeLeader();
+        Replica replica = replicaManager.getReplicaOrException(TABLE_BUCKET);
+        TestingHistoricalLakeLookupManager lakeLookupManager =
+                new TestingHistoricalLakeLookupManager(lookupConfiguration());
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch lookupStarted = new CountDownLatch(1);
+        CountDownLatch finishLookup = new CountDownLatch(1);
+        try {
+            long logEndOffset;
+            CompletableFuture<PutKvResultForBucket> request;
+            try (HistoricalPartitionManager manager =
+                    new HistoricalPartitionManager(
+                            new HistoricalPartitionTaskExecutor(lookupConfiguration(), executor),
+                            lakeLookupManager)) {
+                // Open the WAL first so a later interrupted write would damage the shared channel.
+                writeBatch(
+                        manager,
+                        replica,
+                        ORIGINAL_PARTITION,
+                        batch(
+                                tableInfo.getRowType(),
+                                upsert(2, "eu", ORIGINAL_PARTITION, "existing")));
+                logEndOffset = replica.getLogTablet().localLogEndOffset();
+                lakeLookupManager.setLookupHook(
+                        () -> {
+                            lookupStarted.countDown();
+                            try {
+                                finishLookup.await();
+                            } catch (InterruptedException e) {
+                                // Model a lookup that returns normally with the interrupt flag set.
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+
+                request =
+                        manager.putKv(
+                                replica,
+                                new PutKvDataForBucket(
+                                        TABLE_BUCKET,
+                                        batch(
+                                                tableInfo.getRowType(),
+                                                upsert(1, "us", ORIGINAL_PARTITION, "v1")),
+                                        ORIGINAL_PARTITION),
+                                null,
+                                MergeMode.DEFAULT,
+                                1);
+                assertThat(lookupStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+
+            // Wait for actual termination: the old shutdown cancelled the request future
+            // before the interrupted task finished attempting its WAL write.
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            replica.getLogTablet().flush(true);
+            assertThat(request.get(10, TimeUnit.SECONDS).failed()).isTrue();
+            assertThat(replica.getLogTablet().localLogEndOffset()).isEqualTo(logEndOffset);
+
+            logManager.shutdown();
+            logManager = null;
+            assertThat(new File(tempDir, ".fluss_cleanshutdown")).exists();
+        } finally {
+            finishLookup.countDown();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void testHistoricalLookupThrottledWhenPermitsExhausted() throws Exception {
         registerHistoricalTableAndBecomeLeader();
         Replica replica = replicaManager.getReplicaOrException(TABLE_BUCKET);
@@ -1156,7 +1303,7 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(
                         TABLE_BUCKET, new FetchReqInfo(TABLE_ID, fetchOffset, Integer.MAX_VALUE)),
                 null,
@@ -1182,6 +1329,13 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
 
     private TableInfo registerHistoricalTableAndBecomeLeader(
             ChangelogImage changelogImage, boolean rowTtlEnabled) throws Exception {
+        return registerHistoricalTableAndBecomeLeader(
+                changelogImage, rowTtlEnabled, Collections.singletonList(TABLET_SERVER_ID));
+    }
+
+    private TableInfo registerHistoricalTableAndBecomeLeader(
+            ChangelogImage changelogImage, boolean rowTtlEnabled, List<Integer> replicas)
+            throws Exception {
         replicaManager.getDiskUsageMonitor().update(0.10);
         Schema schema =
                 Schema.newBuilder()
@@ -1235,10 +1389,7 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
 
         BucketMetadata bucketMetadata =
                 new BucketMetadata(
-                        TABLE_BUCKET.getBucket(),
-                        TABLET_SERVER_ID,
-                        INITIAL_LEADER_EPOCH,
-                        Collections.singletonList(TABLET_SERVER_ID));
+                        TABLE_BUCKET.getBucket(), TABLET_SERVER_ID, INITIAL_LEADER_EPOCH, replicas);
         ServerInfo tabletServer =
                 new ServerInfo(
                         TABLET_SERVER_ID,
@@ -1267,11 +1418,11 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                         new NotifyLeaderAndIsrData(
                                 PhysicalTablePath.of(TABLE_PATH, HISTORICAL_PARTITION),
                                 TABLE_BUCKET,
-                                Collections.singletonList(TABLET_SERVER_ID),
+                                replicas,
                                 new LeaderAndIsr(
                                         TABLET_SERVER_ID,
                                         INITIAL_LEADER_EPOCH,
-                                        Collections.singletonList(TABLET_SERVER_ID),
+                                        replicas,
                                         Collections.emptyList(),
                                         INITIAL_COORDINATOR_EPOCH,
                                         INITIAL_BUCKET_EPOCH),

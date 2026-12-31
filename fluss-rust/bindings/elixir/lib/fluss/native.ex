@@ -39,6 +39,9 @@ defmodule Fluss.Native do
   def admin_drop_database(_admin, _name, _opts),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def admin_alter_database(_admin, _name, _changes, _opts),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def admin_list_databases(_admin), do: :erlang.nif_error(:nif_not_loaded)
 
   def admin_database_exists(_admin, _database_name), do: :erlang.nif_error(:nif_not_loaded)
@@ -47,6 +50,9 @@ defmodule Fluss.Native do
     do: :erlang.nif_error(:nif_not_loaded)
 
   def admin_drop_table(_admin, _db, _table, _opts),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def admin_alter_table(_admin, _database_name, _table_name, _changes, _opts),
     do: :erlang.nif_error(:nif_not_loaded)
 
   def admin_list_tables(_admin, _database), do: :erlang.nif_error(:nif_not_loaded)
@@ -122,12 +128,25 @@ defmodule Fluss.Native do
 
   # LogScanner
   def log_scanner_new(_table), do: :erlang.nif_error(:nif_not_loaded)
+
+  def log_scanner_check_table_ids(_scanner, _table_ids), do: :erlang.nif_error(:nif_not_loaded)
+
   def log_scanner_subscribe(_scanner, _bucket, _offset), do: :erlang.nif_error(:nif_not_loaded)
 
   def log_scanner_subscribe_buckets(_scanner, _bucket_offsets),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def log_scanner_subscribe_partition(_scanner, _partition_id, _bucket, _offset),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def log_scanner_subscribe_partition_buckets(_scanner, _partition_bucket_offsets),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def log_scanner_unsubscribe(_scanner, _bucket), do: :erlang.nif_error(:nif_not_loaded)
+
+  def log_scanner_unsubscribe_partition(_scanner, _partition_id, _bucket),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   def log_scanner_poll(_scanner, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
 
   # WriteHandle
@@ -138,6 +157,7 @@ defmodule Fluss.Native do
 
   # Constants
   def earliest_offset, do: :erlang.nif_error(:nif_not_loaded)
+  def latest_offset, do: :erlang.nif_error(:nif_not_loaded)
 
   @doc false
   def await_nif(ref) do

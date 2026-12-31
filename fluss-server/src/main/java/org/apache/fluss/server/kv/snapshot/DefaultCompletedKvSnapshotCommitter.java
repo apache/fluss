@@ -22,10 +22,14 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
+import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CommitKvSnapshotResponse;
 import org.apache.fluss.server.metadata.ServerMetadataCache;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.function.Supplier;
 
@@ -56,13 +60,26 @@ public class DefaultCompletedKvSnapshotCommitter implements CompletedKvSnapshotC
     }
 
     @Override
-    public void commitKvSnapshot(
-            CompletedSnapshot snapshot, int coordinatorEpoch, int bucketLeaderEpoch)
+    public long commitKvSnapshot(
+            CompletedSnapshot snapshot,
+            int coordinatorEpoch,
+            int bucketLeaderEpoch,
+            @Nullable Long previousRecoverySnapshotId,
+            long syncOffset)
             throws Exception {
-        coordinatorGateway
-                .commitKvSnapshot(
-                        makeCommitKvSnapshotRequest(snapshot, coordinatorEpoch, bucketLeaderEpoch))
-                .get();
+        CommitKvSnapshotRequest request =
+                makeCommitKvSnapshotRequest(
+                        snapshot, coordinatorEpoch, bucketLeaderEpoch, previousRecoverySnapshotId);
+        if (syncOffset >= 0) {
+            request.setSyncIndexAckedOffset(syncOffset);
+        }
+        CommitKvSnapshotResponse response = coordinatorGateway.commitKvSnapshot(request).get();
+        if (syncOffset < 0) {
+            return snapshot.getLogOffset();
+        }
+        return response.hasMinRetainedSnapshotLogOffset()
+                ? response.getMinRetainedSnapshotLogOffset()
+                : 0L;
     }
 
     private static class CoordinatorServerSupplier implements Supplier<ServerNode> {

@@ -25,9 +25,9 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PartitionInfo;
-import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 
@@ -182,17 +182,20 @@ final class FlussMetadataAccess {
         }
     }
 
-    List<PartitionInfo> listScanPartitions(
-            FlussTableHandle table, Optional<PartitionSpec> partitionSpec) {
+    List<PartitionInfo> listScanPartitions(FlussTableHandle table, TableInfo tableInfo) {
         checkNotNull(table, "table is null");
-        checkNotNull(partitionSpec, "partitionSpec is null");
+        checkNotNull(tableInfo, "tableInfo is null");
+        Optional<Predicate> predicate =
+                FlussPartitionPruner.extractPartitionPredicate(tableInfo, table.getConstraint());
 
         TablePath tablePath = TablePath.of(table.getFlussDatabaseName(), table.getFlussTableName());
 
         try {
             CompletableFuture<List<PartitionInfo>> future =
-                    partitionSpec.isPresent()
-                            ? getAdmin().listPartitionInfos(tablePath, partitionSpec.get())
+                    predicate.isPresent()
+                            ? getAdmin()
+                                    .listPartitionInfosByPredicate(
+                                            tableInfo, predicate.get(), false)
                             : getAdmin().listPartitionInfos(tablePath);
             List<PartitionInfo> partitions =
                     await(

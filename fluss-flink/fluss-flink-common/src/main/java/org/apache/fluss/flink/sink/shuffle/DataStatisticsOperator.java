@@ -19,12 +19,10 @@ package org.apache.fluss.flink.sink.shuffle;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.SerializerInitContextImpl;
-import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.common.typeutils.TypeSerializer;
@@ -38,52 +36,47 @@ import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
-import java.util.List;
-
 import static org.apache.fluss.flink.adapter.RuntimeContextAdapter.getIndexOfThisSubtask;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * Data statistics operator which collects local data statistics and sends them to coordinator for
- * global data statics, then sends global data statics to partitioner.
+ * Reports local key weights at each checkpoint and forwards global weights to the partitioner.
  *
- * @param <InputT>
+ * @param <InputT> input record type
+ * @param <K> shuffle key type
  */
 @Internal
-public class DataStatisticsOperator<InputT>
-        extends AbstractStreamOperator<StatisticsOrRecord<InputT>>
-        implements OneInputStreamOperator<InputT, StatisticsOrRecord<InputT>>,
+public class DataStatisticsOperator<InputT, K>
+        extends AbstractStreamOperator<StatisticsOrRecord<InputT, K>>
+        implements OneInputStreamOperator<InputT, StatisticsOrRecord<InputT, K>>,
                 OperatorEventHandler {
 
     private static final long serialVersionUID = 1L;
 
     private final String operatorName;
     private final RowType rowType;
-    private final List<String> partitionKeys;
+    private final ShuffleKeyExtractor<K> keyExtractor;
     private final FlussSerializationSchema<InputT> flussSerializationSchema;
     private final OperatorEventGateway operatorEventGateway;
 
     private transient int subtaskIndex;
-    private transient volatile DataStatistics localStatistics;
-    private transient PartitionGetter partitionGetter;
-    private transient TypeSerializer<DataStatistics> statisticsSerializer;
+    private transient volatile DataStatistics<K> localStatistics;
+    private transient TypeSerializer<DataStatistics<K>> statisticsSerializer;
 
     DataStatisticsOperator(
-            StreamOperatorParameters<StatisticsOrRecord<InputT>> parameters,
+            StreamOperatorParameters<StatisticsOrRecord<InputT, K>> parameters,
             String operatorName,
             RowType rowType,
-            List<String> partitionKeys,
+            ShuffleKeyExtractor<K> keyExtractor,
             OperatorEventGateway operatorEventGateway,
             FlussSerializationSchema<InputT> flussSerializationSchema) {
         super();
-        checkArgument(
-                partitionKeys != null && !partitionKeys.isEmpty(),
-                "Partition keys cannot be empty.");
+        checkArgument(keyExtractor != null, "Shuffle key extractor cannot be null.");
         this.operatorName = operatorName;
         this.operatorEventGateway = operatorEventGateway;
         this.flussSerializationSchema = flussSerializationSchema;
         this.rowType = rowType;
-        this.partitionKeys = partitionKeys;
+        this.keyExtractor = keyExtractor;
         this.setup(
                 parameters.getContainingTask(),
                 parameters.getStreamConfig(),
@@ -92,8 +85,7 @@ public class DataStatisticsOperator<InputT>
 
     @Override
     public void open() throws Exception {
-        this.partitionGetter = new PartitionGetter(rowType, partitionKeys);
-        this.statisticsSerializer = new DataStatisticsSerializer();
+        this.statisticsSerializer = new DataStatisticsSerializer<>(keyExtractor.createSerializer());
         try {
             // enable statistics collection for the serialization schema
             this.flussSerializationSchema.open(new SerializerInitContextImpl(rowType, true));
@@ -121,28 +113,18 @@ public class DataStatisticsOperator<InputT>
                 operatorName,
                 subtaskIndex,
                 statisticsEvent.getCheckpointId());
-        DataStatistics globalStatistics =
+        DataStatistics<K> globalStatistics =
                 StatisticsUtil.deserializeDataStatistics(
                         statisticsEvent.getStatisticsBytes(), statisticsSerializer);
-        LOG.debug("Global data statistics: {}", globalStatistics);
-        if (globalStatistics != null) {
-            output.collect(new StreamRecord<>(StatisticsOrRecord.fromStatistics(globalStatistics)));
-        }
+        output.collect(new StreamRecord<>(StatisticsOrRecord.fromStatistics(globalStatistics)));
     }
 
     @Override
     public void processElement(StreamRecord<InputT> streamRecord) throws Exception {
-        // collect data statistics
         InputT record = streamRecord.getValue();
         RowWithOp rowWithOp = flussSerializationSchema.serialize(record);
-        InternalRow row = rowWithOp.getRow();
-        String partition = partitionGetter.getPartition(row);
-        // if estimated size is null, use row count rather than bytes size as weight.
-        long weight =
-                rowWithOp.getEstimatedSizeInBytes() != null
-                        ? rowWithOp.getEstimatedSizeInBytes()
-                        : 1;
-        localStatistics.add(partition, weight);
+        localStatistics.add(
+                keyExtractor.getKey(rowWithOp.getRow()), StatisticsUtil.recordWeight(rowWithOp));
         output.collect(new StreamRecord<>(StatisticsOrRecord.fromRecord(record)));
     }
 
@@ -163,7 +145,7 @@ public class DataStatisticsOperator<InputT>
     }
 
     @VisibleForTesting
-    public DataStatistics getLocalStatistics() {
+    public DataStatistics<K> getLocalStatistics() {
         return localStatistics;
     }
 }

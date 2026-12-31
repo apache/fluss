@@ -37,6 +37,7 @@ defmodule Fluss.Config do
   defstruct bootstrap_servers: nil,
             connect_timeout_ms: nil,
             connection_max_idle_time_ms: nil,
+            filesystem_security_token_renewal_backoff_ms: nil,
             lookup_batch_timeout_ms: nil,
             lookup_max_batch_size: nil,
             lookup_max_inflight_requests: nil,
@@ -46,6 +47,7 @@ defmodule Fluss.Config do
             lookup_retry_max_backoff_ms: nil,
             remote_file_download_thread_num: nil,
             scanner_io_tmp_dir: nil,
+            scanner_log_check_crc: nil,
             scanner_log_fetch_max_bytes: nil,
             scanner_log_fetch_max_bytes_for_bucket: nil,
             scanner_log_fetch_min_bytes: nil,
@@ -78,6 +80,7 @@ defmodule Fluss.Config do
           bootstrap_servers: String.t(),
           connect_timeout_ms: non_neg_integer() | nil,
           connection_max_idle_time_ms: non_neg_integer() | nil,
+          filesystem_security_token_renewal_backoff_ms: pos_integer() | nil,
           lookup_batch_timeout_ms: non_neg_integer() | nil,
           lookup_max_batch_size: non_neg_integer() | nil,
           lookup_max_inflight_requests: non_neg_integer() | nil,
@@ -87,6 +90,7 @@ defmodule Fluss.Config do
           lookup_retry_max_backoff_ms: non_neg_integer() | nil,
           remote_file_download_thread_num: non_neg_integer() | nil,
           scanner_io_tmp_dir: String.t() | nil,
+          scanner_log_check_crc: boolean() | nil,
           scanner_log_fetch_max_bytes: non_neg_integer() | nil,
           scanner_log_fetch_max_bytes_for_bucket: non_neg_integer() | nil,
           scanner_log_fetch_min_bytes: non_neg_integer() | nil,
@@ -147,6 +151,15 @@ defmodule Fluss.Config do
   def set_connection_max_idle_time_ms(%__MODULE__{} = config, ms) when is_non_neg_integer(ms),
     do: %{config | connection_max_idle_time_ms: ms}
 
+  @doc """
+  Sets the retry delay in milliseconds after a failed filesystem token renewal.
+  Defaults to `30_000`. Until the first token is obtained, the delay is capped at `5_000`.
+  """
+  @spec set_filesystem_security_token_renewal_backoff_ms(t(), pos_integer()) :: t()
+  def set_filesystem_security_token_renewal_backoff_ms(%__MODULE__{} = config, ms)
+      when is_integer(ms) and ms > 0,
+      do: %{config | filesystem_security_token_renewal_backoff_ms: ms}
+
   @spec set_lookup_batch_timeout_ms(t(), non_neg_integer()) :: t()
   def set_lookup_batch_timeout_ms(%__MODULE__{} = config, ms) when is_non_neg_integer(ms),
     do: %{config | lookup_batch_timeout_ms: ms}
@@ -206,6 +219,11 @@ defmodule Fluss.Config do
   @spec set_scanner_io_tmp_dir(t(), String.t()) :: t()
   def set_scanner_io_tmp_dir(%__MODULE__{} = config, path) when is_binary(path),
     do: %{config | scanner_io_tmp_dir: path}
+
+  @spec set_scanner_log_check_crc(t(), boolean()) :: t()
+  def set_scanner_log_check_crc(%__MODULE__{} = config, enabled)
+      when is_boolean(enabled),
+      do: %{config | scanner_log_check_crc: enabled}
 
   @spec set_scanner_log_fetch_max_bytes(t(), non_neg_integer()) :: t()
   def set_scanner_log_fetch_max_bytes(%__MODULE__{} = config, max_bytes)

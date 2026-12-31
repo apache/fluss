@@ -36,6 +36,7 @@ public class FlussConfigUtils {
 
     public static final Map<String, ConfigOption<?>> TABLE_OPTIONS;
     public static final Map<String, ConfigOption<?>> CLIENT_OPTIONS;
+    public static final String SEQUENCE_GROUP_OPTION_PREFIX = "sequence-group.";
     public static final String TABLE_PREFIX = "table.";
     public static final String CLIENT_PREFIX = "client.";
     public static final String CLIENT_SECURITY_PREFIX = "client.security.";
@@ -47,6 +48,7 @@ public class FlussConfigUtils {
         CLIENT_OPTIONS = extractConfigOptions("client.");
         ALTERABLE_TABLE_OPTIONS =
                 Arrays.asList(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(),
                         ConfigOptions.TABLE_KAFKA_ENABLED.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(),
@@ -56,6 +58,7 @@ public class FlussConfigUtils {
                         ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_LOOKUP_MODE.key(),
                         ConfigOptions.TABLE_DATALAKE_DATABASE_NAME.key(),
                         ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key(),
+                        ConfigOptions.TABLE_DATALAKE_BRANCH.key(),
                         ConfigOptions.TABLE_DATALAKE_FRESHNESS.key(),
                         ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(),
                         ConfigOptions.TABLE_LOG_TTL.key(),
@@ -66,6 +69,23 @@ public class FlussConfigUtils {
                         ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE.key(),
                         ConfigOptions.TABLE_STATISTICS_COLUMNS.key(),
                         ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED.key());
+    }
+
+    /** Returns whether the option configures a sequence group. */
+    public static boolean isSequenceGroupOption(String key) {
+        return key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX);
+    }
+
+    /** Identifies unsupported field-based sequence group options for server-side rejection. */
+    public static boolean isLegacySequenceGroupOption(String key) {
+        return key.startsWith("fields.")
+                && (matchesLegacySequenceGroupSuffix(key, ".sequence-group")
+                        || matchesLegacySequenceGroupSuffix(
+                                key, ".sequence-group.remove-record-on-delete"));
+    }
+
+    private static boolean matchesLegacySequenceGroupSuffix(String key, String suffix) {
+        return key.length() > "fields.".length() + suffix.length() && key.endsWith(suffix);
     }
 
     public static boolean isTableStorageConfig(String key) {
@@ -131,6 +151,8 @@ public class FlussConfigUtils {
         validateServerConfigs(conf);
         validMinDuration(conf, ConfigOptions.COORDINATOR_CONTROL_REQUEST_RETRY_BACKOFF, 1);
         validMinDuration(conf, ConfigOptions.COORDINATOR_CONTROL_REQUEST_TIMEOUT, 1);
+        validMinValue(conf, ConfigOptions.COORDINATOR_BULKLOAD_MAX_TARGETS, 1);
+        validMinDuration(conf, ConfigOptions.COORDINATOR_BULKLOAD_RESULT_RETENTION, 1);
     }
 
     public static void validateTabletConfigs(Configuration conf) {
@@ -143,6 +165,7 @@ public class FlussConfigUtils {
                             "Configuration %s must be set.", ConfigOptions.TABLET_SERVER_ID.key()));
         }
         validMinValue(ConfigOptions.TABLET_SERVER_ID, serverId.get(), 0);
+        validMinValue(conf, ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM, 1);
     }
 
     public static void validateRemoteDataDirs(Configuration conf) {
@@ -179,7 +202,7 @@ public class FlussConfigUtils {
 
                 // Verify that each weight is non-negative and that the total weight is greater than
                 // 0.
-                int totalWeight = 0;
+                long totalWeight = 0;
                 for (int i = 0; i < weights.size(); i++) {
                     int weight = weights.get(i);
                     if (weight < 0) {

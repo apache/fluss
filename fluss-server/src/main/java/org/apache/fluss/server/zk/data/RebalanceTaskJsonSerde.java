@@ -41,10 +41,13 @@ public class RebalanceTaskJsonSerde
 
     public static final RebalanceTaskJsonSerde INSTANCE = new RebalanceTaskJsonSerde();
 
-    private static final String VERSION_KEY = "version";
-    private static final String REBALANCE_ID = "rebalance_id";
-    private static final String REBALANCE_STATUS = "rebalance_status";
-    private static final String CANCEL_REQUESTED = "cancel_requested";
+    static final String VERSION_KEY = "version";
+    static final String REBALANCE_ID = "rebalance_id";
+    static final String REBALANCE_STATUS = "rebalance_status";
+    static final String CANCEL_REQUESTED = "cancel_requested";
+    static final String STARTED_AT_MS = "started_at_ms";
+    static final String COMPLETED_AT_MS = "completed_at_ms";
+
     private static final String REBALANCE_PLAN = "rebalance_plan";
 
     private static final String TABLE_ID = "table_id";
@@ -58,15 +61,18 @@ public class RebalanceTaskJsonSerde
     private static final String ORIGIN_REPLICAS = "origin_replicas";
     private static final String NEW_REPLICAS = "new_replicas";
 
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
 
     @Override
     public void serialize(RebalanceTask rebalanceTask, JsonGenerator generator) throws IOException {
+        Set<TableBucket> canceledBuckets = rebalanceTask.getCanceledBuckets();
         generator.writeStartObject();
         generator.writeNumberField(VERSION_KEY, VERSION);
         generator.writeStringField(REBALANCE_ID, rebalanceTask.getRebalanceId());
         generator.writeNumberField(REBALANCE_STATUS, rebalanceTask.getRebalanceStatus().getCode());
         generator.writeBooleanField(CANCEL_REQUESTED, rebalanceTask.isCancelRequested());
+        generator.writeNumberField(STARTED_AT_MS, rebalanceTask.getStartedAtMs());
+        generator.writeNumberField(COMPLETED_AT_MS, rebalanceTask.getCompletedAtMs());
 
         generator.writeArrayFieldStart(REBALANCE_PLAN);
         // first to write none-partitioned tables.
@@ -79,7 +85,7 @@ public class RebalanceTaskJsonSerde
                 serializeRebalancePlanForBucket(
                         generator,
                         bucketPlan,
-                        rebalanceTask.getCanceledBuckets().contains(bucketPlan.getTableBucket()));
+                        canceledBuckets.contains(bucketPlan.getTableBucket()));
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -96,7 +102,7 @@ public class RebalanceTaskJsonSerde
                 serializeRebalancePlanForBucket(
                         generator,
                         bucketPlan,
-                        rebalanceTask.getCanceledBuckets().contains(bucketPlan.getTableBucket()));
+                        canceledBuckets.contains(bucketPlan.getTableBucket()));
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -116,6 +122,9 @@ public class RebalanceTaskJsonSerde
         boolean cancelRequested =
                 node.has(CANCEL_REQUESTED) && node.get(CANCEL_REQUESTED).asBoolean();
 
+        // Absent in a task written before version 3.
+        long startedAtMs = node.has(STARTED_AT_MS) ? node.get(STARTED_AT_MS).asLong() : -1L;
+        long completedAtMs = node.has(COMPLETED_AT_MS) ? node.get(COMPLETED_AT_MS).asLong() : -1L;
         Map<TableBucket, RebalancePlanForBucket> planForBuckets = new HashMap<>();
         Set<TableBucket> canceledBuckets = new HashSet<>();
         for (JsonNode tablePartitionPlanNode : rebalancePlanNode) {
@@ -158,7 +167,17 @@ public class RebalanceTaskJsonSerde
         }
 
         return new RebalanceTask(
-                rebalanceId, rebalanceStatus, planForBuckets, cancelRequested, canceledBuckets);
+                rebalanceId,
+                rebalanceStatus,
+                planForBuckets,
+                cancelRequested,
+                canceledBuckets,
+                startedAtMs,
+                completedAtMs);
+    }
+
+    static boolean supportsVersion(int version) {
+        return version == 1 || version == 2 || version == VERSION;
     }
 
     private void serializeRebalancePlanForBucket(

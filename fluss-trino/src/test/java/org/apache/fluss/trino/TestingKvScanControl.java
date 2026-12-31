@@ -77,14 +77,9 @@ final class TestingKvScanControl {
         waitUntil(
                 () -> {
                     for (ScannerContext context : contexts()) {
-                        if (context.tryAcquireForUse()) {
-                            try {
-                                if (context.getCallSeqId() >= sequence) {
-                                    return true;
-                                }
-                            } finally {
-                                context.releaseAfterUse();
-                            }
+                        // Holding the use fence here would make the server reject the request.
+                        if (context.getCallSeqId() >= sequence) {
+                            return true;
                         }
                     }
                     return false;

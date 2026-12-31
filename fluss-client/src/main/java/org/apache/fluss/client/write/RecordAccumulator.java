@@ -26,6 +26,8 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
@@ -60,6 +62,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -110,7 +113,7 @@ public final class RecordAccumulator {
     /** The arrow buffer allocator to allocate memory for arrow log write batch. */
     private final BufferAllocator bufferAllocator;
 
-    /** The chunked allocation manager factory, stored for explicit direct memory release. */
+    /** The chunked allocation manager factory, stored for explicit off-heap memory release. */
     private final ChunkedAllocationManager.ChunkedFactory chunkedFactory;
 
     /** Coordinates batch memory deallocation with resource destruction. */
@@ -121,6 +124,8 @@ public final class RecordAccumulator {
 
     /** The pool of lazily created arrow {@link ArrowWriter}s for arrow log write batch. */
     private final ArrowWriterPool arrowWriterPool;
+
+    private final VariantShreddingManager variantShreddingManager;
 
     private final ConcurrentMap<PhysicalTablePath, BucketAndWriteBatches> writeBatches =
             new CopyOnWriteMap<>();
@@ -222,6 +227,7 @@ public final class RecordAccumulator {
             ExponentialBackoff diskWriteBackoff,
             BucketAssignerFactory bucketAssignerFactory) {
         this.bucketAssignerFactory = checkNotNull(bucketAssignerFactory);
+        this.variantShreddingManager = new VariantShreddingManager(conf);
         this.closed = false;
         this.flushesInProgress = new AtomicInteger(0);
 
@@ -233,7 +239,9 @@ public final class RecordAccumulator {
                 Math.max(1, (int) conf.get(ConfigOptions.CLIENT_WRITER_BATCH_SIZE).getBytes());
 
         this.writerBufferPool = LazyMemorySegmentPool.createWriterBufferPool(conf);
-        this.chunkedFactory = new ChunkedAllocationManager.ChunkedFactory();
+        this.chunkedFactory =
+                new ChunkedAllocationManager.ChunkedFactory(
+                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
         this.bufferAllocator = createBufferAllocator(chunkedFactory);
         this.arrowWriterPool = new ArrowWriterPool(bufferAllocator);
         this.incomplete = new IncompleteBatches();
@@ -346,6 +354,19 @@ public final class RecordAccumulator {
         }
     }
 
+    boolean hasResolvedPartitionLayout(PhysicalTablePath path) {
+        BucketAndWriteBatches context = writeBatches.get(path);
+        return context != null && context.bucketCount != null;
+    }
+
+    /** Initializes a new partition context. The sender resolves existing tentative layouts. */
+    boolean ensureResolvedLayout(TableInfo tableInfo, PhysicalTablePath path, Cluster cluster) {
+        BucketAndWriteBatches context =
+                writeBatches.computeIfAbsent(
+                        path, k -> createBucketAndWriteBatches(tableInfo, path, cluster));
+        return context.bucketCount != null;
+    }
+
     private BucketAndWriteBatches createBucketAndWriteBatches(
             TableInfo tableInfo, PhysicalTablePath path, Cluster cluster) {
         int tempBucketCount =
@@ -394,6 +415,7 @@ public final class RecordAccumulator {
         Set<Integer> readyNodes = new HashSet<>();
         long nextReadyCheckDelayMs = Long.MAX_VALUE;
         Set<PhysicalTablePath> unknownLeaderTables = new HashSet<>();
+        Set<PhysicalTablePath> bucketLayoutCheckTables = new HashSet<>();
         // Go table by table so that we can get queue sizes for buckets in a table and calculate
         // cumulative frequency table (used in bucket assigner).
 
@@ -403,6 +425,7 @@ public final class RecordAccumulator {
                             bucketAndWriteBatches,
                             readyNodes,
                             unknownLeaderTables,
+                            bucketLayoutCheckTables,
                             cluster,
                             nextReadyCheckDelayMs);
         }
@@ -412,11 +435,13 @@ public final class RecordAccumulator {
         // Keep the normal polling cadence for idle writers and unresolved metadata.
         if (!readyNodes.isEmpty()
                 || !unknownLeaderTables.isEmpty()
+                || !bucketLayoutCheckTables.isEmpty()
                 || nextReadyCheckDelayMs == Long.MAX_VALUE) {
             nextReadyCheckDelayMs = Math.min(nextReadyCheckDelayMs, batchTimeoutMs);
         }
 
-        return new ReadyCheckResult(readyNodes, nextReadyCheckDelayMs, unknownLeaderTables);
+        return new ReadyCheckResult(
+                readyNodes, nextReadyCheckDelayMs, unknownLeaderTables, bucketLayoutCheckTables);
     }
 
     /**
@@ -584,7 +609,6 @@ public final class RecordAccumulator {
                         writeBatches.get(originalPath),
                         "Write target for %s must exist.",
                         originalPath);
-        long originalPartitionId;
         synchronized (writeTarget) {
             if (writeTarget.isHistoricalWriteTarget()) {
                 writeTarget.partitionId = historicalPartitionId;
@@ -592,24 +616,20 @@ public final class RecordAccumulator {
             }
             // New appends observe the historical route and are marked as historical. Existing
             // queued batches are converted below before the Sender can drain again.
-            originalPartitionId =
-                    writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
+            writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
         }
         // The caller has confirmed that no request to the original target remains in flight.
         // Convert every queued bucket under its deque lock so append and drain cannot observe a
         // batch between detaching its original idempotence state and marking it as historical.
-        for (Map.Entry<Integer, Deque<WriteBatch>> entry : writeTarget.batches.entrySet()) {
-            Deque<WriteBatch> deque = entry.getValue();
+        for (Deque<WriteBatch> deque : writeTarget.batches.values()) {
             synchronized (deque) {
                 for (WriteBatch batch : deque) {
                     if (idempotenceManager.idempotenceEnabled() && batch.hasBatchSequence()) {
+                        if (batch.hasUncertainDelivery()) {
+                            idempotenceManager.preventWriterIdRecovery();
+                        }
                         idempotenceManager.removeInFlightBatch(
-                                new ReadyWriteBatch(
-                                        new TableBucket(
-                                                batch.tableId(),
-                                                originalPartitionId,
-                                                entry.getKey()),
-                                        batch));
+                                new ReadyWriteBatch(batch.sequencedBucket(), batch));
                         batch.resetWriterState(NO_WRITER_ID, NO_BATCH_SEQUENCE);
                     }
                     batch.rerouteToHistoricalPartition();
@@ -641,6 +661,10 @@ public final class RecordAccumulator {
         synchronized (deque) {
             aborted = batch.trySetAborted();
             if (aborted) {
+                if (idempotenceManager.recoveryEnabled() && batch.hasBatchSequence()) {
+                    // The target can be aborted while its old request is still at the server.
+                    idempotenceManager.preventWriterIdRecovery();
+                }
                 batch.abortRecordAppends();
             }
             deque.remove(batch);
@@ -798,6 +822,7 @@ public final class RecordAccumulator {
             BucketAndWriteBatches bucketAndWriteBatches,
             Set<Integer> readyNodes,
             Set<PhysicalTablePath> unknownLeaderTables,
+            Set<PhysicalTablePath> bucketLayoutCheckTables,
             Cluster cluster,
             long nextReadyCheckDelayMs) {
         PhysicalTablePath targetPath = bucketAndWriteBatches.targetPath;
@@ -822,6 +847,8 @@ public final class RecordAccumulator {
             applyNewBucketCount(bucketAndWriteBatches, partitionId, actualBucketCount);
         }
 
+        // Looked up lazily, only for buckets without a known leader.
+        Integer currentBucketCount = null;
         Map<Integer, Deque<WriteBatch>> batches = bucketAndWriteBatches.batches;
         // Collect the queue sizes for available buckets to be used in adaptive bucket allocate.
         boolean exhausted = writerBufferPool.queued() > 0;
@@ -854,6 +881,18 @@ public final class RecordAccumulator {
 
             Integer leader = cluster.leaderFor(tableBucket);
             if (leader == null) {
+                if (currentBucketCount == null) {
+                    currentBucketCount =
+                            cluster.getBucketCount(TableOrPartition.of(tableId, partitionId))
+                                    .orElse(Integer.MAX_VALUE);
+                }
+                if (bucketId >= currentBucketCount) {
+                    // The bucket is missing from the cached layout, so its leader may never be
+                    // found, e.g. when the table was re-created with fewer buckets. The cache can
+                    // be stale, so the sender checks the layout with the coordinator first.
+                    bucketLayoutCheckTables.add(targetPath);
+                    continue;
+                }
                 // This is a bucket for which leader is not known, but messages are
                 // available to send. Note that entries are currently not removed from
                 // batches when deque is empty. Reported regardless of any pending throttle gate:
@@ -884,6 +923,122 @@ public final class RecordAccumulator {
         }
 
         return nextReadyCheckDelayMs;
+    }
+
+    /**
+     * Aborts the batches of the table or partition that were routed with a bucket count other than
+     * {@code bucketCount}, if some of its queued batches target a bucket beyond it. The table id
+     * and count must come from the coordinator, as a tablet server's cached layout can be stale.
+     *
+     * @return whether the queued batches targeted a bucket beyond {@code bucketCount}
+     */
+    boolean abortBatchesBeyondBucketCount(
+            PhysicalTablePath targetPath, long tableId, int bucketCount) {
+        BucketAndWriteBatches context = writeBatches.get(targetPath);
+        if (context == null) {
+            return false;
+        }
+        synchronized (context) {
+            if (!hasOutOfRangeBatches(context, bucketCount)) {
+                return false;
+            }
+        }
+        abortBatchesWithStaleBucketCount(context, tableId, bucketCount);
+        return true;
+    }
+
+    /**
+     * Aborts the queued batches that were routed with a bucket count other than the one in the
+     * latest metadata, and routes new records with the latest count. Only the affected table or
+     * partition is touched, so the writer keeps sending to the others.
+     *
+     * <p>Batches of a dropped and re-created table fail with the {@link TableNotExistException}
+     * that the drain path uses for that table's other batches, since retrying them with the same
+     * writer would still target the old table id.
+     */
+    private void abortBatchesWithStaleBucketCount(
+            BucketAndWriteBatches context, long currentTableId, int currentBucketCount) {
+        List<WriteBatch> aborted = new ArrayList<>();
+        int staleBucketCount;
+        synchronized (context) {
+            staleBucketCount = context.routingBucketCount();
+            for (Deque<WriteBatch> deque : context.batches.values()) {
+                synchronized (deque) {
+                    Iterator<WriteBatch> iterator = deque.iterator();
+                    while (iterator.hasNext()) {
+                        WriteBatch batch = iterator.next();
+                        if (batch.getBucketCount() != currentBucketCount && batch.trySetAborted()) {
+                            iterator.remove();
+                            // This also releases an Arrow batch's writer without building it.
+                            batch.abortRecordAppends();
+                            aborted.add(batch);
+                        }
+                    }
+                }
+            }
+            context.bucketCount = currentBucketCount;
+        }
+
+        InvalidBucketRoutingException routingFailure =
+                new InvalidBucketRoutingException(
+                        String.format(
+                                "The bucket count of %s changed from %d to %d, e.g. because the "
+                                        + "table was dropped and re-created. Buffered records "
+                                        + "routed with the old count were not sent. Retry the "
+                                        + "failed records with the same writer to use the "
+                                        + "current bucket count.",
+                                context.targetPath, staleBucketCount, currentBucketCount));
+        Map<Long, Exception> failures = new HashMap<>();
+        Map<Long, Integer> abortedPerTableId = new HashMap<>();
+        for (WriteBatch batch : aborted) {
+            abortedPerTableId.merge(batch.tableId(), 1, Integer::sum);
+            failures.computeIfAbsent(
+                    batch.tableId(),
+                    tableId ->
+                            tableId == currentTableId
+                                    ? routingFailure
+                                    : tableRecreatedException(
+                                            context.targetPath, tableId, currentTableId));
+        }
+        abortedPerTableId.forEach(
+                (tableId, count) ->
+                        LOG.warn(
+                                "{} Aborting {} batch(es).",
+                                failures.get(tableId).getMessage(),
+                                count));
+        // Callbacks may retry using the current count. Invoke them outside the context and deque
+        // locks, after detaching every stale batch across all bucket queues.
+        for (WriteBatch batch : aborted) {
+            Exception failure = failures.get(batch.tableId());
+            try {
+                if (idempotenceManager.idempotenceEnabled() && batch.hasBatchSequence()) {
+                    // A retried batch already has a sequence, so later batches of the bucket must
+                    // not wait for it.
+                    idempotenceManager.handleFailedBatch(
+                            new ReadyWriteBatch(
+                                    new TableBucket(
+                                            batch.tableId(), context.partitionId, batch.bucketId()),
+                                    batch),
+                            failure,
+                            true);
+                }
+                batch.completeAbort(failure);
+            } finally {
+                deallocate(batch);
+            }
+        }
+    }
+
+    private static TableNotExistException tableRecreatedException(
+            PhysicalTablePath physicalTablePath, long oldTableId, long newTableId) {
+        return new TableNotExistException(
+                String.format(
+                        "Table '%s' has been dropped and re-created with a new table ID (old: %d, new: %d). "
+                                + "Further writes to the old table instance cannot proceed. "
+                                + "Please recreate the writer with the new table metadata.",
+                        physicalTablePath, oldTableId, newTableId),
+                null,
+                true);
     }
 
     private void applyNewBucketCount(
@@ -1002,8 +1157,7 @@ public final class RecordAccumulator {
             BucketAndWriteBatches context)
             throws Exception {
         int bucketCount = context.routingBucketCount();
-        int bucketId =
-                context.bucketAssigner.assignBucket(record.getBucketKey(), cluster, bucketCount);
+        int bucketId = assignBucket(record, cluster, context, bucketCount);
         Deque<WriteBatch> deque =
                 context.batches.computeIfAbsent(bucketId, k -> new ArrayDeque<>());
         synchronized (deque) {
@@ -1012,13 +1166,40 @@ public final class RecordAccumulator {
                 return result;
             }
         }
-        if (context.bucketAssigner.abortIfBatchFull()) {
+        if (record.getBucketId() == null && context.bucketAssigner.abortIfBatchFull()) {
             context.bucketAssigner.onNewBatch(cluster, bucketCount, bucketId);
             bucketId =
                     context.bucketAssigner.assignBucket(
                             record.getBucketKey(), cluster, bucketCount);
         }
         return new RecordAppendResult(new BucketAssignment(bucketId, bucketCount));
+    }
+
+    private int assignBucket(
+            WriteRecord record, Cluster cluster, BucketAndWriteBatches context, int bucketCount) {
+        Integer bucketId = record.getBucketId();
+        if (bucketId == null) {
+            return context.bucketAssigner.assignBucket(record.getBucketKey(), cluster, bucketCount);
+        }
+
+        if (bucketId < 0 || bucketId >= bucketCount) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Bucket id %s is out of range for %s with %s buckets.",
+                            bucketId, context.targetPath, bucketCount));
+        }
+        if (record.getBucketKey() != null) {
+            int assignedBucket =
+                    context.bucketAssigner.assignBucket(
+                            record.getBucketKey(), cluster, bucketCount);
+            if (bucketId != assignedBucket) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Bucket id %s does not match bucket %s determined by the bucket key for %s.",
+                                bucketId, assignedBucket, context.targetPath));
+            }
+        }
+        return bucketId;
     }
 
     private RecordAppendResult appendWithAllocatedMemory(
@@ -1055,9 +1236,7 @@ public final class RecordAccumulator {
         int currentBucketCount = context.routingBucketCount();
         if (bucketCount != currentBucketCount) {
             bucketCount = currentBucketCount;
-            bucketId =
-                    context.bucketAssigner.assignBucket(
-                            writeRecord.getBucketKey(), cluster, bucketCount);
+            bucketId = assignBucket(writeRecord, cluster, context, bucketCount);
         }
         Deque<WriteBatch> deque =
                 context.batches.computeIfAbsent(bucketId, k -> new ArrayDeque<>());
@@ -1086,16 +1265,24 @@ public final class RecordAccumulator {
                             schemaId,
                             isHistoricalPartition);
 
-            if (!batch.tryAppend(writeRecord, callback)) {
-                batch.abortRecordAppends();
-                throw new FlussRuntimeException(
-                        String.format(
-                                "Newly created write batch rejected its first record for bucket %s of table %s; "
-                                        + "pre-allocated capacity (%d bytes) is smaller than the record (%d bytes).",
-                                bucketId,
-                                physicalTablePath,
-                                outputView.getPreAllocatedSize(),
-                                writeRecord.getEstimatedSizeInBytes()));
+            boolean appended = false;
+            try {
+                appended = batch.tryAppend(writeRecord, callback);
+                if (!appended) {
+                    throw new FlussRuntimeException(
+                            String.format(
+                                    "Newly created write batch rejected its first record for bucket %s of table %s; "
+                                            + "pre-allocated capacity (%d bytes) is smaller than the record (%d bytes).",
+                                    bucketId,
+                                    physicalTablePath,
+                                    outputView.getPreAllocatedSize(),
+                                    writeRecord.getEstimatedSizeInBytes()));
+                }
+            } finally {
+                // Until the first append succeeds, the batch is not tracked for cleanup.
+                if (!appended) {
+                    batch.abortRecordAppends();
+                }
             }
             deque.addLast(batch);
             incomplete.add(batch);
@@ -1130,16 +1317,27 @@ public final class RecordAccumulator {
                         writeRecord.getTargetColumns(),
                         writeRecord.getMergeMode(),
                         isHistoricalPartition,
+                        writeRecord.hasMutationType(),
                         clock.milliseconds());
 
             case ARROW_LOG:
+                VariantShreddingManager.TableState shreddingState =
+                        variantShreddingManager.forTable(tableInfo);
                 ArrowWriter arrowWriter =
-                        arrowWriterPool.getOrCreateWriter(
-                                tableInfo.getTableId(),
-                                schemaId,
-                                writeLimit,
-                                tableInfo.getRowType(),
-                                tableInfo.getTableConfig().getArrowCompressionInfo());
+                        shreddingState == null
+                                ? arrowWriterPool.getOrCreateWriter(
+                                        tableInfo.getTableId(),
+                                        schemaId,
+                                        writeLimit,
+                                        tableInfo.getRowType(),
+                                        tableInfo.getTableConfig().getArrowCompressionInfo())
+                                : arrowWriterPool.getOrCreateShreddedWriter(
+                                        tableInfo.getTableId(),
+                                        schemaId,
+                                        writeLimit,
+                                        tableInfo.getRowType(),
+                                        tableInfo.getTableConfig().getArrowCompressionInfo(),
+                                        shreddingState.schemaForNextBatch());
                 LogRecordBatchStatisticsCollector statisticsCollector = null;
                 if (tableInfo.isStatisticsEnabled()) {
                     statisticsCollector =
@@ -1156,7 +1354,8 @@ public final class RecordAccumulator {
                         outputView,
                         isHistoricalPartition,
                         clock.milliseconds(),
-                        statisticsCollector);
+                        statisticsCollector,
+                        shreddingState);
 
             case COMPACTED_LOG:
                 return new CompactedLogWriteBatch(
@@ -1243,12 +1442,14 @@ public final class RecordAccumulator {
             final WriteBatch batch;
             List<WriteBatch> staleBatches = null;
             long oldStaleTableId = -1L;
+            TableBucket staleSequenceBucket = null;
             synchronized (deque) {
                 WriteBatch first = deque.peekFirst();
                 if (first == null) {
                     continue;
                 }
 
+                TableBucket sequencedBucket = first.sequencedBucket();
                 if (tableBucket.getTableId() != first.tableId()) {
                     // Table has been dropped and re-created with a new table id. Drain ALL
                     // consecutive head batches that belong to the old table instance in one
@@ -1263,6 +1464,13 @@ public final class RecordAccumulator {
                         first = deque.peekFirst();
                     }
                     batch = null;
+                } else if (sequencedBucket != null
+                        && first.hasBatchSequence()
+                        && !sequencedBucket.equals(tableBucket)) {
+                    // A retry or replay for a re-created partition must not consume request space
+                    // or wait behind the new bucket's in-flight batches.
+                    staleSequenceBucket = sequencedBucket;
+                    batch = deque.pollFirst();
                 } else {
                     // TODO retry back off check.
 
@@ -1276,40 +1484,12 @@ public final class RecordAccumulator {
                         continue;
                     }
 
-                    batch = deque.pollFirst();
-                    long writerId =
-                            idempotenceManager.idempotenceEnabled()
-                                    ? idempotenceManager.writerId()
-                                    : NO_WRITER_ID;
-                    if (writerId != NO_WRITER_ID && !batch.hasBatchSequence()) {
-                        // If writer id of the bucket do not match the latest one of writer,
-                        // we update it and reset the batch sequence. This should be only done when
-                        // all
-                        // its in-flight batches have completed. This is guarantee in
-                        // `shouldSkipBucket`.
-                        idempotenceManager.maybeUpdateWriterId(tableBucket);
-
-                        // If the batch already has an assigned batch sequence, then we should not
-                        // change writer id and batch sequence, since this may introduce
-                        // duplicates. In particular, the previous attempt may actually have been
-                        // accepted, and if we change writer id and sequence here, this attempt
-                        // will also be accepted, causing a duplicate.
-                        //
-                        // Additionally, we update the next batch sequence bound for the table
-                        // bucket,
-                        // and also have the writerStateManager track the batch to ensure
-                        // that sequence ordering is maintained even if we receive out of order
-                        // responses.
-                        batch.setWriterState(
-                                writerId, idempotenceManager.nextSequence(tableBucket));
-                        idempotenceManager.incrementBatchSequence(tableBucket);
-                        LOG.debug(
-                                "Assigner writerId {} to batch with batch sequence {} being sent to table bucket {}",
-                                writerId,
-                                batch.batchSequence(),
-                                tableBucket);
-                        idempotenceManager.addInFlightBatch(batch, tableBucket);
+                    if (idempotenceManager.idempotenceEnabled()
+                            && !first.hasBatchSequence()
+                            && !idempotenceManager.tryAssignSequence(first, tableBucket)) {
+                        continue;
                     }
+                    batch = deque.pollFirst();
                 }
             }
 
@@ -1324,24 +1504,21 @@ public final class RecordAccumulator {
                         tableBucket.getTableId(),
                         staleBatches.size());
                 TableNotExistException reason =
-                        new TableNotExistException(
-                                String.format(
-                                        "Table '%s' has been dropped and re-created with a new table ID (old: %d, new: %d). "
-                                                + "Further writes to the old table instance cannot proceed. "
-                                                + "Please recreate the writer with the new table metadata.",
-                                        physicalTablePath,
-                                        oldStaleTableId,
-                                        tableBucket.getTableId()),
-                                null,
-                                true);
+                        tableRecreatedException(
+                                physicalTablePath, oldStaleTableId, tableBucket.getTableId());
                 for (WriteBatch staleBatch : staleBatches) {
                     abortBatch(reason, staleBatch);
                 }
                 continue;
             }
 
-            // the rest of the work by processing outside the lock close() is particularly expensive
             checkNotNull(batch, "batch should not be null");
+            if (staleSequenceBucket != null) {
+                failBatchSequencedForAnotherBucket(batch, staleSequenceBucket, tableBucket);
+                continue;
+            }
+
+            // Keep the potentially expensive close() outside the deque lock.
             batch.close();
             int currentBatchSize = batch.estimatedSizeInBytes();
             size += currentBatchSize;
@@ -1354,13 +1531,40 @@ public final class RecordAccumulator {
         return ready;
     }
 
+    /**
+     * Sending the old bucket's sequence would leave the new bucket's counter unchanged. The server
+     * could then acknowledge the next distinct write as a duplicate without appending it.
+     */
+    private void failBatchSequencedForAnotherBucket(
+            WriteBatch batch, TableBucket sequencedBucket, TableBucket targetBucket) {
+        PartitionNotExistException exception =
+                new PartitionNotExistException(
+                        String.format(
+                                "Cannot send the batch for %s to %s because its writer ID %d and "
+                                        + "sequence %d were assigned for %s, which is no longer "
+                                        + "the write target. The partition may have been "
+                                        + "re-created with a new ID.",
+                                batch.writeTargetPath(),
+                                targetBucket,
+                                batch.writerId(),
+                                batch.batchSequence(),
+                                sequencedBucket));
+        LOG.warn(exception.getMessage());
+        // Only the old bucket owns this sequence. No RPC was sent to the new bucket.
+        idempotenceManager.removeInFlightBatch(new ReadyWriteBatch(sequencedBucket, batch));
+        if (batch.completeExceptionally(exception)) {
+            deallocate(batch);
+        }
+    }
+
     private boolean shouldSkipBucket(WriteBatch first, TableBucket tableBucket) {
         // Skip this bucket while any write-throttling gate still blocks it.
         if (throttle.isGated(tableBucket)) {
             return true;
         }
         if (idempotenceManager.idempotenceEnabled()) {
-            if (!idempotenceManager.isWriterIdValid()) {
+            if (!idempotenceManager.isWriterIdValid()
+                    || idempotenceManager.isRecoveringWriterId()) {
                 // we cannot send the batch until we have refreshed writer id.
                 return true;
             }
@@ -1617,14 +1821,18 @@ public final class RecordAccumulator {
         public final Set<Integer> readyNodes;
         public final long nextReadyCheckDelayMs;
         public final Set<PhysicalTablePath> unknownLeaderTables;
+        /** Tables or partitions with queued batches for buckets missing from the cached layout. */
+        public final Set<PhysicalTablePath> bucketLayoutCheckTables;
 
         public ReadyCheckResult(
                 Set<Integer> readyNodes,
                 long nextReadyCheckDelayMs,
-                Set<PhysicalTablePath> unknownLeaderTables) {
+                Set<PhysicalTablePath> unknownLeaderTables,
+                Set<PhysicalTablePath> bucketLayoutCheckTables) {
             this.readyNodes = readyNodes;
             this.nextReadyCheckDelayMs = nextReadyCheckDelayMs;
             this.unknownLeaderTables = unknownLeaderTables;
+            this.bucketLayoutCheckTables = bucketLayoutCheckTables;
         }
     }
 
@@ -1666,6 +1874,7 @@ public final class RecordAccumulator {
             chunkedFactory.close();
         }
         throttle.clearBackoffs();
+        variantShreddingManager.clear();
     }
 
     /** Per table bucket and write batches. */
@@ -1719,18 +1928,12 @@ public final class RecordAccumulator {
          * Atomically switches the target path and partition ID to the historical partition.
          *
          * <p>This method must be called while the current target is still the original partition.
-         * The returned original partition ID is used to detach queued batches from their original
-         * idempotence state before rerouting them.
          */
-        private synchronized long switchToHistoricalTarget(
+        private synchronized void switchToHistoricalTarget(
                 PhysicalTablePath historicalPath, long historicalPartitionId) {
-            long originalPartitionId =
-                    checkNotNull(
-                            partitionId,
-                            "Original partition ID must be resolved before rerouting.");
+            checkNotNull(partitionId, "Original partition ID must be resolved before rerouting.");
             targetPath = historicalPath;
             partitionId = historicalPartitionId;
-            return originalPartitionId;
         }
     }
 }

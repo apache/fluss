@@ -1,0 +1,162 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.server.index;
+
+import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.exception.RecordTooLargeException;
+import org.apache.fluss.memory.MemorySegment;
+
+import javax.annotation.concurrent.GuardedBy;
+import javax.annotation.concurrent.ThreadSafe;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
+
+/** Node-wide page budget shared by builders, queued batches and in-flight requests. */
+@Internal
+@ThreadSafe
+final class IndexBufferBudget {
+    static final int PAGE_SIZE = 4096;
+
+    private final long maxBufferBytes;
+    private final Object lock = new Object();
+
+    @GuardedBy("lock")
+    private long reservedBytes;
+
+    @GuardedBy("lock")
+    private boolean waitingForCapacity;
+
+    private volatile Runnable capacityListener = () -> {};
+
+    IndexBufferBudget(long maxBufferBytes) {
+        this.maxBufferBytes = maxBufferBytes;
+    }
+
+    void setCapacityListener(Runnable listener) {
+        capacityListener = checkNotNull(listener, "listener");
+    }
+
+    long capacityBytes() {
+        return maxBufferBytes;
+    }
+
+    long reservedBytes() {
+        synchronized (lock) {
+            return reservedBytes;
+        }
+    }
+
+    boolean requestCapacityWakeupIfInsufficient(long requiredFreeBytes) {
+        checkArgument(requiredFreeBytes > 0, "Required bytes must be positive");
+        synchronized (lock) {
+            if (reservedBytes <= maxBufferBytes - requiredFreeBytes) {
+                return false;
+            }
+            waitingForCapacity = true;
+            return true;
+        }
+    }
+
+    Reservation newReservation() {
+        return new Reservation();
+    }
+
+    void release(long bytes) {
+        if (bytes == 0) {
+            return;
+        }
+        synchronized (lock) {
+            checkState(reservedBytes >= bytes, "Reserved bytes underflow");
+            reservedBytes -= bytes;
+            if (!waitingForCapacity) {
+                return;
+            }
+            waitingForCapacity = false;
+        }
+        capacityListener.run();
+    }
+
+    /** Owned by a single builder until publication or close. */
+    final class Reservation implements AutoCloseable {
+        private long windowBytes;
+        private boolean closed;
+
+        long retainedBytes() {
+            return windowBytes;
+        }
+
+        MemorySegment allocatePage(int pageSize) {
+            checkState(!closed, "Closed reservation");
+            checkArgument(pageSize > 0, "Page size must be positive");
+            if (windowBytes > maxBufferBytes - pageSize) {
+                throw new RecordTooLargeException(
+                        "Index window exceeds budget of " + maxBufferBytes + " bytes");
+            }
+            synchronized (lock) {
+                if (reservedBytes > maxBufferBytes - pageSize) {
+                    throw new BufferFullException(windowBytes + pageSize);
+                }
+                reservedBytes += pageSize;
+            }
+            try {
+                MemorySegment page = MemorySegment.allocateHeapMemory(pageSize);
+                windowBytes += pageSize;
+                return page;
+            } catch (RuntimeException | Error failure) {
+                release(pageSize);
+                throw failure;
+            }
+        }
+
+        void checkTransfer(IndexBufferBudget owner, long retainedBytes) {
+            checkState(
+                    !closed && owner == IndexBufferBudget.this && windowBytes == retainedBytes,
+                    "Reservation does not own the window pages");
+        }
+
+        void markTransferred() {
+            closed = true;
+        }
+
+        /** Releases only pages not already transferred to the queue. */
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                release(windowBytes);
+            }
+        }
+    }
+
+    static final class BufferFullException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final long requiredFreeBytes;
+
+        private BufferFullException(long requiredFreeBytes) {
+            this.requiredFreeBytes = requiredFreeBytes;
+        }
+
+        /** Capacity contention is normal flow control. */
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+}

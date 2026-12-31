@@ -20,12 +20,16 @@ package org.apache.fluss.client.metadata;
 import org.apache.fluss.client.utils.MetadataUtils;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.StaleMetadataException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
@@ -33,11 +37,14 @@ import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
+import org.apache.fluss.rpc.messages.PbBucketMetadata;
+import org.apache.fluss.rpc.messages.PbIndexMetadata;
 import org.apache.fluss.rpc.messages.PbPartitionMetadata;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -47,6 +54,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
@@ -427,6 +435,110 @@ public class MetadataUpdaterTest {
         assertThatThrownBy(() -> cluster.getBucketCountOrFallback(stale, null))
                 .isInstanceOf(org.apache.fluss.exception.InvalidBucketRoutingException.class);
         assertThat(cluster.getBucketCountEpoch(1)).hasValue(1);
+    }
+
+    @Test
+    void testUpdateMetadataPropagatesTableNotExist() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
+        TableNotExistException missing = new TableNotExistException("Table db.table was dropped");
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, key) -> {
+                            if (node.id() >= 0) {
+                                return FutureUtils.completedExceptionally(missing);
+                            }
+                            return CompletableFuture.completedFuture(routingResponse(3, 1, true));
+                        });
+        MetadataUpdater updater = new MetadataUpdater(conf, client);
+        TablePath path = TablePath.of("db", "table");
+        assertThatThrownBy(() -> updater.updateMetadata(Collections.singleton(path), null, null))
+                .isSameAs(missing);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testNewTabletServerClientForLeader(boolean partitioned) {
+        TablePath tablePath = TablePath.of("db", "table");
+        TableBucket tableBucket = new TableBucket(1, partitioned ? 2L : null, 0);
+        AtomicReference<Integer> leader = new AtomicReference<>();
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, key) ->
+                                CompletableFuture.completedFuture(
+                                        leaderResponse(partitioned, leader.get())));
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
+        MetadataUpdater updater = new MetadataUpdater(conf, client);
+
+        // no leader is known
+        assertThatThrownBy(() -> updater.newTabletServerClientForLeader(tablePath, tableBucket))
+                .isInstanceOf(LeaderNotAvailableException.class)
+                .hasMessageContaining("Leader not found");
+
+        // the leader is not one of the tablet servers, so it is looked up again next time
+        leader.set(5);
+        assertThatThrownBy(() -> updater.newTabletServerClientForLeader(tablePath, tableBucket))
+                .isInstanceOf(LeaderNotAvailableException.class)
+                .hasMessageContaining("is not in the metadata");
+        assertThat(updater.getCluster().leaderFor(tableBucket)).isNull();
+
+        leader.set(TS_NODE.id());
+        assertThat(updater.newTabletServerClientForLeader(tablePath, tableBucket)).isNotNull();
+        assertThat(updater.getCluster().leaderFor(tableBucket)).isEqualTo(TS_NODE.id());
+    }
+
+    private static MetadataResponse leaderResponse(boolean partitioned, Integer leader) {
+        MetadataResponse response =
+                partitioned ? routingPartitionResponse(1, 0, true) : routingResponse(1, 0, true);
+        PbBucketMetadata bucket =
+                partitioned
+                        ? response.addPartitionMetadata()
+                                .setTableId(1)
+                                .setPartitionId(2)
+                                .setPartitionName("p")
+                                .setBucketCount(1)
+                                .addBucketMetadata()
+                                .setBucketId(0)
+                        : response.getTableMetadatasList().get(0).getBucketMetadatasList().get(0);
+        if (leader != null) {
+            bucket.setLeaderId(leader);
+        }
+        return response;
+    }
+
+    @Test
+    void testMissingIndexRegistrationIsRetriable() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.BOOTSTRAP_SERVERS, Collections.singletonList("localhost:8080"));
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, key) -> {
+                            if (node.id() >= 0) {
+                                throw new LeaderNotAvailableException("Stale index registration");
+                            }
+                            return CompletableFuture.completedFuture(routingResponse(3, 1, true));
+                        });
+        MetadataUpdater updater = new MetadataUpdater(conf, client);
+        assertThatThrownBy(
+                        () -> updater.resolveIndexMetadata(TablePath.of("db", "table"), 1, "idx"))
+                .isInstanceOf(StaleMetadataException.class);
+    }
+
+    @Test
+    void testRejectOlderIndexGeneration() throws Exception {
+        MetadataResponse response = routingResponse(1, 1, true);
+        PbTableMetadata table = response.getTableMetadataAt(0);
+        table.setTableId(4);
+        PbIndexMetadata index =
+                table.addIndexMetadata().setIndexTableId(6).setIndexName("idx").setBucketCount(1);
+        Cluster current = updateRouting(response, null, false);
+        index.setIndexTableId(5);
+        assertThatThrownBy(() -> updateRouting(response, current, true))
+                .hasRootCauseInstanceOf(StaleMetadataException.class);
+        assertThat(current.getIndexMetadata(4, "idx"))
+                .map(IndexMetadata::getIndexTableId)
+                .hasValue(6L);
     }
 
     private static MetadataResponse routingResponse(int count, long epoch, boolean explicit) {

@@ -30,11 +30,14 @@ import org.apache.fluss.client.table.scanner.log.TypedScanRecords;
 import org.apache.fluss.client.table.writer.TypedAppendWriter;
 import org.apache.fluss.client.table.writer.TypedUpsertWriter;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
@@ -57,9 +60,113 @@ import java.util.Objects;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** End-to-end tests for writing and scanning POJOs via client API. */
 public class FlussTypedClientITCase extends ClientToServerITCaseBase {
+
+    private final TestTableNames tableNames = new TestTableNames();
+
+    /** POJO contribution for aggregation retraction. */
+    public static class ContributionPojo {
+        public Integer id;
+        public Long total;
+
+        public ContributionPojo() {}
+
+        public ContributionPojo(Integer id, Long total) {
+            this.id = id;
+            this.total = total;
+        }
+    }
+
+    @Test
+    void testTypedDeleteRetainsSequence() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_sequence_delete");
+        Schema.Builder builder = Schema.newBuilder().fromSchema(allTypesPkSchema());
+        Schema schema =
+                builder.sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("big")
+                                        .columns("intv")
+                                        .build())
+                        .build();
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<AllTypesPojo> writer =
+                    table.newUpsert().createTypedWriter(AllTypesPojo.class);
+            AllTypesPojo record = newAllTypesPojo(1);
+            writer.upsert(record).get();
+            record.big++;
+            writer.delete(record).get();
+            InternalRow result = lookupRow(table.newLookup().createLookuper(), row(1));
+            assertThat(result.getLong(schema.getRowType().getFieldIndex("big")))
+                    .isEqualTo(record.big);
+            assertThat(result.isNullAt(schema.getRowType().getFieldIndex("intv"))).isTrue();
+        }
+    }
+
+    @Test
+    void testTypedDeleteSkipsProtectedChar() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_char_delete");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("region", DataTypes.STRING())
+                        .column("payload", DataTypes.CHAR(1))
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("region")
+                                        .columns("payload")
+                                        .build())
+                        .build();
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<PartitionedPojo> writer =
+                    table.newUpsert().createTypedWriter(PartitionedPojo.class);
+            writer.upsert(new PartitionedPojo(1, "a", "x")).get();
+            PartitionedPojo record = new PartitionedPojo(1, "b", "");
+            assertThatThrownBy(() -> writer.upsert(record))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Field payload expects exactly one character");
+            writer.delete(record).get();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).isNullAt(2)).isTrue();
+        }
+    }
+
+    @Test
+    void testTypedWriterRetractsPojoContribution() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_retract");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.BIGINT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .build(),
+                true);
+
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<ContributionPojo> writer =
+                    table.newUpsert().createTypedWriter(ContributionPojo.class);
+            writer.upsert(new ContributionPojo(1, 10L)).get();
+            writer.retract(new ContributionPojo(1, 3L)).get();
+            assertThat(
+                            table.newLookup()
+                                    .createLookuper()
+                                    .lookup(GenericRow.of(1))
+                                    .get()
+                                    .getSingletonRow()
+                                    .getLong(1))
+                    .isEqualTo(7L);
+        }
+    }
 
     /** Test POJO containing all supported field types used by converters. */
     public static class AllTypesPojo {
@@ -288,7 +395,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
     @Test
     void testTypedAppendWriteAndScan() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "all_types_log");
+        TablePath path = tableNames.tablePath("pojo_db", "all_types_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(allTypesLogSchema()).distributedBy(2).build();
         createTable(path, td, true);
@@ -328,7 +435,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
     void testTypedUpsertWriteAndScan() throws Exception {
         // Build all-types PK table schema (PK on 'a')
         Schema schema = allTypesPkSchema();
-        TablePath path = TablePath.of("pojo_db", "all_types_pk");
+        TablePath path = tableNames.tablePath("pojo_db", "all_types_pk");
         TableDescriptor td = TableDescriptor.builder().schema(schema).distributedBy(2, "a").build();
         createTable(path, td, true);
 
@@ -392,7 +499,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
     @Test
     void testTypedDeleteOnPartitionedTable() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "partitioned_delete");
+        TablePath path = tableNames.tablePath("pojo_db", "partitioned_delete");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -438,7 +545,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
     @Test
     void testTypedLookups() throws Exception {
         Schema schema = allTypesPkSchema();
-        TablePath path = TablePath.of("pojo_db", "lookup_pk");
+        TablePath path = tableNames.tablePath("pojo_db", "lookup_pk");
         TableDescriptor td = TableDescriptor.builder().schema(schema).distributedBy(2, "a").build();
         createTable(path, td, true);
 
@@ -470,7 +577,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
     @Test
     void testInternalRowLookup() throws Exception {
         Schema schema = allTypesPkSchema();
-        TablePath path = TablePath.of("pojo_db", "lookup_internalrow");
+        TablePath path = tableNames.tablePath("pojo_db", "lookup_internalrow");
         TableDescriptor td = TableDescriptor.builder().schema(schema).distributedBy(2, "a").build();
         createTable(path, td, true);
 
@@ -501,7 +608,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
     @Test
     void testTypedProjections() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "proj_log");
+        TablePath path = tableNames.tablePath("pojo_db", "proj_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(allTypesLogSchema()).distributedBy(1).build();
         createTable(path, td, true);
@@ -695,7 +802,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
     @Test
     void testComplexTypesAppendWriteAndScan() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "complex_types_log");
+        TablePath path = tableNames.tablePath("pojo_db", "complex_types_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(complexTypesLogSchema()).distributedBy(1).build();
         createTable(path, td, true);
@@ -748,7 +855,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
 
     @Test
     void testComplexTypesUpsertAndLookup() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "complex_types_pk");
+        TablePath path = tableNames.tablePath("pojo_db", "complex_types_pk");
         TableDescriptor td =
                 TableDescriptor.builder()
                         .schema(complexTypesPkSchema())
@@ -851,7 +958,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
                         .column("nullableIntList", DataTypes.ARRAY(DataTypes.INT()))
                         .build();
 
-        TablePath path = TablePath.of("pojo_db", "list_fields_log");
+        TablePath path = tableNames.tablePath("pojo_db", "list_fields_log");
         TableDescriptor td = TableDescriptor.builder().schema(schema).distributedBy(1).build();
         createTable(path, td, true);
 
@@ -1124,7 +1231,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
      */
     @Test
     void testNestedRowAppendAndScan() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "nested_row_log");
+        TablePath path = tableNames.tablePath("pojo_db", "nested_row_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(nestedRowLogSchema()).distributedBy(1).build();
         createTable(path, td, true);
@@ -1184,7 +1291,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
      */
     @Test
     void testNestedRowUpsertAndLookup() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "nested_row_pk");
+        TablePath path = tableNames.tablePath("pojo_db", "nested_row_pk");
         TableDescriptor td =
                 TableDescriptor.builder()
                         .schema(nestedRowPkSchema())
@@ -1233,7 +1340,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
      */
     @Test
     void testArrayOfRowAppendAndScan() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "array_of_row_log");
+        TablePath path = tableNames.tablePath("pojo_db", "array_of_row_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(arrayOfRowLogSchema()).distributedBy(1).build();
         createTable(path, td, true);
@@ -1284,7 +1391,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
      */
     @Test
     void testMapOfRowAppendAndScan() throws Exception {
-        TablePath path = TablePath.of("pojo_db", "map_of_row_log");
+        TablePath path = tableNames.tablePath("pojo_db", "map_of_row_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(mapOfRowLogSchema()).distributedBy(1).build();
         createTable(path, td, true);
@@ -1329,7 +1436,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
     @Test
     void testListOfRowAppendAndScan() throws Exception {
         // Reuses the same ARRAY<ROW> schema; only the POJO field type differs (List vs array)
-        TablePath path = TablePath.of("pojo_db", "list_of_row_log");
+        TablePath path = tableNames.tablePath("pojo_db", "list_of_row_log");
         TableDescriptor td =
                 TableDescriptor.builder().schema(arrayOfRowLogSchema()).distributedBy(1).build();
         createTable(path, td, true);
@@ -1369,7 +1476,7 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
     void testTypedPartialUpdates() throws Exception {
         // Use full PK schema and update a subset of fields
         Schema schema = allTypesPkSchema();
-        TablePath path = TablePath.of("pojo_db", "pk_partial");
+        TablePath path = tableNames.tablePath("pojo_db", "pk_partial");
         TableDescriptor td = TableDescriptor.builder().schema(schema).distributedBy(1, "a").build();
         createTable(path, td, true);
 

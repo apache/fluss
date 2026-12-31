@@ -25,6 +25,8 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.Password;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.IllegalConfigurationException;
+import org.apache.fluss.security.auth.ssl.MutualTlsAuthenticationPlugin;
+import org.apache.fluss.security.auth.ssl.SslPrincipalMapper;
 
 import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;
@@ -34,16 +36,19 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.Security;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The parsed and validated TLS configuration for one side (server or client) of an RPC connection.
@@ -59,16 +64,21 @@ import java.util.stream.Collectors;
  * factory methods so misconfiguration fails fast with a clear message, instead of surfacing later
  * as an engine-level error on every connection.
  *
+ * <p>The certificate and its private key come either from a keystore or from two PEM files ({@code
+ * certificate.path} and {@code key.path}). The trusted certificates come either from a truststore
+ * or from a PEM file ({@code ca.path}). Setting both the PEM option and the keystore or truststore
+ * option for the same material fails.
+ *
  * <p>The per-listener client-certificate requirement <b>is</b> held here: a listener whose {@code
  * security.protocol.map} entry is {@code mTLS} (matched by an exact listener name) must also be
  * listed in {@code security.ssl.enabled.listeners}, since certificate authentication has no
  * transport to run on otherwise. That relationship is validated even when no listener enables TLS,
  * so {@link #fromServerConfig} can reject a configuration it would otherwise report as having no
- * TLS at all. Such a listener requires a client certificate, which the server can only validate
- * against an explicitly configured truststore — so such a listener without {@code
- * security.ssl.truststore.path} is rejected here rather than silently falling back to the JVM
- * default truststore. The server pipeline reads the requirement per listener via {@link
- * #requiresClientAuth(String)} instead of re-deriving it from the raw configuration.
+ * TLS at all. Such a listener requires a client certificate. The server checks it only against
+ * trusted certificates configured for Fluss, never the JVM default truststore, so such a listener
+ * needs {@code security.ssl.truststore.path} or {@code security.ssl.ca.path}. The server pipeline
+ * reads the requirement per listener via {@link #requiresClientAuth(String)} instead of re-deriving
+ * it from the raw configuration.
  */
 @Internal
 public final class SslConfig {
@@ -78,7 +88,8 @@ public final class SslConfig {
      * Matched case-insensitively, as {@code AuthenticationFactory} matches authentication protocol
      * names.
      */
-    private static final String MUTUAL_TLS_AUTH_PROTOCOL = "mTLS";
+    private static final String MUTUAL_TLS_AUTH_PROTOCOL =
+            MutualTlsAuthenticationPlugin.AUTH_PROTOCOL;
 
     /** The endpoint identification algorithms the JDK implements for TLS. */
     private static final List<String> ENDPOINT_IDENTIFICATION_ALGORITHMS =
@@ -105,10 +116,17 @@ public final class SslConfig {
     @Nullable private final String truststorePassword;
     private final String truststoreType;
 
+    @Nullable private final String certificatePath;
+    @Nullable private final String keyPath;
+    @Nullable private final String caPath;
+
     /**
      * Client-only: the endpoint identification algorithm (empty disables hostname verification).
      */
     private final String endpointIdentificationAlgorithm;
+
+    /** How often to check the store files for changes. {@link Duration#ZERO} disables it. */
+    private final Duration reloadInterval;
 
     private SslConfig(
             List<String> enabledListeners,
@@ -122,7 +140,11 @@ public final class SslConfig {
             @Nullable String truststorePath,
             @Nullable String truststorePassword,
             String truststoreType,
-            String endpointIdentificationAlgorithm) {
+            @Nullable String certificatePath,
+            @Nullable String keyPath,
+            @Nullable String caPath,
+            String endpointIdentificationAlgorithm,
+            Duration reloadInterval) {
         this.enabledListeners = enabledListeners;
         this.clientAuthListeners = clientAuthListeners;
         this.enabledProtocols = enabledProtocols;
@@ -134,7 +156,11 @@ public final class SslConfig {
         this.truststorePath = truststorePath;
         this.truststorePassword = truststorePassword;
         this.truststoreType = truststoreType;
+        this.certificatePath = certificatePath;
+        this.keyPath = keyPath;
+        this.caPath = caPath;
         this.endpointIdentificationAlgorithm = endpointIdentificationAlgorithm;
+        this.reloadInterval = reloadInterval;
     }
 
     /**
@@ -174,25 +200,59 @@ public final class SslConfig {
                     MUTUAL_TLS_AUTH_PROTOCOL);
         }
 
+        // Validate the rules at startup. Otherwise the server would start with invalid rules and
+        // then reject every mTLS connection.
+        try {
+            SslPrincipalMapper.fromRules(
+                    conf.get(ConfigOptions.SERVER_SSL_PRINCIPAL_MAPPING_RULES));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalConfigurationException(
+                    String.format(
+                            "Invalid '%s': %s",
+                            ConfigOptions.SERVER_SSL_PRINCIPAL_MAPPING_RULES.key(), e.getMessage()),
+                    e);
+        }
+
         if (enabledListeners.isEmpty()) {
             return Optional.empty();
         }
 
+        validatePemOptions(
+                conf,
+                ConfigOptions.SERVER_SSL_CERTIFICATE_PATH,
+                ConfigOptions.SERVER_SSL_KEY_PATH,
+                ConfigOptions.SERVER_SSL_CA_PATH,
+                ConfigOptions.SERVER_SSL_KEY_PASSWORD,
+                Arrays.asList(
+                        ConfigOptions.SERVER_SSL_KEYSTORE_PATH,
+                        ConfigOptions.SERVER_SSL_KEYSTORE_PASSWORD,
+                        ConfigOptions.SERVER_SSL_KEYSTORE_TYPE),
+                Arrays.asList(
+                        ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH,
+                        ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD,
+                        ConfigOptions.SERVER_SSL_TRUSTSTORE_TYPE));
+
         String keystorePath = conf.getString(ConfigOptions.SERVER_SSL_KEYSTORE_PATH);
-        if (keystorePath == null) {
+        String certificatePath = conf.getString(ConfigOptions.SERVER_SSL_CERTIFICATE_PATH);
+        if (keystorePath == null && certificatePath == null) {
             throw new IllegalConfigurationException(
-                    "'%s' must be configured when any listener enables TLS via '%s'.",
+                    "'%s', or '%s' and '%s', must be configured when any listener enables TLS via '%s'.",
                     ConfigOptions.SERVER_SSL_KEYSTORE_PATH.key(),
+                    ConfigOptions.SERVER_SSL_CERTIFICATE_PATH.key(),
+                    ConfigOptions.SERVER_SSL_KEY_PATH.key(),
                     ConfigOptions.SERVER_SSL_ENABLED_LISTENERS.key());
         }
 
         String truststorePath = conf.getString(ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH);
-        if (!clientAuthListeners.isEmpty() && truststorePath == null) {
+        String caPath = conf.getString(ConfigOptions.SERVER_SSL_CA_PATH);
+        if (!clientAuthListeners.isEmpty() && truststorePath == null && caPath == null) {
             throw new IllegalConfigurationException(
-                    "'%s' must be configured to validate client certificates for the %s listener(s) %s. "
-                            + "Without it the server would validate client certificates against the JVM "
-                            + "default truststore, accepting any certificate issued by a public CA.",
+                    "'%s' or '%s' must be configured to validate client certificates for the %s "
+                            + "listener(s) %s. Without it the server would validate client "
+                            + "certificates against the JVM default truststore, accepting any "
+                            + "certificate issued by a public CA.",
                     ConfigOptions.SERVER_SSL_TRUSTSTORE_PATH.key(),
+                    ConfigOptions.SERVER_SSL_CA_PATH.key(),
                     MUTUAL_TLS_AUTH_PROTOCOL,
                     clientAuthListeners);
         }
@@ -224,7 +284,11 @@ public final class SslConfig {
                         truststorePath,
                         password(conf.get(ConfigOptions.SERVER_SSL_TRUSTSTORE_PASSWORD)),
                         truststoreType,
-                        ""));
+                        certificatePath,
+                        conf.getString(ConfigOptions.SERVER_SSL_KEY_PATH),
+                        caPath,
+                        "",
+                        reloadInterval(conf, ConfigOptions.SERVER_SSL_RELOAD_INTERVAL)));
     }
 
     /**
@@ -245,18 +309,36 @@ public final class SslConfig {
                     MUTUAL_TLS_AUTH_PROTOCOL,
                     ConfigOptions.CLIENT_SSL_ENABLED.key());
         }
-        if (mutualTls && conf.getString(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH) == null) {
+        if (mutualTls
+                && conf.getString(ConfigOptions.CLIENT_SSL_KEYSTORE_PATH) == null
+                && conf.getString(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH) == null) {
             throw new IllegalConfigurationException(
-                    "'%s' is '%s', but '%s' is not configured, so the client has no certificate "
-                            + "to present to the server.",
+                    "'%s' is '%s', but neither '%s' nor '%s' is configured, so the client has no "
+                            + "certificate to present to the server.",
                     ConfigOptions.CLIENT_SECURITY_PROTOCOL.key(),
                     MUTUAL_TLS_AUTH_PROTOCOL,
-                    ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key());
+                    ConfigOptions.CLIENT_SSL_KEYSTORE_PATH.key(),
+                    ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH.key());
         }
 
         if (!conf.get(ConfigOptions.CLIENT_SSL_ENABLED)) {
             return Optional.empty();
         }
+
+        validatePemOptions(
+                conf,
+                ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH,
+                ConfigOptions.CLIENT_SSL_KEY_PATH,
+                ConfigOptions.CLIENT_SSL_CA_PATH,
+                ConfigOptions.CLIENT_SSL_KEY_PASSWORD,
+                Arrays.asList(
+                        ConfigOptions.CLIENT_SSL_KEYSTORE_PATH,
+                        ConfigOptions.CLIENT_SSL_KEYSTORE_PASSWORD,
+                        ConfigOptions.CLIENT_SSL_KEYSTORE_TYPE),
+                Arrays.asList(
+                        ConfigOptions.CLIENT_SSL_TRUSTSTORE_PATH,
+                        ConfigOptions.CLIENT_SSL_TRUSTSTORE_PASSWORD,
+                        ConfigOptions.CLIENT_SSL_TRUSTSTORE_TYPE));
 
         List<String> enabledProtocols =
                 effectiveProtocols(conf, ConfigOptions.CLIENT_SSL_ENABLED_PROTOCOLS);
@@ -291,7 +373,11 @@ public final class SslConfig {
                         truststorePath,
                         conf.getString(ConfigOptions.CLIENT_SSL_TRUSTSTORE_PASSWORD),
                         truststoreType,
-                        endpointIdentificationAlgorithm));
+                        conf.getString(ConfigOptions.CLIENT_SSL_CERTIFICATE_PATH),
+                        conf.getString(ConfigOptions.CLIENT_SSL_KEY_PATH),
+                        conf.getString(ConfigOptions.CLIENT_SSL_CA_PATH),
+                        endpointIdentificationAlgorithm,
+                        reloadInterval(conf, ConfigOptions.CLIENT_SSL_RELOAD_INTERVAL)));
     }
 
     /**
@@ -395,6 +481,47 @@ public final class SslConfig {
         }
     }
 
+    private static void validatePemOptions(
+            Configuration conf,
+            ConfigOption<String> certificatePathOption,
+            ConfigOption<String> keyPathOption,
+            ConfigOption<String> caPathOption,
+            ConfigOption<?> keyPasswordOption,
+            List<ConfigOption<?>> keystoreOptions,
+            List<ConfigOption<?>> truststoreOptions) {
+        if (conf.contains(certificatePathOption) != conf.contains(keyPathOption)) {
+            throw new IllegalConfigurationException(
+                    "'%s' and '%s' must be set together.",
+                    certificatePathOption.key(), keyPathOption.key());
+        }
+        if (conf.contains(keyPathOption) && conf.contains(keyPasswordOption)) {
+            throw new IllegalConfigurationException(
+                    "'%s' cannot be set together with '%s'. The key file must hold an unencrypted "
+                            + "PKCS#8 key. Remove '%s' and decrypt the key, e.g. with "
+                            + "'openssl pkcs8 -topk8 -nocrypt -in <key> -out <new key>'.",
+                    keyPasswordOption.key(), keyPathOption.key(), keyPasswordOption.key());
+        }
+        rejectCombination(conf, certificatePathOption, keystoreOptions);
+        rejectCombination(conf, caPathOption, truststoreOptions);
+    }
+
+    private static void rejectCombination(
+            Configuration conf,
+            ConfigOption<String> pemOption,
+            List<ConfigOption<?>> storeOptions) {
+        if (!conf.contains(pemOption)) {
+            return;
+        }
+        for (ConfigOption<?> storeOption : storeOptions) {
+            if (conf.contains(storeOption)) {
+                throw new IllegalConfigurationException(
+                        "'%s' and '%s' cannot be set together. Configure either the PEM files or "
+                                + "the store, not both.",
+                        pemOption.key(), storeOption.key());
+            }
+        }
+    }
+
     /**
      * Reject a keystore or truststore type this JVM has no provider for. Only the type of a store
      * that is actually configured is checked, since the type of an absent store is never used.
@@ -441,6 +568,16 @@ public final class SslConfig {
         }
     }
 
+    private static Duration reloadInterval(Configuration conf, ConfigOption<Duration> option) {
+        Duration interval = conf.get(option);
+        if (interval.isNegative() || (!interval.isZero() && interval.toMillis() == 0)) {
+            throw new IllegalConfigurationException(
+                    "'%s' must be 0 ms or at least 1 ms, but is %s. Use 0 ms to disable the check.",
+                    option.key(), interval);
+        }
+        return interval;
+    }
+
     @Nullable
     private static String password(@Nullable Password password) {
         return password == null ? null : password.value();
@@ -448,6 +585,11 @@ public final class SslConfig {
 
     private static List<String> orEmpty(@Nullable List<String> list) {
         return list == null ? Collections.emptyList() : list;
+    }
+
+    @Nullable
+    private static String describeFile(String what, @Nullable String path) {
+        return path == null ? null : String.format("the %s '%s'", what, path);
     }
 
     /**
@@ -469,8 +611,8 @@ public final class SslConfig {
     }
 
     /**
-     * Whether {@code listenerName} requires a client certificate during the TLS handshake. A
-     * truststore is guaranteed to be configured when this returns true.
+     * Whether {@code listenerName} requires a client certificate during the TLS handshake. When
+     * this returns true, a truststore or a CA file is configured to check that certificate.
      */
     public boolean requiresClientAuth(String listenerName) {
         return clientAuthListeners.contains(listenerName);
@@ -518,7 +660,53 @@ public final class SslConfig {
         return truststoreType;
     }
 
+    @Nullable
+    public String certificatePath() {
+        return certificatePath;
+    }
+
+    @Nullable
+    public String keyPath() {
+        return keyPath;
+    }
+
+    @Nullable
+    public String caPath() {
+        return caPath;
+    }
+
+    /**
+     * The file that holds the certificate, for log messages, or {@code null} without a certificate.
+     */
+    @Nullable
+    String describeCertificateFile() {
+        return certificatePath != null
+                ? describeFile("certificate file", certificatePath)
+                : describeFile("keystore", keystorePath);
+    }
+
+    /**
+     * All configured key and trust files, for log messages, e.g. {@code the keystore '<path>', the
+     * truststore '<path>'}.
+     */
+    String describeFiles() {
+        String files =
+                Stream.of(
+                                describeFile("keystore", keystorePath),
+                                describeFile("certificate file", certificatePath),
+                                describeFile("key file", keyPath),
+                                describeFile("truststore", truststorePath),
+                                describeFile("CA file", caPath))
+                        .filter(Objects::nonNull)
+                        .collect(Collectors.joining(", "));
+        return files.isEmpty() ? "the JVM default truststore" : files;
+    }
+
     public String endpointIdentificationAlgorithm() {
         return endpointIdentificationAlgorithm;
+    }
+
+    public Duration reloadInterval() {
+        return reloadInterval;
     }
 }

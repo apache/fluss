@@ -18,12 +18,19 @@
 package org.apache.fluss.flink.source;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.source.testutils.IndexedDeltaJoinTestHelper;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.testutils.common.MultiVersionTest;
+import org.apache.fluss.types.DataTypes;
 
+import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.ValidationException;
@@ -35,9 +42,11 @@ import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -164,12 +173,38 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
+    void testDeltaJoinWithSyncIndexAndConcurrentInterleaving() throws Throwable {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false).interleave();
+    }
+
+    @Test
+    void testDeltaJoinCheckpointRecoveryWithSyncIndexWatermark(@TempDir File directory)
+            throws Throwable {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
+        tEnv.getConfig().getConfiguration().setString("execution.checkpointing.interval", "5 s");
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false)
+                .recover(directory);
+    }
+
+    @Test
+    void testCompetingSyncAndAsyncIndexesWithOptInLookup() throws Exception {
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, true)
+                .competingIndexes();
+    }
+
+    @Test
+    void testDeltaJoinWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoin(tEnv, tableNames);
+    }
+
+    @Test
     void testDeltaJoin() throws Exception {
         // disable cache to get stable results with updating
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
-        String leftTableName = "left_table";
-        String rightTableName = "right_table";
-        String sinkTableName = "sink_table";
+        String leftTableName = tableNames.tableName("left_table");
+        String rightTableName = tableNames.tableName("right_table");
+        String sinkTableName = tableNames.tableName("sink_table");
 
         createSource(
                 leftTableName,
@@ -243,9 +278,9 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     void testDeltaJoinOnPrimaryKey() throws Exception {
         // disable cache to get stable results with updating
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
-        String leftTableName = "left_table";
-        String rightTableName = "right_table";
-        String sinkTableName = "sink_table";
+        String leftTableName = tableNames.tableName("left_table");
+        String rightTableName = tableNames.tableName("right_table");
+        String sinkTableName = tableNames.tableName("sink_table");
 
         createSource(
                 leftTableName,
@@ -371,7 +406,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithCalc() throws Exception {
-        String leftTableName = "left_table_proj";
+        String leftTableName = tableNames.tableName("left_table_proj");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -388,7 +423,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath leftTablePath = TablePath.of(DEFAULT_DB, leftTableName);
         writeRows(conn, leftTablePath, rows1, false);
 
-        String rightTableName = "right_table_proj";
+        String rightTableName = tableNames.tableName("right_table_proj");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -405,7 +440,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath rightTablePath = TablePath.of(DEFAULT_DB, rightTableName);
         writeRows(conn, rightTablePath, rows2, false);
 
-        String sinkTableName = "sink_table_proj";
+        String sinkTableName = tableNames.tableName("sink_table_proj");
         createSink(sinkTableName, "a1 int, c1 bigint, d1 int, a2 int", "c1, d1");
 
         String sql =
@@ -431,7 +466,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithAppendOnlySourceAndCalc() throws Exception {
-        String leftTableName = "left_table_proj";
+        String leftTableName = tableNames.tableName("left_table_proj");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -448,7 +483,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath leftTablePath = TablePath.of(DEFAULT_DB, leftTableName);
         writeRows(conn, leftTablePath, rows1, false);
 
-        String rightTableName = "right_table_proj";
+        String rightTableName = tableNames.tableName("right_table_proj");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -465,7 +500,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath rightTablePath = TablePath.of(DEFAULT_DB, rightTableName);
         writeRows(conn, rightTablePath, rows2, false);
 
-        String sinkTableName = "sink_table_proj";
+        String sinkTableName = tableNames.tableName("sink_table_proj");
         createSink(sinkTableName, "a1 int, c1 bigint, a2 int", "c1");
 
         String sql =
@@ -486,7 +521,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinFailsWhenFilterOnNonUpsertKeys() {
-        String leftTableName = "left_table_force_fail";
+        String leftTableName = tableNames.tableName("left_table_force_fail");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -495,7 +530,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String rightTableName = "right_table_force_fail";
+        String rightTableName = tableNames.tableName("right_table_force_fail");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -504,7 +539,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String sinkTableName = "sink_table_force_fail";
+        String sinkTableName = tableNames.tableName("sink_table_force_fail");
         createSink(
                 sinkTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint, a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -535,7 +570,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithNonEquiConditionOnUpsertKeys() throws Exception {
-        String leftTableName = "left_table_nonequi_upsert";
+        String leftTableName = tableNames.tableName("left_table_nonequi_upsert");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -556,7 +591,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath leftTablePath = TablePath.of(DEFAULT_DB, leftTableName);
         writeRows(conn, leftTablePath, rows1, false);
 
-        String rightTableName = "right_table_nonequi_upsert";
+        String rightTableName = tableNames.tableName("right_table_nonequi_upsert");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -577,7 +612,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath rightTablePath = TablePath.of(DEFAULT_DB, rightTableName);
         writeRows(conn, rightTablePath, rows2, false);
 
-        String sinkTableName = "sink_table_nonequi_upsert";
+        String sinkTableName = tableNames.tableName("sink_table_nonequi_upsert");
         createSink(sinkTableName, "a1 int, c1 bigint, d1 int, e1 bigint, a2 int", "c1, d1, e1");
 
         String sql =
@@ -604,7 +639,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithAppendOnlySourceAndNonEquiCondition() throws Exception {
-        String leftTableName = "left_table_nonequi_insert";
+        String leftTableName = tableNames.tableName("left_table_nonequi_insert");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -621,7 +656,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath leftTablePath = TablePath.of(DEFAULT_DB, leftTableName);
         writeRows(conn, leftTablePath, rows1, false);
 
-        String rightTableName = "right_table_nonequi_insert";
+        String rightTableName = tableNames.tableName("right_table_nonequi_insert");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -638,7 +673,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath rightTablePath = TablePath.of(DEFAULT_DB, rightTableName);
         writeRows(conn, rightTablePath, rows2, false);
 
-        String sinkTableName = "sink_table_nonequi_insert";
+        String sinkTableName = tableNames.tableName("sink_table_nonequi_insert");
         createSink(
                 sinkTableName, "a1 int, c1 bigint, d1 int, e1 bigint, a2 int, e2 bigint", "c1, d1");
 
@@ -677,7 +712,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithLookupCache() throws Exception {
-        String leftTableName = "left_table_cache";
+        String leftTableName = tableNames.tableName("left_table_cache");
         createSource(
                 leftTableName,
                 "a1 int, c1 bigint, d1 int",
@@ -688,7 +723,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         List<InternalRow> rows1 = Collections.singletonList(row(1, 100L, 1));
         writeRows(conn, TablePath.of(DEFAULT_DB, leftTableName), rows1, false);
 
-        String rightTableName = "right_table_cache";
+        String rightTableName = tableNames.tableName("right_table_cache");
         createSource(
                 rightTableName,
                 "a2 int, c2 bigint, d2 int",
@@ -705,7 +740,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         List<InternalRow> rows2 = Collections.singletonList(row(1, 100L, 1));
         writeRows(conn, TablePath.of(DEFAULT_DB, rightTableName), rows2, false);
 
-        String sinkTableName = "sink_table_cache";
+        String sinkTableName = tableNames.tableName("sink_table_cache");
         createSink(sinkTableName, "a1 int, c1 bigint, d1 int, a2 int", "c1, d1");
 
         String sql =
@@ -727,7 +762,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithPartitionedTable() throws Exception {
-        String leftTableName = "left_table_partitioned";
+        String leftTableName = tableNames.tableName("left_table_partitioned");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, pt1 varchar",
@@ -751,7 +786,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                         row(4, "v4", 400L, 4000, leftPartition2));
         writeRows(conn, leftTablePath, rows1, false);
 
-        String rightTableName = "right_table_partitioned";
+        String rightTableName = tableNames.tableName("right_table_partitioned");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, pt2 varchar",
@@ -773,7 +808,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                         row(4, "v4", 400L, 3000, rightPartition2));
         writeRows(conn, rightTablePath, rows2, false);
 
-        String sinkTableName = "sink_table";
+        String sinkTableName = tableNames.tableName("sink_table");
         createSink(
                 sinkTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, pt1 varchar, b2 varchar",
@@ -805,7 +840,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinFailsWhenSourceHasDelete() {
-        String leftTableName = "left_table_delete_force";
+        String leftTableName = tableNames.tableName("left_table_delete_force");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -814,7 +849,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 null);
 
-        String rightTableName = "right_table_delete_force";
+        String rightTableName = tableNames.tableName("right_table_delete_force");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -823,7 +858,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 null);
 
-        String sinkTableName = "sink_table_delete_force";
+        String sinkTableName = tableNames.tableName("sink_table_delete_force");
         createSink(
                 sinkTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint, a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -842,7 +877,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     @Test
     void testDeltaJoinWithJoinKeyExceedsPrimaryKey() {
         disableSinkRequireOnConflict();
-        String leftTableName = "left_table_exceed_pk";
+        String leftTableName = tableNames.tableName("left_table_exceed_pk");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -851,7 +886,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String rightTableName = "right_table_exceed_pk";
+        String rightTableName = tableNames.tableName("right_table_exceed_pk");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -860,7 +895,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String sinkTableName = "sink_table_exceed_pk";
+        String sinkTableName = tableNames.tableName("sink_table_exceed_pk");
         createSink(
                 sinkTableName, "a1 int, c1 bigint, d1 int, e1 bigint, a2 int, e2 bigint", "c1, d1");
 
@@ -876,7 +911,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithAppendOnlySourceAndJoinKeyExceedsPrimaryKey() throws Exception {
-        String leftTableName = "left_table_exceed_pk";
+        String leftTableName = tableNames.tableName("left_table_exceed_pk");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -890,7 +925,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath leftTablePath = TablePath.of(DEFAULT_DB, leftTableName);
         writeRows(conn, leftTablePath, rows1, false);
 
-        String rightTableName = "right_table_exceed_pk";
+        String rightTableName = tableNames.tableName("right_table_exceed_pk");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -904,7 +939,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         TablePath rightTablePath = TablePath.of(DEFAULT_DB, rightTableName);
         writeRows(conn, rightTablePath, rows2, false);
 
-        String sinkTableName = "sink_table_exceed_pk";
+        String sinkTableName = tableNames.tableName("sink_table_exceed_pk");
         createSink(
                 sinkTableName, "a1 int, c1 bigint, d1 int, e1 bigint, a2 int, e2 bigint", "c1, d1");
 
@@ -937,7 +972,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     @Test
     void testDeltaJoinFailsWhenJoinKeyNotContainIndex() {
         disableSinkRequireOnConflict();
-        String leftTableName = "left_table_no_idx_force";
+        String leftTableName = tableNames.tableName("left_table_no_idx_force");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -946,7 +981,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String rightTableName = "right_table_no_idx_force";
+        String rightTableName = tableNames.tableName("right_table_no_idx_force");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -955,7 +990,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String sinkTableName = "sink_table_no_idx_force";
+        String sinkTableName = tableNames.tableName("sink_table_no_idx_force");
         createSink(
                 sinkTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint, a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -974,7 +1009,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     @Test
     void testDeltaJoinFailsWithOuterJoin() {
         disableSinkRequireOnConflict();
-        String leftTableName = "left_table_outer_fail";
+        String leftTableName = tableNames.tableName("left_table_outer_fail");
         createSource(
                 leftTableName,
                 "a1 int, c1 bigint, d1 int",
@@ -983,7 +1018,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String rightTableName = "right_table_outer_fail";
+        String rightTableName = tableNames.tableName("right_table_outer_fail");
         createSource(
                 rightTableName,
                 "a2 int, c2 bigint, d2 int",
@@ -992,7 +1027,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String sinkTableName = "sink_table_outer_fail";
+        String sinkTableName = tableNames.tableName("sink_table_outer_fail");
         createSink(sinkTableName, "a1 int, c1 bigint, a2 int", "c1");
 
         // Test LEFT JOIN
@@ -1031,7 +1066,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         disableSinkRequireOnConflict();
         // With CDC sources, when sink PK doesn't match upstream update key,
         // Flink would insert SinkUpsertMaterializer which prevents delta join
-        String leftTableName = "left_table_materializer";
+        String leftTableName = tableNames.tableName("left_table_materializer");
         createSource(
                 leftTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint",
@@ -1040,7 +1075,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 null,
                 ImmutableMap.of("table.delete.behavior", "IGNORE"));
 
-        String rightTableName = "right_table_materializer";
+        String rightTableName = tableNames.tableName("right_table_materializer");
         createSource(
                 rightTableName,
                 "a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -1052,7 +1087,7 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         // Sink PK (a1, a2) doesn't match upstream update key (c1, d1, c2, d2)
         // TODO: this depends on Fluss supports MVCC/point-in-time lookup to support change upsert
         //  keys
-        String sinkTableName = "sink_table_materializer";
+        String sinkTableName = tableNames.tableName("sink_table_materializer");
         createSink(
                 sinkTableName,
                 "a1 int, b1 varchar, c1 bigint, d1 int, e1 bigint, a2 int, b2 varchar, c2 bigint, d2 int, e2 bigint",
@@ -1069,11 +1104,145 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
+    void testCascadedDeltaJoinWithSecondaryIndex() throws Exception {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
+        // Cascaded Delta Join in Flink 2.3 propagates DuplicateChanges.ALLOW only for
+        // ONLY_UPDATE_AFTER joins (table.delete.behavior=IGNORE). Using non-prefix PK columns
+        // (orders.user_id, users.region_id) ensures reverse lookups must use SYNC secondary
+        // indexes.
+        Schema orderSchema =
+                Schema.newBuilder()
+                        .column("order_id", DataTypes.INT())
+                        .column("user_id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .primaryKey("order_id", "user_id", "pt")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("user_id"),
+                                IndexVisibility.SYNC,
+                                2)
+                        .build();
+        String orders = tableNames.tableName("orders");
+        TablePath ordersPath = TablePath.of(DEFAULT_DB, orders);
+        createTableWithIndexes(
+                ordersPath,
+                TableDescriptor.builder()
+                        .schema(orderSchema)
+                        .partitionedBy("pt")
+                        .distributedBy(3, "order_id")
+                        .customProperty("scan.partition.discovery.interval", "1s")
+                        .property("table.delete.behavior", "IGNORE")
+                        .build());
+        Schema userSchema =
+                Schema.newBuilder()
+                        .column("user_id", DataTypes.INT())
+                        .column("region_id", DataTypes.INT())
+                        .column("tier", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .primaryKey("user_id", "region_id", "pt")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("user_id"),
+                                IndexVisibility.SYNC,
+                                2)
+                        .index(
+                                "by_region",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("region_id"),
+                                IndexVisibility.SYNC,
+                                2)
+                        .build();
+        String users = tableNames.tableName("users");
+        TablePath usersPath = TablePath.of(DEFAULT_DB, users);
+        createTableWithIndexes(
+                usersPath,
+                TableDescriptor.builder()
+                        .schema(userSchema)
+                        .partitionedBy("pt")
+                        .distributedBy(3, "user_id")
+                        .customProperty("scan.partition.discovery.interval", "1s")
+                        .property("table.delete.behavior", "IGNORE")
+                        .build());
+        String regions = tableNames.tableName("regions");
+        createSource(
+                regions,
+                "region_id int, region_code int",
+                "region_id",
+                "region_id",
+                null,
+                ImmutableMap.of("table.delete.behavior", "IGNORE", "bucket.num", "2"));
+        String sink = tableNames.tableName("sink");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + sink
+                        + " (order_id INT, o_user_id INT, u_user_id INT, u_region_id INT, r_region_id INT, "
+                        + "amount INT, tier INT, region_code INT, o_pt STRING, u_pt STRING, "
+                        + "PRIMARY KEY (order_id, o_user_id, o_pt, u_user_id, u_region_id, u_pt, r_region_id) NOT ENFORCED) "
+                        + "WITH ('connector' = 'fluss', 'bucket.num' = '3')");
+        String sql =
+                String.format(
+                        "INSERT INTO %s SELECT o.order_id, o.user_id, u.user_id, u.region_id, r.region_id, o.amount, u.tier, r.region_code, o.pt, u.pt "
+                                + "FROM %s o INNER JOIN %s u ON o.user_id = u.user_id "
+                                + "INNER JOIN %s r ON u.region_id = r.region_id",
+                        sink, orders, users, regions);
+        assertThat(tEnv.explainSql(sql)).contains("DeltaJoin", "round=[1]", "round=[2]");
+
+        TablePath regionsPath = TablePath.of(DEFAULT_DB, regions);
+        TablePath sinkPath = TablePath.of(DEFAULT_DB, sink);
+        for (String pt : Arrays.asList("p1", "p2")) {
+            createPartitionAndWait(ordersPath, "pt", pt);
+            createPartitionAndWait(usersPath, "pt", pt);
+        }
+        writeRows(
+                conn,
+                ordersPath,
+                Arrays.asList(row(1, 10, 100, "p1"), row(2, 20, 200, "p2")),
+                false);
+        writeRows(
+                conn,
+                usersPath,
+                Arrays.asList(row(10, 1000, 1, "p1"), row(20, 2000, 2, "p2")),
+                false);
+        writeRows(conn, regionsPath, Arrays.asList(row(1000, 99), row(2000, 77)), false);
+
+        JobClient job = tEnv.executeSql(sql).getJobClient().get();
+        try {
+            Row first = Row.of(1, 10, 10, 1000, 1000, 100, 1, 99, "p1", "p1");
+            Row second = Row.of(2, 20, 20, 2000, 2000, 200, 2, 77, "p2", "p2");
+            awaitIntRows(sinkPath, first, second);
+
+            createPartitionAndWait(ordersPath, "pt", "p3");
+            writeRows(conn, ordersPath, Collections.singletonList(row(3, 10, 300, "p3")), false);
+            awaitIntRows(
+                    sinkPath, first, second, Row.of(3, 10, 10, 1000, 1000, 300, 1, 99, "p3", "p1"));
+
+            writeRows(conn, usersPath, Collections.singletonList(row(10, 1000, 5, "p1")), false);
+            awaitIntRows(
+                    sinkPath,
+                    Row.of(1, 10, 10, 1000, 1000, 100, 5, 99, "p1", "p1"),
+                    Row.of(3, 10, 10, 1000, 1000, 300, 5, 99, "p3", "p1"),
+                    second);
+
+            writeRows(conn, regionsPath, Arrays.asList(row(1000, 88), row(2000, 66)), false);
+            awaitIntRows(
+                    sinkPath,
+                    Row.of(1, 10, 10, 1000, 1000, 100, 5, 88, "p1", "p1"),
+                    Row.of(3, 10, 10, 1000, 1000, 300, 5, 88, "p3", "p1"),
+                    Row.of(2, 20, 20, 2000, 2000, 200, 2, 66, "p2", "p2"));
+        } finally {
+            cancelAndWait(job);
+        }
+    }
+
+    @Test
     void testCascadedDeltaJoin() {
-        String table1 = "cascade_t1";
-        String table2 = "cascade_t2";
-        String table3 = "cascade_t3";
-        String sinkTableName = "cascade_sink";
+        String table1 = tableNames.tableName("cascade_t1");
+        String table2 = tableNames.tableName("cascade_t2");
+        String table3 = tableNames.tableName("cascade_t3");
+        String sinkTableName = tableNames.tableName("cascade_sink");
 
         createSource(
                 table1,
@@ -1111,9 +1280,9 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
 
     @Test
     void testDeltaJoinWithNonDeterministicFunctionBeforeSink() {
-        String leftTableName = "left_table_nondeterministic";
-        String rightTableName = "right_table_nondeterministic";
-        String sinkTableName = "sink_table_nondeterministic";
+        String leftTableName = tableNames.tableName("left_table_nondeterministic");
+        String rightTableName = tableNames.tableName("right_table_nondeterministic");
+        String sinkTableName = tableNames.tableName("sink_table_nondeterministic");
 
         createSource(
                 leftTableName,
@@ -1143,10 +1312,10 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     @Test
     void testLookupJoinAfterDeltaJoin() throws Exception {
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
-        String leftTableName = "left_table_lookup_after_delta";
-        String rightTableName = "right_table_lookup_after_delta";
-        String dimTableName = "dim_table_lookup_after_delta";
-        String sinkTableName = "sink_table_lookup_after_delta";
+        String leftTableName = tableNames.tableName("left_table_lookup_after_delta");
+        String rightTableName = tableNames.tableName("right_table_lookup_after_delta");
+        String dimTableName = tableNames.tableName("dim_table_lookup_after_delta");
+        String sinkTableName = tableNames.tableName("sink_table_lookup_after_delta");
 
         createSource(
                 leftTableName,

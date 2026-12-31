@@ -27,7 +27,7 @@ use crate::row::column_vector::{TypedBatch, TypedColumn};
 use crate::row::columnar::{ColumnarArray, ColumnarMap};
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
 use crate::row::view::{ArrayView, MapView, RowView};
-use crate::row::{DataGetters, Decimal, InternalRow};
+use crate::row::{DataGetters, Decimal, InternalRow, Variant};
 use arrow::array::{Array, RecordBatch};
 use std::sync::Arc;
 
@@ -67,10 +67,11 @@ impl ColumnarRow {
         self.row_id
     }
 
-    /// Returns the source `RecordBatch`, or `None` for a nested cursor
-    /// (from [`DataGetters::get_row`]), which has no batch of its own.
+    /// Returns the logical batch, reconstructing shredded columns on first use.
+    /// Returns `None` for nested cursors, row-only field projections,
+    /// or if reconstruction fails. Use `get_variant` to inspect a row's error.
     pub fn get_record_batch(&self) -> Option<&RecordBatch> {
-        self.batch.record_batch.as_ref()
+        self.batch.record_batch()
     }
 
     /// Resolves the column at `pos`, bounds-checking `row_id` first — the
@@ -175,6 +176,9 @@ impl DataGetters for ColumnarRow {
     }
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         self.column(pos)?.get_bytes(self.row_id)
+    }
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        self.column(pos)?.get_variant(self.row_id)
     }
 
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {

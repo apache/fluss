@@ -19,6 +19,8 @@ package org.apache.fluss.client.table.scanner.batch;
 
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -81,7 +83,9 @@ public class LimitBatchScanner implements BatchScanner {
 
     private boolean endOfInput;
 
+    /** Creates a limited scanner using the client's Arrow memory allocation mode. */
     public LimitBatchScanner(
+            Configuration conf,
             TableInfo tableInfo,
             TableBucket tableBucket,
             SchemaGetter schemaGetter,
@@ -108,15 +112,6 @@ public class LimitBatchScanner implements BatchScanner {
                         .setLimit(limit);
 
         metadataUpdater.checkAndUpdateMetadata(tableInfo.getTablePath(), tableBucket);
-        Cluster cluster = metadataUpdater.getCluster();
-        if (tableBucket.getPartitionId() != null) {
-            limitScanRequest.setPartitionId(tableBucket.getPartitionId());
-        }
-        cluster.getBucketCount(
-                        TableOrPartition.of(tableBucket.getTableId(), tableBucket.getPartitionId()))
-                .ifPresent(limitScanRequest::setRoutingBucketCount);
-
-        // because that rocksdb is not suitable to projection, thus do it in client.
         int leader = metadataUpdater.leaderFor(tableInfo.getTablePath(), tableBucket);
         TabletServerGateway gateway = metadataUpdater.newTabletServerClientForNode(leader);
         if (gateway == null) {
@@ -124,11 +119,20 @@ public class LimitBatchScanner implements BatchScanner {
             throw new LeaderNotAvailableException(
                     "Server " + leader + " is not found in metadata cache.");
         }
+        Cluster cluster = metadataUpdater.getCluster();
+        if (tableBucket.getPartitionId() != null) {
+            limitScanRequest.setPartitionId(tableBucket.getPartitionId());
+        }
+        cluster.getBucketCount(
+                        TableOrPartition.of(tableBucket.getTableId(), tableBucket.getPartitionId()))
+                .ifPresent(limitScanRequest::setRoutingBucketCount);
         this.scanFuture = gateway.limitScan(limitScanRequest);
 
         this.kvFormat = tableInfo.getTableConfig().getKvFormat();
         this.endOfInput = false;
-        this.chunkedFactory = new ChunkedAllocationManager.ChunkedFactory();
+        this.chunkedFactory =
+                new ChunkedAllocationManager.ChunkedFactory(
+                        conf.get(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY));
     }
 
     @Nullable

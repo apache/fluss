@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.table.api.DataTypes;
@@ -60,6 +61,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.time.Duration;
@@ -117,6 +120,10 @@ abstract class FlinkCatalogITCase {
     static final String DEFAULT_DB = FlinkCatalogOptions.DEFAULT_DATABASE.defaultValue();
     static FlinkCatalog catalog;
 
+    private final TestTableNames tableNames = new TestTableNames();
+
+    private final String scopedAppendOnlyTable = tableNames.tableName("append_only_table");
+
     protected TableEnvironment tEnv;
 
     @BeforeAll
@@ -161,6 +168,43 @@ abstract class FlinkCatalogITCase {
     void after() {
         tEnv.executeSql("use catalog " + TableConfigOptions.TABLE_CATALOG_NAME.defaultValue());
         tEnv.executeSql("DROP CATALOG IF EXISTS " + CATALOG_NAME);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"$stream", "$lake", "$changelog", "$binlog", "$buckets"})
+    @MultiVersionTest
+    void testCreateTableWithReadSuffixIsRejected(String suffix) throws Exception {
+        String tableName = "test_create_table" + suffix;
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        String.format("CREATE TABLE `%s` (id INT)", tableName)))
+                .rootCause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage(
+                        "Table name %s is invalid: '%s' contains one or more characters other than "
+                                + "ASCII alphanumerics, '_' and '-'",
+                        tableName, tableName);
+        assertThat(catalog.listTables(DEFAULT_DB)).doesNotContain(tableName);
+    }
+
+    @Test
+    void testCreateTableWithSecondaryIndex() throws Exception {
+        String name = tableNames.tableName("indexed_orders");
+        String ddl =
+                "CREATE TABLE %s (id INT PRIMARY KEY NOT ENFORCED, customer_id INT) "
+                        + "WITH ('secondary-index.idx.columns' = 'customer_id'%s)";
+        tEnv.executeSql(String.format(ddl, name, ""));
+        assertThat(catalog.getTable(new ObjectPath(DEFAULT_DB, name)).getOptions())
+                .containsEntry("secondary-index.idx.columns", "customer_id");
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        String.format(
+                                                ddl,
+                                                name + "_wal",
+                                                ", 'table.changelog.image' = 'WAL'")))
+                .hasRootCauseInstanceOf(InvalidConfigException.class);
     }
 
     @Test
@@ -314,11 +358,67 @@ abstract class FlinkCatalogITCase {
                 .rootCause()
                 .isInstanceOf(CatalogException.class)
                 .hasMessage("The option 'auto-increment.fields' is not supported to alter yet.");
+
+        String unSupportedDml6 =
+                "alter table test_alter_table_append_only set ('fields.b.ignore-retract' = 'true')";
+        assertThatThrownBy(() -> tEnv.executeSql(unSupportedDml6))
+                .rootCause()
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        String unSupportedDml7 =
+                "alter table test_alter_table_append_only reset ('fields.b.ignore-retract')";
+        assertThatThrownBy(() -> tEnv.executeSql(unSupportedDml7))
+                .rootCause()
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        for (String change :
+                Arrays.asList(
+                        "set ('secondary-index.idx.columns' = 'a')",
+                        "reset ('secondary-index.idx.columns')",
+                        "set ('secondary-index.idx.visibility' = 'async')")) {
+            String sql = "alter table test_alter_table_append_only " + change;
+            assertThatThrownBy(() -> tEnv.executeSql(sql))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("secondary-index.idx.");
+        }
+
+        String name = tableNames.tableName("delete_policy");
+        String key = "sequence-group.g.remove-record-on-delete";
+        String columns = " (id INT NOT NULL PRIMARY KEY NOT ENFORCED, ts BIGINT, b INT)";
+        String options =
+                " WITH ('sequence-group.g.sequence-by' = 'ts', 'sequence-group.g.columns' = 'b', '"
+                        + key
+                        + "' = 'true')";
+        tEnv.executeSql("CREATE TABLE " + name + columns + options);
+        try (CloseableIterator<Row> rows = tEnv.executeSql("SHOW CREATE TABLE " + name).collect()) {
+            assertThat(rows.next().getField(0).toString())
+                    .contains(
+                            "'sequence-group.g.sequence-by' = 'ts'",
+                            "'sequence-group.g.columns' = 'b'",
+                            "'" + key + "' = 'true'");
+        }
+        for (String change :
+                Arrays.asList(
+                        "set ('sequence-group.g.sequence-by' = 'ts')",
+                        "reset ('sequence-group.g.sequence-by')",
+                        "set ('sequence-group.g.columns' = 'b')",
+                        "reset ('sequence-group.g.columns')",
+                        "set ('" + key + "' = 'false')",
+                        "reset ('" + key + "')")) {
+            String target = change.contains(key) ? name : "test_alter_table_append_only";
+            assertThatThrownBy(() -> tEnv.executeSql("alter table " + target + " " + change))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("sequence-group.g.");
+        }
     }
 
     @Test
     void testAlterPartitionedTableBucketCount() throws Exception {
-        String tableName = "test_alter_partitioned_table_bucket_count";
+        String tableName = tableNames.tableName("test_alter_partitioned_table_bucket_count");
         ObjectPath objectPath = new ObjectPath(DEFAULT_DB, tableName);
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         tEnv.executeSql(
@@ -359,11 +459,13 @@ abstract class FlinkCatalogITCase {
 
     @Test
     void testAlterTableSchema() throws Exception {
-        ObjectPath objectPath = new ObjectPath(DEFAULT_DB, "append_only_table");
+        ObjectPath objectPath = new ObjectPath(DEFAULT_DB, scopedAppendOnlyTable);
         tEnv.executeSql(
-                        "create table append_only_table(a int, b STRING) with ('bucket.num' = '10')")
+                        ("create table "
+                                + scopedAppendOnlyTable
+                                + "(a int, b STRING) with ('bucket.num' = '10')"))
                 .await();
-        tEnv.executeSql("alter table append_only_table add c int").await();
+        tEnv.executeSql(("alter table " + scopedAppendOnlyTable + " add c int")).await();
         CatalogTable table = (CatalogTable) catalog.getTable(objectPath);
 
         Schema.Builder schemaBuilder = Schema.newBuilder();
@@ -394,13 +496,16 @@ abstract class FlinkCatalogITCase {
 
     @Test
     void testCreateNoPkTable() throws Exception {
-        tEnv.executeSql("create table append_only_table(a int, b int) with ('bucket.num' = '10')");
+        tEnv.executeSql(
+                ("create table "
+                        + scopedAppendOnlyTable
+                        + "(a int, b int) with ('bucket.num' = '10')"));
         Schema.Builder schemaBuilder = Schema.newBuilder();
         schemaBuilder.column("a", DataTypes.INT()).column("b", DataTypes.INT());
         addDefaultIndexKey(schemaBuilder);
         Schema expectedSchema = schemaBuilder.build();
         CatalogTable table =
-                (CatalogTable) catalog.getTable(new ObjectPath(DEFAULT_DB, "append_only_table"));
+                (CatalogTable) catalog.getTable(new ObjectPath(DEFAULT_DB, scopedAppendOnlyTable));
         assertThat(table.getUnresolvedSchema()).isEqualTo(expectedSchema);
         Map<String, String> expectedOptions = new HashMap<>();
         expectedOptions.put("bucket.num", "10");
@@ -876,7 +981,7 @@ abstract class FlinkCatalogITCase {
 
     @Test
     void testAlterTableWatermark() throws Exception {
-        String tableName = "test_watermark_table";
+        String tableName = tableNames.tableName("test_watermark_table");
         ObjectPath tablePath = new ObjectPath(DEFAULT_DB, tableName);
 
         // 1. create table without watermark
@@ -1343,7 +1448,7 @@ abstract class FlinkCatalogITCase {
     @Test
     @MultiVersionTest
     void testBucketsVirtualTable() throws Exception {
-        String tableName = "table_for_buckets";
+        String tableName = tableNames.tableName("table_for_buckets");
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         ObjectPath bucketsPath =
                 new ObjectPath(DEFAULT_DB, tableName + FlinkCatalog.BUCKETS_TABLE_SUFFIX);
@@ -1410,7 +1515,7 @@ abstract class FlinkCatalogITCase {
                                     });
                 });
 
-        String partitionedTableName = "partitioned_table_for_buckets";
+        String partitionedTableName = tableNames.tableName("partitioned_table_for_buckets");
         tEnv.executeSql(
                 "CREATE TABLE "
                         + partitionedTableName

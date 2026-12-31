@@ -17,7 +17,10 @@
 
 package org.apache.fluss.flink.sink;
 
+import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
@@ -27,8 +30,10 @@ import org.apache.fluss.flink.utils.PushdownUtils.ValueConversion;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.utils.SchemaUtil;
 
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -54,6 +59,8 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -84,12 +91,19 @@ public class FlinkTableSink
     private final int numBucket;
     private final List<String> bucketKeys;
     private final DistributionMode distributionMode;
+    private final StatisticsColumnsConfig statisticsColumns;
+    @Nullable private final String rangeDistributionColumns;
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
+
+    private final boolean enableRetract;
+    private final List<Schema.SequenceGroup> sequenceGroups;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
 
+    /** Creates a sink with field retraction enabled when configured. */
+    @Internal
     public FlinkTableSink(
             TablePath tablePath,
             Configuration flussConfig,
@@ -104,7 +118,11 @@ public class FlinkTableSink
             int numBucket,
             List<String> bucketKeys,
             DistributionMode distributionMode,
-            @Nullable String producerId) {
+            StatisticsColumnsConfig statisticsColumns,
+            @Nullable String rangeDistributionColumns,
+            @Nullable String producerId,
+            boolean enableRetract,
+            List<Schema.SequenceGroup> sequenceGroups) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.tableRowType = tableRowType;
@@ -117,24 +135,48 @@ public class FlinkTableSink
         this.numBucket = numBucket;
         this.bucketKeys = bucketKeys;
         this.distributionMode = distributionMode;
+        this.statisticsColumns = statisticsColumns;
+        this.rangeDistributionColumns = rangeDistributionColumns;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
+        this.enableRetract = enableRetract;
+        this.sequenceGroups =
+                sequenceGroups == null || sequenceGroups.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(sequenceGroups));
+        if (enableRetract) {
+            if (mergeEngineType != MergeEngineType.AGGREGATION) {
+                throw new ValidationException("sink.enable-retract requires an aggregation table.");
+            }
+            if (sinkIgnoreDelete) {
+                throw new ValidationException(
+                        "Cannot set both 'sink.enable-retract' and 'sink.ignore-delete' to true.");
+            }
+            if (!flussConfig.get(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE)) {
+                throw new ValidationException(
+                        "sink.enable-retract requires 'client.writer.enable-idempotence' to be enabled.");
+            }
+        }
     }
 
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
+        if (enableRetract) {
+            // The planner also probes capabilities. Validate fields only on actual writes.
+            return requestedMode;
+        }
+
         if (primaryKeyIndexes.length > 0 || (streaming && sinkIgnoreDelete)) {
-            // Primary-key tables can accept row-level changes in batch mode. In streaming mode,
-            // ignore-delete sinks can also accept and drop DELETE messages.
+            // Preserve the upsert changelog requested by existing jobs, including ignore-delete.
             ChangelogMode.Builder builder = ChangelogMode.newBuilder();
             for (RowKind kind : requestedMode.getContainedKinds()) {
-                // optimize out the update_before messages
                 if (kind != RowKind.UPDATE_BEFORE) {
                     builder.addContainedKind(kind);
                 }
             }
             return builder.build();
         }
+
         return ChangelogMode.insertOnly();
     }
 
@@ -186,6 +228,28 @@ public class FlinkTableSink
                                         columns(targetColumnIndexes), columns(primaryKeyIndexes)));
                     }
                 }
+                if (!sequenceGroups.isEmpty()) {
+                    BitSet targetColumnSet = new BitSet(tableRowType.getFieldCount());
+                    for (int index : targetColumnIndexes) {
+                        targetColumnSet.set(index);
+                    }
+                    Schema.SequenceGroup incomplete;
+                    try {
+                        incomplete =
+                                SchemaUtil.findIncompleteSequenceGroup(
+                                        sequenceGroups,
+                                        tableRowType::getFieldIndex,
+                                        targetColumnSet);
+                    } catch (IllegalArgumentException e) {
+                        throw new ValidationException(e.getMessage(), e);
+                    }
+                    if (incomplete != null) {
+                        throw new ValidationException(
+                                String.format(
+                                        "The target write columns must cover the sequence group '%s' (ordered by %s) entirely or not at all.",
+                                        incomplete.getName(), incomplete.getSequenceColumnNames()));
+                    }
+                }
             }
             // else, it's full update, ignore the given target columns as we don't care the order
         }
@@ -218,9 +282,12 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
-                                new RowDataSerializationSchema(false, sinkIgnoreDelete),
+                                enableRetract
+                                        ? RowDataSerializationSchema.forRetract()
+                                        : new RowDataSerializationSchema(false, sinkIgnoreDelete),
                                 enableUndoRecovery,
-                                producerId)
+                                producerId,
+                                enableRetract)
                         : new FlinkSink.AppendSinkWriterBuilder<>(
                                 tablePath,
                                 flussConfig,
@@ -230,6 +297,8 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
+                                statisticsColumns,
+                                rangeDistributionColumns,
                                 new RowDataSerializationSchema(true, sinkIgnoreDelete));
 
         return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
@@ -260,7 +329,11 @@ public class FlinkTableSink
                         numBucket,
                         bucketKeys,
                         distributionMode,
-                        producerId);
+                        statisticsColumns,
+                        rangeDistributionColumns,
+                        producerId,
+                        enableRetract,
+                        sequenceGroups);
         sink.appliedUpdates = appliedUpdates;
         sink.deleteRow = deleteRow;
         return sink;
@@ -279,6 +352,11 @@ public class FlinkTableSink
     @Override
     public boolean applyDeleteFilters(List<ResolvedExpression> filters) {
         validateDeletable();
+        if (!sequenceGroups.isEmpty()) {
+            // Sequence-group conditional deletes require stored sequence values, so fall back to
+            // row-level delete instead of pushing down a PK-only delete row with null sequences.
+            return false;
+        }
         if (filters.size() != primaryKeyIndexes.length) {
             // only supports delete on primary key
             return false;
@@ -352,6 +430,23 @@ public class FlinkTableSink
                         throw new UnsupportedOperationException(errMsg);
                     }
                 });
+
+        if (!sequenceGroups.isEmpty()) {
+            for (Column column : updatedColumns) {
+                String name = column.getName();
+                for (Schema.SequenceGroup group : sequenceGroups) {
+                    if (group.getSequenceColumnNames().contains(name)
+                            || group.getProtectedColumnNames().contains(name)) {
+                        throw new UnsupportedOperationException(
+                                String.format(
+                                        "Cannot UPDATE column '%s' in table %s because it belongs to sequence group '%s'. "
+                                                + "Use INSERT INTO with the primary key, all columns of the group "
+                                                + "and an equal or newer sequence instead.",
+                                        name, tablePath, group.getName()));
+                    }
+                }
+            }
+        }
 
         appliedUpdates = true;
         return new RowLevelUpdateInfo() {

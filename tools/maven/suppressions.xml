@@ -31,6 +31,8 @@
     <suppress files="[\\/]CoordinatorEventProcessor\.java$" checks="FileLength"/>
     <suppress files="[\\/]CoordinatorEventProcessorTest\.java$" checks="FileLength"/>
     <suppress files="FlussAdminITCase.java" checks="FileLength"/>
+    <!-- TODO: Refactor Replica and then remove this suppression. -->
+    <suppress files="[\\/]Replica\.java$" checks="FileLength"/>
 
     <!-- target directory is not relevant for checkstyle -->
     <suppress

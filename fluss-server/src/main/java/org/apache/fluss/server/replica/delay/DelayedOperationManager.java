@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -55,6 +56,7 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
 
     private final String managerName;
     private final Timer timeoutTimer;
+    private volatile boolean closed;
 
     private final int serverId;
     private final int purgeInterval;
@@ -212,7 +214,32 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
                 });
     }
 
+    /**
+     * Schedules {@link #checkAndComplete(Object)} asynchronously on the timer executor so callers
+     * holding external locks do not invoke completion callbacks inline.
+     */
+    public void checkAndCompleteAsync(Object key) {
+        if (closed || !watcherList(key).watchersByKey.containsKey(key)) {
+            return;
+        }
+        try {
+            timeoutTimer.add(
+                    new TimerTask(0) {
+                        @Override
+                        public void run() {
+                            checkAndComplete(key);
+                        }
+                    });
+        } catch (RejectedExecutionException e) {
+            if (!closed) {
+                throw e;
+            }
+        }
+    }
+
+    /** Stops the expiration reaper and timer. */
     public void shutdown() {
+        closed = true;
         expirationReaper.initiateShutdown();
         // improve shutdown time by waking up any ShutdownableThread(s) blocked on poll by
         // sending a no-op.

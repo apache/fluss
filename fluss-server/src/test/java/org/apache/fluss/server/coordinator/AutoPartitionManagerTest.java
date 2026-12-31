@@ -464,7 +464,7 @@ class AutoPartitionManagerTest {
         // manually drop partitions.
         for (String partitionName : params.manualDroppedPartitions) {
             metadataManager.dropPartition(
-                    tablePath, fromPartitionName(table.getPartitionKeys(), partitionName), false);
+                    table, fromPartitionName(table.getPartitionKeys(), partitionName), false);
             // mock the partition is dropped in zk.
             autoPartitionManager.removePartition(tableId, partitionName);
         }
@@ -486,6 +486,51 @@ class AutoPartitionManagerTest {
         periodicExecutor.triggerPeriodicScheduledTasks();
         partitions = zookeeperClient.getPartitionRegistrations(tablePath);
         assertThat(partitions.keySet()).containsExactlyInAnyOrder(params.expectedPartitionsFinal);
+    }
+
+    @Test
+    void testPreCreateSkipsValuesIncompatibleWithPartitionType() throws Exception {
+        TablePath path = TablePath.of("db", "invalid_auto_partition");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("dt", DataTypes.TINYINT())
+                                        .build())
+                        .distributedBy(1)
+                        .partitionedBy("dt")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 1)
+                        .build();
+        zookeeperClient.registerTable(
+                path, TableRegistration.newTable(1L, remoteDataDir, descriptor));
+        zookeeperClient.registerSchema(path, descriptor.getSchema(), 1);
+        TableInfo table = metadataManager.getTable(path);
+        ManuallyTriggeredScheduledExecutorService executor =
+                new ManuallyTriggeredScheduledExecutorService();
+        try (AutoPartitionManager manager =
+                new AutoPartitionManager(
+                        new TestingServerMetadataCache(3),
+                        metadataManager,
+                        remoteDirDynamicLoader,
+                        new Configuration(),
+                        disabledCapacityController(),
+                        new ManualClock(),
+                        executor)) {
+            manager.start();
+            manager.addAutoPartitionTable(table, true);
+            executor.triggerNonPeriodicScheduledTask();
+            // The four digit year can not fit in TINYINT. The system partition has no typed value.
+            assertThat(zookeeperClient.getPartitions(path)).isEmpty();
+            manager.createHistoricalPartition(table);
+            assertThat(zookeeperClient.getPartitions(path))
+                    .containsExactly(HISTORICAL_PARTITION_VALUE);
+        }
     }
 
     @Test
@@ -545,7 +590,7 @@ class AutoPartitionManagerTest {
         autoPartitionManager.addPartition(table.getTableId(), "2024-09-15");
 
         metadataManager.dropPartition(
-                tablePath, fromPartitionName(table.getPartitionKeys(), "2024-09-10"), false);
+                table, fromPartitionName(table.getPartitionKeys(), "2024-09-10"), false);
         autoPartitionManager.removePartition(table.getTableId(), "2024-09-10");
 
         clock.advanceTime(Duration.ofDays(3).plus(Duration.ofHours(23)));
@@ -1531,6 +1576,7 @@ class AutoPartitionManagerTest {
         TableRegistration registration =
                 TableRegistration.newTable(tableId, remoteDataDir, descriptor);
         zookeeperClient.registerTable(tablePath, registration);
+        zookeeperClient.registerSchema(tablePath, descriptor.getSchema(), tableInfo.getSchemaId());
         return tableInfo;
     }
 
@@ -1581,6 +1627,7 @@ class AutoPartitionManagerTest {
         TableRegistration registration =
                 TableRegistration.newTable(tableId, remoteDataDir, descriptor);
         zookeeperClient.registerTable(tablePath, registration);
+        zookeeperClient.registerSchema(tablePath, descriptor.getSchema(), tableInfo.getSchemaId());
         return tableInfo;
     }
 

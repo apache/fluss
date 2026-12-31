@@ -32,8 +32,10 @@ public abstract class TieringSplit implements Serializable {
 
     public static final byte TIERING_SNAPSHOT_SPLIT_FLAG = 1;
     public static final byte TIERING_LOG_SPLIT_FLAG = 2;
+    public static final byte LAKE_FILE_CHANGE_SPLIT_FLAG = 3;
     public static final int UNKNOWN_SPLIT_INDEX = -1;
     public static final long UNKNOWN_TIERING_ROUND_TIMESTAMP = -1L;
+    public static final long NO_LAKE_SNAPSHOT_ID = -1L;
 
     protected static final int UNKNOWN_NUMBER_OF_SPLITS = -1;
 
@@ -47,6 +49,7 @@ public abstract class TieringSplit implements Serializable {
     protected final int splitIndex;
     // the timestamp when one round of tiering was generated
     protected final long tieringRoundTimestamp;
+    protected final long baseLakeSnapshotId;
 
     /**
      * Indicates whether to skip tiering data for this split in the current round of tiering. When
@@ -67,7 +70,8 @@ public abstract class TieringSplit implements Serializable {
                 numberOfSplits,
                 skipCurrentRound,
                 UNKNOWN_SPLIT_INDEX,
-                UNKNOWN_TIERING_ROUND_TIMESTAMP);
+                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringSplit(
@@ -77,7 +81,8 @@ public abstract class TieringSplit implements Serializable {
             int numberOfSplits,
             boolean skipCurrentRound,
             int splitIndex,
-            long tieringRoundTimestamp) {
+            long tieringRoundTimestamp,
+            long baseLakeSnapshotId) {
         this.tablePath = tablePath;
         this.tableBucket = tableBucket;
         this.partitionName = partitionName;
@@ -90,6 +95,7 @@ public abstract class TieringSplit implements Serializable {
         this.skipCurrentRound = skipCurrentRound;
         this.splitIndex = splitIndex;
         this.tieringRoundTimestamp = tieringRoundTimestamp;
+        this.baseLakeSnapshotId = baseLakeSnapshotId;
     }
 
     /** Returns the unique identifier for this split. */
@@ -137,6 +143,8 @@ public abstract class TieringSplit implements Serializable {
             return TIERING_SNAPSHOT_SPLIT_FLAG;
         } else if (isTieringLogSplit()) {
             return TIERING_LOG_SPLIT_FLAG;
+        } else if (this instanceof LakeFileChangeSplit) {
+            return LAKE_FILE_CHANGE_SPLIT_FLAG;
         } else {
             throw new IllegalArgumentException("Unsupported split kind for " + getClass());
         }
@@ -156,6 +164,14 @@ public abstract class TieringSplit implements Serializable {
 
     public long getTieringRoundTimestamp() {
         return tieringRoundTimestamp;
+    }
+
+    /**
+     * Returns the table's latest lake snapshot when the split was generated, or {@link
+     * #NO_LAKE_SNAPSHOT_ID} if it had none.
+     */
+    public long getBaseLakeSnapshotId() {
+        return baseLakeSnapshotId;
     }
 
     protected static String toSplitId(String splitPrefix, TableBucket tableBucket) {
@@ -203,7 +219,8 @@ public abstract class TieringSplit implements Serializable {
                 && numberOfSplits == that.numberOfSplits
                 && skipCurrentRound == that.skipCurrentRound
                 && splitIndex == that.splitIndex
-                && tieringRoundTimestamp == that.tieringRoundTimestamp;
+                && tieringRoundTimestamp == that.tieringRoundTimestamp
+                && baseLakeSnapshotId == that.baseLakeSnapshotId;
     }
 
     @Override
@@ -215,6 +232,7 @@ public abstract class TieringSplit implements Serializable {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                baseLakeSnapshotId);
     }
 }

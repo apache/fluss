@@ -117,6 +117,28 @@ final class LocalSegmentTTLTest extends ReplicaTestBase {
     }
 
     @Test
+    void testRetainUntieredLogOfLakeTable() throws Exception {
+        TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID, 0);
+        makeLogTableAsLeader(tableBucket, false);
+        Replica replica = replicaManager.getReplicaOrException(tableBucket);
+        LogTablet logTablet = replica.getLogTablet();
+        updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "true");
+
+        addMultiSegmentsToLogTablet(logTablet, 5);
+        manualClock.advanceTime(Duration.ofHours(2));
+        logManager.cleanupExpiredLocalLogSegments();
+        assertThat(logTablet.localLogStartOffset()).isEqualTo(0L);
+
+        logTablet.updateLakeLogEndOffset(25L);
+        logManager.cleanupExpiredLocalLogSegments();
+        assertThat(logTablet.localLogStartOffset()).isEqualTo(20L);
+
+        updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "false");
+        logManager.cleanupExpiredLocalLogSegments();
+        assertThat(logTablet.localLogStartOffset()).isEqualTo(40L);
+    }
+
+    @Test
     void testLogTtlRemainsEffectiveWhenRemoteLogDisabled() throws Exception {
         TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID, 0);
         makeLogTableAsLeader(tableBucket, false);

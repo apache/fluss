@@ -41,6 +41,7 @@ import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.types.VariantType;
 
 /**
  * Convert from Paimon's data type to Fluss's data type (inverse of {@link
@@ -160,6 +161,11 @@ public class PaimonDataTypeToFlussDataType
             }
         }
         return withNullability(builder.build(), rowType);
+    }
+
+    @Override
+    public org.apache.fluss.types.DataType visit(VariantType variantType) {
+        return withNullability(DataTypes.VARIANT(), variantType);
     }
 
     @Override

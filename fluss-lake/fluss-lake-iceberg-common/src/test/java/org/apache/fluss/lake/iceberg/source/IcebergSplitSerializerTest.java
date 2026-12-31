@@ -77,7 +77,8 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
         table.refresh();
         Snapshot snapshot = table.currentSnapshot();
 
-        LakeSource<IcebergSplit> lakeSource = lakeStorage.createLakeSource(tablePath);
+        LakeSource<IcebergSplit> lakeSource =
+                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
         List<IcebergSplit> plan = lakeSource.createPlanner(snapshot::snapshotId).plan();
 
         IcebergSplit originalIcebergSplit = plan.get(0);
@@ -107,17 +108,16 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
         for (int version = TestingGoldenFiles.firstReadableVersion();
                 version <= serializer.getVersion();
                 version++) {
-            IcebergSplit deserialized =
-                    serializer.deserialize(version, TestingGoldenFiles.read(SPLIT_DIR, version));
-            assertSplitEquals(deserialized, expected);
+            for (byte[] golden : TestingGoldenFiles.readAll(SPLIT_DIR, version).values()) {
+                assertSplitEquals(serializer.deserialize(version, golden), expected);
+            }
         }
     }
 
     @Test
     void testCurrentVersionMatchesGoldenFile() throws Exception {
-        // other Iceberg versions write the Iceberg objects in the JSON differently
         assumeThat(TestingGoldenFiles.isGoldenIcebergVersion())
-                .as("the golden files were written with another Iceberg version")
+                .as("no golden files were written with this Iceberg version")
                 .isTrue();
         // the current format must not change without bumping the version
         assertThat(serializer.serialize(goldenSplit()))
@@ -131,7 +131,9 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
                 .isTrue();
 
         IcebergSplit goldenSplit = goldenSplit();
-        TestingGoldenFiles.write(SPLIT_DIR, 1, InstantiationUtils.serializeObject(goldenSplit));
+        if (TestingGoldenFiles.firstReadableVersion() == 1) {
+            TestingGoldenFiles.write(SPLIT_DIR, 1, InstantiationUtils.serializeObject(goldenSplit));
+        }
         TestingGoldenFiles.write(
                 SPLIT_DIR, serializer.getVersion(), serializer.serialize(goldenSplit));
     }
@@ -159,7 +161,8 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
         table.refresh();
         Snapshot snapshot = table.currentSnapshot();
 
-        LakeSource<IcebergSplit> lakeSource = lakeStorage.createLakeSource(tablePath);
+        LakeSource<IcebergSplit> lakeSource =
+                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
         List<IcebergSplit> plan = lakeSource.createPlanner(snapshot::snapshotId).plan();
 
         IcebergSplit original = plan.get(0);
@@ -194,6 +197,16 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
         assertThatThrownBy(() -> serializer.deserialize(2, "{}".getBytes()))
                 .isInstanceOf(IOException.class)
                 .hasStackTraceContaining("Missing field");
+    }
+
+    @Test
+    void testRejectsVersion1OfAnotherIcebergVersion() {
+        assumeThat(TestingGoldenFiles.firstReadableVersion())
+                .as("this Iceberg version reads version 1")
+                .isEqualTo(2);
+        assertThatThrownBy(() -> serializer.deserialize(1, new byte[0]))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Cannot restore a lake split of serializer version 1");
     }
 
     @Test

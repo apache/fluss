@@ -38,15 +38,15 @@ use arrow::{
 };
 use arrow_schema::ArrowError::ParseError;
 use arrow_schema::SchemaRef;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use arrow_schema::{DataType as ArrowDataType, Field};
 use byteorder::WriteBytesExt;
 use byteorder::{ByteOrder, LittleEndian};
-use crc32c::crc32c;
 use std::{
     cell::Cell,
     collections::HashMap,
-    io::{Cursor, Write},
-    sync::Arc,
+    io::Cursor,
+    sync::{Arc, OnceLock},
 };
 
 use super::log_record_batch::*;
@@ -94,6 +94,10 @@ pub(crate) struct MemoryLogRecordsArrowBuilder {
     statistics: Option<(RowType, Vec<usize>)>,
     /// Per-schema estimate of the serialized statistics size.
     estimated_statistics_size: usize,
+    /// Finishing the Arrow column builders consumes their rows. Retries must reuse these bytes.
+    built_records: Option<Bytes>,
+    /// Coalesce writer state changes until the next send.
+    header_dirty: bool,
 }
 
 /// Table-level configuration for building Arrow log batches, shared by
@@ -129,6 +133,7 @@ pub(crate) struct PrebuiltRecordBatchBuilder {
     row_type: RowType,
     arrow_record_batch: Option<Arc<RecordBatch>>,
     records_count: i32,
+    estimated_body_size: usize,
 }
 
 impl PrebuiltRecordBatchBuilder {
@@ -137,6 +142,7 @@ impl PrebuiltRecordBatchBuilder {
             row_type,
             arrow_record_batch: None,
             records_count: 0,
+            estimated_body_size: 0,
         }
     }
 }
@@ -159,7 +165,15 @@ impl ArrowRecordBatchInnerBuilder for PrebuiltRecordBatchBuilder {
             record_batch.as_ref(),
             &self.row_type,
         )?);
+        // IPC writes logical data, not unused buffer capacity or array objects.
+        // Cache this per batch so size checks do not reconstruct ArrayData.
+        let estimated_body_size = record_batch
+            .columns()
+            .iter()
+            .map(|column| column.to_data().get_slice_memory_size())
+            .sum::<std::result::Result<usize, _>>()?;
         self.records_count = record_batch.num_rows() as i32;
+        self.estimated_body_size = estimated_body_size;
         self.arrow_record_batch = Some(record_batch);
         Ok(true)
     }
@@ -178,10 +192,7 @@ impl ArrowRecordBatchInnerBuilder for PrebuiltRecordBatchBuilder {
     }
 
     fn estimated_size_in_bytes(&self) -> usize {
-        self.arrow_record_batch
-            .as_ref()
-            .map(|batch| batch.get_array_memory_size())
-            .unwrap_or(0)
+        self.estimated_body_size
     }
 }
 
@@ -355,6 +366,8 @@ impl MemoryLogRecordsArrowBuilder {
             estimated_compression_ratio,
             statistics,
             estimated_statistics_size,
+            built_records: None,
+            header_dirty: false,
         })
     }
 
@@ -367,6 +380,12 @@ impl MemoryLogRecordsArrowBuilder {
     }
 
     pub fn append(&mut self, record: &WriteRecord) -> Result<bool> {
+        if self.is_closed {
+            return Err(Error::UnexpectedError {
+                message: "Cannot append to a closed Arrow log batch".to_string(),
+                source: None,
+            });
+        }
         match &record.record() {
             Record::Log(log_write_record) => match log_write_record {
                 LogWriteRecord::InternalRow(row) => {
@@ -433,18 +452,34 @@ impl MemoryLogRecordsArrowBuilder {
         self.is_closed
     }
 
+    /// Stop appends at drain time. The sender builds the batch when preparing
+    /// the request so it can report encoding failures to the pending writes.
     pub fn close(&mut self) {
         self.is_closed = true;
     }
 
+    #[cfg(test)]
     pub fn build(&mut self) -> Result<Vec<u8>> {
-        // The header and CRC offsets below assume the V0/V1 layout without V2's leader epoch.
+        Ok(self.build_bytes()?.to_vec())
+    }
+
+    /// Seals the batch on the first build. Later builds only update the writer
+    /// state and CRC if a retry needs a different header.
+    pub fn build_bytes(&mut self) -> Result<Bytes> {
+        if let Some(bytes) = &mut self.built_records {
+            if self.header_dirty {
+                rewrite_log_batch_writer_state(bytes, self.writer_id, self.batch_sequence)?;
+                self.header_dirty = false;
+            }
+            return Ok(bytes.clone());
+        }
+
+        // Client writers emit V0 or V1. V2 adds a server-side leader epoch.
         debug_assert!(self.magic < LOG_MAGIC_VALUE_V2);
 
         // Capture uncompressed body size before serialization for compression ratio update.
         let uncompressed_body_size = self.arrow_record_batch_builder.estimated_size_in_bytes();
 
-        // serialize arrow batch
         let mut arrow_batch_bytes = vec![];
         let table_schema = self.arrow_record_batch_builder.schema();
         let compression_type = self.arrow_compression_info.get_compression_type();
@@ -456,12 +491,11 @@ impl MemoryLogRecordsArrowBuilder {
             write_option?,
         )?;
 
-        // get header len
-        let header = writer.get_ref().len();
+        // Fluss readers resolve the schema by ID, so omit the IPC schema message.
+        let schema_len = writer.get_ref().len();
         let record_batch = self.arrow_record_batch_builder.build_arrow_record_batch()?;
         writer.write(record_batch.as_ref())?;
-        // get real arrow batch bytes (metadata + body, potentially compressed)
-        let real_arrow_batch_bytes = &arrow_batch_bytes[header..];
+        let ipc_payload = &arrow_batch_bytes[schema_len..];
 
         // Update compression ratio estimator with actual ratio.
         // The serialized bytes include metadata + compressed body. Subtract
@@ -469,9 +503,7 @@ impl MemoryLogRecordsArrowBuilder {
         if uncompressed_body_size > 0
             && self.arrow_compression_info.compression_type != ArrowCompressionType::None
         {
-            let compressed_body_size = real_arrow_batch_bytes
-                .len()
-                .saturating_sub(self.ipc_overhead);
+            let compressed_body_size = ipc_payload.len().saturating_sub(self.ipc_overhead);
             let actual_ratio = compressed_body_size as f32 / uncompressed_body_size as f32;
             self.compression_ratio_estimator
                 .update_estimation(actual_ratio);
@@ -495,26 +527,19 @@ impl MemoryLogRecordsArrowBuilder {
             None => Vec::new(),
         };
 
-        // now, write batch header, statistics and arrow batch
         let header_size = self.header_size();
         let mut batch_bytes =
-            vec![0u8; header_size + statistics_bytes.len() + real_arrow_batch_bytes.len()];
-        // write batch header
-        self.write_batch_header(&mut batch_bytes[..], statistics_bytes.len())?;
+            Vec::with_capacity(header_size + statistics_bytes.len() + ipc_payload.len());
+        batch_bytes.resize(header_size, 0);
+        batch_bytes.extend_from_slice(&statistics_bytes);
+        batch_bytes.extend_from_slice(ipc_payload);
+        self.write_batch_header(&mut batch_bytes, statistics_bytes.len())?;
+        write_batch_crc(&mut batch_bytes);
 
-        // write statistics and arrow batch bytes
-        let mut cursor = Cursor::new(&mut batch_bytes[..]);
-        cursor.set_position(header_size as u64);
-        cursor.write_all(&statistics_bytes)?;
-        cursor.write_all(real_arrow_batch_bytes)?;
-
-        let calcute_crc_bytes = &cursor.get_ref()[SCHEMA_ID_OFFSET..];
-        // then update crc
-        let crc = crc32c(calcute_crc_bytes);
-        cursor.set_position(CRC_OFFSET as u64);
-        cursor.write_u32::<LittleEndian>(crc)?;
-
-        Ok(batch_bytes.to_vec())
+        let bytes = Bytes::from(batch_bytes);
+        self.built_records = Some(bytes.clone());
+        self.is_closed = true;
+        Ok(bytes)
     }
 
     fn write_batch_header(&self, buffer: &mut [u8], statistics_length: usize) -> Result<()> {
@@ -532,14 +557,22 @@ impl MemoryLogRecordsArrowBuilder {
         )
     }
 
-    pub fn set_writer_state(&mut self, writer_id: i64, batch_base_sequence: i32) {
+    pub fn set_writer_state(&mut self, writer_id: i64, batch_sequence: i32) {
+        if self.built_records.is_some()
+            && (self.writer_id != writer_id || self.batch_sequence != batch_sequence)
+        {
+            self.header_dirty = true;
+        }
         self.writer_id = writer_id;
-        self.batch_sequence = batch_base_sequence;
+        self.batch_sequence = batch_sequence;
     }
 
-    /// Estimated bytes written: header, statistics estimate (V1), Arrow IPC
-    /// metadata and estimated compressed body.
+    /// Returns the exact serialized size once built, even if a header update is pending.
+    /// Before then, estimates the statistics and compressed body alongside the header and IPC metadata.
     pub fn estimated_size_in_bytes(&self) -> usize {
+        if let Some(ref bytes) = self.built_records {
+            return bytes.len();
+        }
         let body = self.arrow_record_batch_builder.estimated_size_in_bytes();
         let estimated_body = self.estimated_compressed_size(body);
         self.header_size() + self.estimated_statistics_size + self.ipc_overhead + estimated_body
@@ -612,32 +645,20 @@ pub trait ToArrow {
     fn append_to(&self, builder: &mut dyn ArrayBuilder) -> Result<()>;
 }
 
-/// Parse an Arrow IPC message from a byte slice.
-///
-/// Server returns RecordBatch message (without Schema message) in the encapsulated message format.
-/// Format: [continuation: 4 bytes (0xFFFFFFFF)][metadata_size: 4 bytes][RecordBatch metadata][body]
-///
-/// This format is documented at:
-/// https://arrow.apache.org/docs/format/Columnar.html#encapsulated-message-format
-///
-/// # Arguments
-/// * `data` - The byte slice containing the IPC message.
-///
-/// # Returns
-/// Returns `Ok((batch_metadata, body_buffer, version))` on success:
-/// - `batch_metadata`: The RecordBatch metadata from the IPC message.
-/// - `body_buffer`: The buffer containing the record batch body data.
-/// - `version`: The Arrow IPC metadata version.
-///
-/// Returns `Err(arrow_error)` on errors
-/// - `arrow_error`: Error details e.g. malformed, too short or bad continuation marker.
-fn parse_ipc_message(
-    data: &Bytes,
-) -> Result<(
-    arrow::ipc::RecordBatch<'_>,
-    Buffer,
-    arrow::ipc::MetadataVersion,
-)> {
+pub(super) fn ipc_buffer_range(
+    buffer: &arrow::ipc::Buffer,
+    body_length: usize,
+) -> Result<(usize, usize)> {
+    let invalid = || ParseError("Invalid Arrow IPC buffer range".into());
+    let offset = usize::try_from(buffer.offset()).map_err(|_| invalid())?;
+    let size = usize::try_from(buffer.length()).map_err(|_| invalid())?;
+    if offset > body_length || size > body_length - offset {
+        return Err(invalid().into());
+    }
+    Ok((offset, size))
+}
+
+fn ipc_header(data: &[u8]) -> Result<(arrow::ipc::Message<'_>, usize)> {
     const CONTINUATION_MARKER: u32 = 0xFFFFFFFF;
 
     if data.len() < 8 {
@@ -653,7 +674,7 @@ fn parse_ipc_message(
         )))?
     }
 
-    if data.len() < 8 + metadata_size {
+    if metadata_size > data.len() - 8 {
         Err(ParseError(format!(
             "Invalid data length. Remaining data length {} is shorter than specified size {}",
             data.len() - 8,
@@ -663,14 +684,46 @@ fn parse_ipc_message(
 
     let metadata_bytes = &data[8..8 + metadata_size];
     let message = root_as_message(metadata_bytes).map_err(|err| ParseError(err.to_string()))?;
+    let body_start = (8 + metadata_size)
+        .checked_next_multiple_of(8)
+        .ok_or_else(|| ParseError("Invalid Arrow IPC body offset".into()))?;
+    Ok((message, body_start))
+}
+
+fn parse_ipc_message(
+    data: &Bytes,
+) -> Result<(
+    arrow::ipc::RecordBatch<'_>,
+    Buffer,
+    arrow::ipc::MetadataVersion,
+)> {
+    let (message, body_start) = ipc_header(data)?;
+    batch_body(data, message, body_start)
+}
+
+fn batch_body<'a>(
+    data: &Bytes,
+    message: arrow::ipc::Message<'a>,
+    body_start: usize,
+) -> Result<(
+    arrow::ipc::RecordBatch<'a>,
+    Buffer,
+    arrow::ipc::MetadataVersion,
+)> {
     let batch_metadata = message
         .header_as_record_batch()
-        .ok_or(ParseError(String::from("Not a record batch")))?;
-
-    let metadata_padded_size = (metadata_size + 7) & !7;
-    let body_start = 8 + metadata_padded_size;
+        .ok_or_else(|| ParseError("Not a record batch".into()))?;
+    let body_length = usize::try_from(message.bodyLength())
+        .ok()
+        .filter(|&length| body_start <= data.len() && length <= data.len() - body_start)
+        .ok_or_else(|| ParseError("Invalid Arrow IPC body length".into()))?;
+    if let Some(buffers) = batch_metadata.buffers() {
+        for buffer in buffers {
+            ipc_buffer_range(buffer, body_length)?;
+        }
+    }
     // Slicing the `Bytes` bumps a refcount; `Buffer::from(&[u8])` would copy.
-    let body_buffer = Buffer::from(data.slice(body_start..));
+    let body_buffer = Buffer::from(data.slice(body_start..body_start + body_length));
 
     Ok((batch_metadata, body_buffer, message.version()))
 }
@@ -678,7 +731,7 @@ fn parse_ipc_message(
 /// Drops what does not change how a value is read: nested field names, which
 /// readers take by position, nullability, which `check_not_null` covers, and the
 /// name of a timestamp's zone.
-fn erase_read_irrelevant(data_type: &ArrowDataType) -> ArrowDataType {
+pub(super) fn erase_read_irrelevant(data_type: &ArrowDataType) -> ArrowDataType {
     // Arrow names the list element and the map entries struct itself; builders
     // disagree on what to call them, and nothing is identified by them.
     let anonymous =
@@ -961,20 +1014,30 @@ pub(crate) fn write_batch_header_fields(
     Ok(())
 }
 
-pub fn to_arrow_schema(fluss_schema: &RowType) -> Result<SchemaRef> {
-    let fields: Result<Vec<Field>> = fluss_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            Ok(Field::new(
-                f.name(),
-                to_arrow_type(f.data_type())?,
-                f.data_type().is_nullable(),
-            ))
-        })
-        .collect();
+pub(super) const VARIANT_EXTENSION: &str = "arrow.parquet.variant";
 
-    Ok(SchemaRef::new(arrow_schema::Schema::new(fields?)))
+fn to_arrow_field(name: &str, ty: &DataType) -> Result<Field> {
+    let field = Field::new(name, to_arrow_type(ty)?, ty.is_nullable());
+    if matches!(ty, DataType::Variant(_)) {
+        return Ok(field.with_metadata(HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.into(), VARIANT_EXTENSION.into()),
+            (EXTENSION_TYPE_METADATA_KEY.into(), String::new()),
+        ])));
+    }
+    Ok(field)
+}
+
+fn arrow_fields(row: &RowType) -> Result<Vec<Field>> {
+    row.fields()
+        .iter()
+        .map(|f| to_arrow_field(f.name(), f.data_type()))
+        .collect()
+}
+
+pub fn to_arrow_schema(fluss_schema: &RowType) -> Result<SchemaRef> {
+    Ok(Arc::new(arrow_schema::Schema::new(arrow_fields(
+        fluss_schema,
+    )?)))
 }
 
 pub fn to_arrow_type(fluss_type: &DataType) -> Result<ArrowDataType> {
@@ -1068,19 +1131,24 @@ pub fn to_arrow_type(fluss_type: &DataType) -> Result<ArrowDataType> {
                 })?;
             ArrowDataType::FixedSizeBinary(length)
         }
+        DataType::Variant(_) => ArrowDataType::Struct(
+            vec![
+                Field::new("metadata", ArrowDataType::Binary, false),
+                Field::new("value", ArrowDataType::Binary, true),
+            ]
+            .into(),
+        ),
         DataType::Array(array_type) => ArrowDataType::List(
-            Field::new_list_field(
-                to_arrow_type(array_type.get_element_type())?,
-                array_type.get_element_type().is_nullable(),
-            )
+            to_arrow_field(
+                Field::LIST_FIELD_DEFAULT_NAME,
+                array_type.get_element_type(),
+            )?
             .into(),
         ),
         DataType::Map(map_type) => {
-            let key_type = to_arrow_type(map_type.key_type())?;
-            let value_type = to_arrow_type(map_type.value_type())?;
             let entry_fields = vec![
-                Field::new("key", key_type, map_type.key_type().is_nullable()),
-                Field::new("value", value_type, map_type.value_type().is_nullable()),
+                to_arrow_field("key", map_type.key_type())?,
+                to_arrow_field("value", map_type.value_type())?,
             ];
             ArrowDataType::Map(
                 Arc::new(Field::new(
@@ -1091,27 +1159,19 @@ pub fn to_arrow_type(fluss_type: &DataType) -> Result<ArrowDataType> {
                 false,
             )
         }
-        DataType::Row(row_type) => {
-            let fields: Result<Vec<Field>> = row_type
-                .fields()
-                .iter()
-                .map(|f| {
-                    Ok(Field::new(
-                        f.name(),
-                        to_arrow_type(f.data_type())?,
-                        f.data_type().is_nullable(),
-                    ))
-                })
-                .collect();
-            ArrowDataType::Struct(arrow_schema::Fields::from(fields?))
-        }
+        DataType::Row(row_type) => ArrowDataType::Struct(arrow_fields(row_type)?.into()),
     })
 }
 
 /// Like `from_arrow_type`, but also reads the Field's nullability —
 /// Arrow stores it on the Field wrapper, not the leaf data type.
 pub fn from_arrow_field(field: &arrow_schema::Field) -> Result<DataType> {
-    let mut dt = from_arrow_type(field.data_type())?;
+    let mut dt = if field.extension_type_name() == Some(VARIANT_EXTENSION) {
+        super::variant::validate_storage(field)?;
+        crate::metadata::DataTypes::variant()
+    } else {
+        from_arrow_type(field.data_type())?
+    };
     if !field.is_nullable() {
         dt = dt.as_non_nullable();
     }
@@ -1234,10 +1294,70 @@ pub struct ReadContext {
 }
 
 #[derive(Clone)]
-struct DecodePlan {
+pub(super) struct DecodePlan {
+    // No allocation or lock for readers that only encounter plain IPC batches.
+    physical: OnceLock<Arc<arc_swap::ArcSwapOption<PhysicalPlan>>>,
+    file_read_plan: Option<super::arrow_file::FileReadPlan>,
     schema: SchemaRef,
     columns: Option<Vec<usize>>,
     alignment: Option<Arc<[i32]>>,
+}
+
+pub(super) struct PhysicalPlan {
+    // Copy only the schema message: retaining a Bytes slice would pin the whole fetch.
+    header: Box<[u8]>,
+    schema: SchemaRef,
+    pub(super) file: Option<super::arrow_file::FileReadPlan>,
+}
+
+pub(super) enum Header<'a> {
+    Schema(Arc<PhysicalPlan>),
+    Batch(arrow::ipc::Message<'a>, usize),
+}
+
+impl DecodePlan {
+    pub(super) fn header<'a>(&self, data: &'a [u8]) -> Result<Header<'a>> {
+        // Layouts can change without a table schema change, even between adjacent batches.
+        if let Some(plan) = self.physical.get().and_then(|last| last.load_full()) {
+            if data.starts_with(&plan.header) {
+                return Ok(Header::Schema(plan));
+            }
+        }
+        let (message, len) = ipc_header(data)?;
+        let Some(ipc) = message.header_as_schema() else {
+            return Ok(Header::Batch(message, len));
+        };
+        if message.bodyLength() != 0 || len > data.len() {
+            return Err(ParseError("Unexpected Arrow schema body".into()).into());
+        }
+        let schema = super::variant::physical_schema(ipc, &self.schema)?;
+        let plan = Arc::new(PhysicalPlan {
+            header: data[..len].into(),
+            file: super::arrow_file::FileReadPlan::new(&schema, self.columns.as_deref()),
+            schema,
+        });
+        self.physical
+            .get_or_init(Default::default)
+            .store(Some(plan.clone()));
+        Ok(Header::Schema(plan))
+    }
+}
+
+// A selective file read has already consumed the schema. Keep its plan with the
+// compacted data even if another bucket replaces the context's cached layout.
+#[derive(Clone)]
+pub(crate) struct IpcData {
+    pub(super) bytes: Bytes,
+    pub(super) physical: Option<Arc<PhysicalPlan>>,
+}
+
+impl From<Bytes> for IpcData {
+    fn from(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            physical: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1259,6 +1379,8 @@ impl ReadContext {
             projection: None,
             fluss_row_type: None,
             decode_plan: DecodePlan {
+                physical: OnceLock::new(),
+                file_read_plan: None,
                 schema: arrow_schema,
                 columns: None,
                 alignment: None,
@@ -1281,6 +1403,32 @@ impl ReadContext {
 
     pub(crate) fn row_type_arc(&self) -> Arc<RowType> {
         self.row_type.clone()
+    }
+
+    /// FileLogProjection sends only positions present at write time, in storage
+    /// order. Convert the ID-based mapping to indexes in that smaller batch.
+    pub(crate) fn with_server_projection(
+        mut self,
+        target: SchemaRef,
+        positions: &[usize],
+        mapping: &[i32],
+    ) -> Result<Self> {
+        let width = self.decode_plan.schema.fields().len();
+        let mut stored: Vec<_> = positions.iter().copied().filter(|&i| i < width).collect();
+        stored.sort_unstable();
+        stored.dedup();
+        let mut alignment = mapping.to_vec();
+        for index in &mut alignment {
+            if *index != UNEXIST_MAPPING {
+                *index = stored.binary_search(&(*index as usize)).map_err(|_| {
+                    Error::RowConvertError {
+                        message: format!("Server projection omitted source column {index}"),
+                    }
+                })? as i32;
+            }
+        }
+        self.decode_plan.schema = Self::project_schema(self.decode_plan.schema, &stored)?;
+        Ok(self.with_target_schema_alignment(target, alignment.into(), false))
     }
 
     pub(crate) fn with_target_schema_alignment(
@@ -1322,6 +1470,7 @@ impl ReadContext {
                 }),
             "schema alignment source and target types must match"
         );
+        self.decode_plan.physical = OnceLock::new();
         self.decode_plan.columns = None;
         let schema_alignment = if is_from_remote {
             let source_projection: Vec<_> = schema_alignment
@@ -1358,6 +1507,10 @@ impl ReadContext {
         };
         self.target_schema = target_schema;
         self.decode_plan.alignment = Some(schema_alignment);
+        self.decode_plan.file_read_plan = super::arrow_file::FileReadPlan::new(
+            &self.decode_plan.schema,
+            self.decode_plan.columns.as_deref(),
+        );
         self
     }
 
@@ -1410,6 +1563,8 @@ impl ReadContext {
             }),
             fluss_row_type: None,
             decode_plan: DecodePlan {
+                physical: OnceLock::new(),
+                file_read_plan: super::arrow_file::FileReadPlan::new(&schema, columns.as_deref()),
                 schema,
                 columns,
                 alignment,
@@ -1451,30 +1606,112 @@ impl ReadContext {
             .map(|p| p.ordered_fields.as_slice())
     }
 
-    pub(crate) fn record_batch(&self, data: Bytes) -> Result<RecordBatch> {
-        let (batch_metadata, body_buffer, version) = parse_ipc_message(&data)?;
-        let record_batch = read_record_batch(
+    pub(crate) fn can_prune_file(&self) -> bool {
+        self.decode_plan.file_read_plan.is_some()
+    }
+
+    pub(crate) fn read_projected_ipc(
+        &self,
+        length: usize,
+        read: impl FnMut(usize, &mut [u8]) -> Result<()>,
+    ) -> Result<Option<IpcData>> {
+        self.decode_plan
+            .file_read_plan
+            .as_ref()
+            .map(|plan| plan.read(length, read, &self.decode_plan))
+            .transpose()
+    }
+
+    pub(crate) fn record_batch(&self, data: impl Into<IpcData>) -> Result<RecordBatch> {
+        let (batch, logical) = self.decode(data.into())?;
+        match logical {
+            Some(schema) => super::variant::restore(batch, schema),
+            None => Ok(batch),
+        }
+    }
+
+    pub(super) fn row_reader(&self, data: IpcData) -> Result<ArrowReader> {
+        let (batch, logical) = self.decode(data)?;
+        let row_type = self.fluss_row_type.as_ref().unwrap_or(&self.row_type);
+        let typed = TypedBatch::from_scan(&batch, row_type, logical)?;
+        Ok(ArrowReader {
+            batch: Arc::new(typed),
+        })
+    }
+
+    // Both APIs align the physical columns first. Only the batch API needs
+    // the logical VARIANT representation before returning to the caller.
+    fn decode(&self, data: IpcData) -> Result<(RecordBatch, Option<&SchemaRef>)> {
+        let plan = &self.decode_plan;
+        let bytes = &data.bytes;
+        let (physical, (batch_metadata, body_buffer, version)) = match data.physical {
+            Some(prepared) => (Some(prepared), parse_ipc_message(bytes)?),
+            None => match plan.header(bytes)? {
+                Header::Schema(prepared) => {
+                    let (batch, offset) = ipc_header(&bytes[prepared.header.len()..])?;
+                    let body = batch_body(bytes, batch, prepared.header.len() + offset)?;
+                    (Some(prepared), body)
+                }
+                Header::Batch(batch, offset) => (None, batch_body(bytes, batch, offset)?),
+            },
+        };
+        let schema = if let Some(layout) = &physical {
+            layout.schema.clone()
+        } else {
+            if let Some(file) = &plan.file_read_plan {
+                file.validate_layout(&batch_metadata)?;
+            }
+            plan.schema.clone()
+        };
+        let batch = read_record_batch(
             &body_buffer,
             batch_metadata,
-            self.decode_plan.schema.clone(),
+            schema,
             &HashMap::new(),
-            self.decode_plan.columns.as_deref(),
+            plan.columns.as_deref(),
             &version,
         )?;
-        match &self.decode_plan.alignment {
-            Some(alignment) => {
-                align_record_batch_to_schema(record_batch, self.target_schema.clone(), alignment)
+        let batch = if let Some(mapping) = &plan.alignment {
+            let mut target = self.target_schema.clone();
+            if physical.is_some() {
+                // Keep the physical columns, filling missing ones with typed NULLs.
+                let mut fields = target.fields.to_vec();
+                for (field, &index) in fields.iter_mut().zip(mapping.iter()) {
+                    if index != UNEXIST_MAPPING {
+                        *field = batch.schema_ref().fields[index as usize].clone();
+                    }
+                }
+                target = Arc::new(arrow_schema::Schema::new(fields));
             }
-            None => Ok(record_batch),
-        }
+            align_record_batch_to_schema(batch, target, mapping)?
+        } else {
+            batch
+        };
+        let logical = (physical.is_some() && batch.schema_ref() != &self.target_schema)
+            .then_some(&self.target_schema);
+        Ok((batch, logical))
     }
 }
 
-fn align_record_batch_to_schema(
+/// Aligns columns to a target schema using source indexes; `-1` fills a missing
+/// column with nulls. Callers resolve field identity before constructing the mapping.
+/// Incompatible types and nullability are rejected by Arrow validation.
+#[doc(hidden)]
+pub fn align_record_batch_to_schema(
     record_batch: RecordBatch,
     target_schema: SchemaRef,
     schema_alignment: &[i32],
 ) -> Result<RecordBatch> {
+    if schema_alignment.len() != target_schema.fields().len()
+        || schema_alignment.iter().any(|index| {
+            *index != UNEXIST_MAPPING
+                && (*index < 0 || *index as usize >= record_batch.num_columns())
+        })
+    {
+        return Err(crate::error::Error::IllegalArgument {
+            message: "invalid Arrow schema alignment".into(),
+        });
+    }
     if schema_alignment.len() == record_batch.num_columns()
         && schema_alignment.len() == target_schema.fields().len()
         && schema_alignment
@@ -1572,6 +1809,19 @@ pub struct ArrowReader {
 }
 
 impl ArrowReader {
+    pub(super) fn columns(&self) -> &[crate::row::column_vector::TypedColumn] {
+        &self.batch.columns
+    }
+
+    pub(super) fn projected(
+        columns: Vec<crate::row::column_vector::TypedColumn>,
+        num_rows: usize,
+    ) -> Self {
+        Self {
+            batch: Arc::new(TypedBatch::projected(columns, num_rows)),
+        }
+    }
+
     pub fn new(record_batch: Arc<RecordBatch>, row_type: Arc<RowType>) -> Result<Self> {
         Self::new_with_fluss_row_type(record_batch, row_type, None)
     }
@@ -2367,6 +2617,114 @@ mod tests {
     }
 
     #[test]
+    fn file_projection_rejects_invalid_metadata_before_reading_buffers() -> Result<()> {
+        let row_type = RowType::new(vec![
+            DataField::new("id", DataTypes::int(), None),
+            DataField::new("unused", DataTypes::int(), None),
+        ]);
+        let schema = to_arrow_schema(&row_type)?;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![1])),
+                Arc::new(arrow::array::Int32Array::from(vec![2])),
+            ],
+        )?;
+        let data = encode_projection_batch(&batch, None)?;
+        let context = ReadContext::with_projection_pushdown(
+            schema,
+            Arc::new(row_type.project(&[0])?),
+            vec![0],
+            true,
+        )?;
+        let metadata_size = LittleEndian::read_u32(&data[4..8]) as usize;
+        let message = root_as_message(&data[8..8 + metadata_size]).unwrap();
+        let metadata = message.header_as_record_batch().unwrap();
+        let buffers = metadata.buffers().unwrap();
+        let buffers_offset = buffers.bytes().as_ptr() as usize - data.as_ptr() as usize;
+        let nodes_offset =
+            metadata.nodes().unwrap().bytes().as_ptr() as usize - data.as_ptr() as usize;
+        let mut cases = vec![data.slice(..7), data.slice(..data.len() - 1)];
+        for (offset, value) in [
+            (4, u32::MAX),
+            (buffers_offset - 4, 0),
+            (nodes_offset - 4, 0),
+        ] {
+            let mut invalid = data.to_vec();
+            LittleEndian::write_u32(&mut invalid[offset..offset + 4], value);
+            cases.push(Bytes::from(invalid));
+        }
+        // Both selected and skipped buffer descriptors must stay inside this batch.
+        for index in [1, 3] {
+            for (offset, size) in [(-1, 4), (0, -1), (i64::MAX, 4), (0, i64::MAX)] {
+                let mut invalid = data.to_vec();
+                let descriptor = arrow::ipc::Buffer::new(offset, size);
+                let start = buffers_offset + index * 16;
+                invalid[start..start + 16].copy_from_slice(&descriptor.0);
+                let invalid = Bytes::from(invalid);
+                assert!(parse_ipc_message(&invalid).is_err());
+                cases.push(invalid);
+            }
+        }
+        for invalid in cases {
+            let result = context.read_projected_ipc(invalid.len(), |offset, buffer| {
+                assert!(offset + buffer.len() <= invalid.len());
+                assert!(
+                    offset + buffer.len() <= 8 + metadata_size,
+                    "invalid metadata must not read the body"
+                );
+                buffer.copy_from_slice(&invalid[offset..offset + buffer.len()]);
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(context.record_batch(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_projection_reads_only_selected_buffers() -> Result<()> {
+        let row_type = Arc::new(RowType::new(vec![
+            DataField::new("id", DataTypes::int(), None),
+            DataField::new("payload", DataTypes::string(), None),
+        ]));
+        let schema = to_arrow_schema(&row_type)?;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow::array::Int32Array::from(vec![1, 2])),
+                Arc::new(arrow::array::StringArray::from(vec!["x".repeat(65536); 2])),
+            ],
+        )?;
+        let data = encode_projection_batch(&batch, None)?;
+        let context = ReadContext::with_projection_pushdown(
+            schema,
+            Arc::new(row_type.project(&[0])?),
+            vec![0],
+            true,
+        )?;
+        let mut bytes_read = 0;
+        let selected = context
+            .read_projected_ipc(data.len(), |offset, buffer| {
+                bytes_read += buffer.len();
+                buffer.copy_from_slice(&data[offset..offset + buffer.len()]);
+                Ok(())
+            })?
+            .unwrap();
+        assert_eq!(
+            context.record_batch(selected.clone())?,
+            batch.project(&[0])?
+        );
+        assert!(
+            bytes_read < data.len() / 10,
+            "read {bytes_read} of {} bytes",
+            data.len()
+        );
+        assert!(selected.bytes.len() < data.len() / 10);
+        Ok(())
+    }
+
+    #[test]
     fn remote_decode_projection_preserves_columns_and_rows() -> Result<()> {
         let row_type = Arc::new(RowType::new(vec![
             DataField::new("id", DataTypes::int(), None),
@@ -2427,6 +2785,17 @@ mod tests {
                     )?;
                     let expected = batch.project(&fields)?;
                     assert_eq!(context.record_batch(data.clone())?, expected);
+                    let selected = context.read_projected_ipc(data.len(), |offset, buffer| {
+                        buffer.copy_from_slice(&data[offset..offset + buffer.len()]);
+                        Ok(())
+                    })?;
+                    assert_eq!(
+                        selected.is_some(),
+                        (0..schema.fields().len()).any(|index| !fields.contains(&index))
+                    );
+                    if let Some(selected) = selected {
+                        assert_eq!(context.record_batch(selected)?, expected);
+                    }
                     let mut ordered = fields.clone();
                     ordered.sort_unstable();
                     // Duplicate columns are rejected by TabletServer, not by this decoder.
@@ -2447,6 +2816,27 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn server_projection_preserves_rows_when_only_added_columns_are_requested() -> Result<()> {
+        let source = RowType::with_data_types(vec![DataTypes::int()]);
+        let output = Arc::new(RowType::with_data_types(vec![DataTypes::string()]));
+        let target = to_arrow_schema(&output)?;
+        let context = ReadContext::new(to_arrow_schema(&source)?, output, false)
+            .with_server_projection(target.clone(), &[1], &[UNEXIST_MAPPING])?;
+
+        // A nonempty projection can leave a historical batch with no stored columns.
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(arrow_schema::Schema::empty()),
+            vec![],
+            &arrow::array::RecordBatchOptions::new().with_row_count(Some(2)),
+        )?;
+        let decoded = context.record_batch(encode_projection_batch(&batch, None)?)?;
+        assert_eq!(decoded.schema(), target);
+        assert_eq!(decoded.num_rows(), 2);
+        assert_eq!(decoded.column(0).null_count(), 2);
         Ok(())
     }
 
@@ -2726,6 +3116,101 @@ mod tests {
     }
 
     #[test]
+    fn variant_extension_distinguishes_identical_storage_from_a_row() -> Result<()> {
+        use crate::metadata::JsonSerde;
+        let json = serde_json::json!({"type": "ARRAY", "element_type": {"type": "VARIANT", "nullable": false}});
+        let ty = DataType::deserialize_json(&json)?;
+        let field = to_arrow_field("items", &ty)?;
+        let ArrowDataType::List(item) = field.data_type() else {
+            panic!("expected list")
+        };
+        assert_eq!(item.extension_type_name(), Some("arrow.parquet.variant"));
+        assert_eq!(from_arrow_field(&field)?.serialize_json()?, json);
+        let plain = Field::new("plain", item.data_type().clone(), false);
+        assert!(matches!(from_arrow_field(&plain)?, DataType::Row(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn value_first_variant_uses_child_names() -> Result<()> {
+        use crate::row::{Datum, Variant};
+        use arrow::array::{AsArray, StructBuilder};
+        use arrow_schema::Schema;
+
+        let ty = DataTypes::variant();
+        let fields = vec![
+            Field::new("value", ArrowDataType::Binary, true),
+            Field::new("metadata", ArrowDataType::Binary, false),
+        ];
+        let mut builder = StructBuilder::from_fields(fields.clone(), 1);
+        let field = to_arrow_field("v", &ty)?.with_data_type(ArrowDataType::Struct(fields.into()));
+        let v = Variant::new(&[17, 0, 0], &[12, 42])?;
+        Datum::Variant(v.clone()).append_to(&mut builder, &ty, field.data_type())?;
+        let array = builder.finish();
+        let child = |name| {
+            array
+                .column_by_name(name)
+                .unwrap()
+                .as_binary::<i32>()
+                .value(0)
+        };
+        assert_eq!(child("value"), v.value.as_ref());
+        assert_eq!(child("metadata"), v.metadata.as_ref());
+
+        let batch =
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(array)])?;
+        let row = ColumnarRow::new(Arc::new(batch), Arc::new(RowType::new(vec![])), 0, None)?;
+        assert_eq!(row.get_variant(0)?, v);
+        Ok(())
+    }
+
+    #[test]
+    fn read_variant_from_projected_arrow_log() -> Result<()> {
+        use crate::row::Datum;
+        use crate::row::field_getter::FieldGetter;
+        use arrow::array::{BinaryArray, Int32Array};
+
+        let row = RowType::with_data_types_and_field_names(
+            vec![DataTypes::int(), DataTypes::variant()],
+            vec!["id", "v"],
+        );
+        let schema = to_arrow_schema(&row)?;
+        let payload = StructArray::from(vec![
+            (
+                Arc::new(Field::new("metadata", ArrowDataType::Binary, false)),
+                Arc::new(BinaryArray::from(vec![&[17, 0, 0][..]])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", ArrowDataType::Binary, true)),
+                Arc::new(BinaryArray::from(vec![&[12, 7][..]])) as ArrayRef,
+            ),
+        ]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![42])), Arc::new(payload)],
+        )?;
+        let bytes = encode_batch_bypassing_validation(&batch);
+        let ctx = ReadContext::with_projection_pushdown(
+            schema,
+            Arc::new(row.project(&[1])?),
+            vec![1],
+            true,
+        )?;
+        let log = LogRecordBatch::new(bytes.into());
+        let record = log.records(&ctx)?.next().unwrap();
+        let datum = FieldGetter::create(&DataTypes::variant(), 0)
+            .get_field(record.row())?
+            .into_owned();
+        drop(record);
+        let Datum::Variant(v) = datum else {
+            panic!("expected VARIANT")
+        };
+        assert_eq!(v.metadata.as_ref(), &[17, 0, 0]);
+        assert_eq!(v.value.as_ref(), &[12, 7]);
+        Ok(())
+    }
+
+    #[test]
     fn test_from_arrow_type_preserves_container_field_nullability() {
         let arrow_list = ArrowDataType::List(Arc::new(arrow_schema::Field::new(
             "item",
@@ -2782,6 +3267,281 @@ mod tests {
             from_arrow_type(&ArrowDataType::Date64).unwrap(),
             DataType::Date(_)
         ));
+    }
+
+    fn shredded_ipc(key: &str, fallback: Option<&[u8]>) -> Result<(RowType, Bytes)> {
+        use arrow::array::{BinaryArray, Int8Array, Int32Array};
+        let row = RowType::with_data_types_and_field_names(
+            vec![DataTypes::variant(), DataTypes::int()],
+            vec!["v", "id"],
+        );
+        let schema = to_arrow_schema(&row)?;
+        let field = |name: &str, array: ArrayRef, nullable| {
+            (
+                Arc::new(Field::new(name, array.data_type().clone(), nullable)),
+                array,
+            )
+        };
+        // x is split out of {"a":1,"x":7}. The second x is an object,
+        // so its fallback must retain its original dictionary IDs.
+        // Both the root and each pair may list their named children in any order.
+        let x = StructArray::from(vec![
+            field(
+                "typed_value",
+                Arc::new(Int8Array::from(vec![Some(7), None])),
+                true,
+            ),
+            field(
+                "value",
+                Arc::new(BinaryArray::from(vec![None, fallback])),
+                true,
+            ),
+        ]);
+        let typed = StructArray::from(vec![field(key, Arc::new(x), false)]);
+        // An unsorted dictionary may contain an empty field name, as in Flink.
+        let dictionary = &[1, 3, 0, 1, 2, 2, b'a', b'x'][..];
+        // The second dictionary omits x. Its duplicate names are legal when
+        // unsorted: appending x must leave z at index 2 in the nested object.
+        let partial = &[1, 3, 0, 1, 2, 3, b'a', b'a', b'z'][..];
+        let payload = StructArray::from(vec![
+            field("typed_value", Arc::new(typed), true),
+            field(
+                "metadata",
+                Arc::new(BinaryArray::from(vec![
+                    dictionary,
+                    if fallback.is_some() {
+                        partial
+                    } else {
+                        &[17, 0, 0]
+                    },
+                ])),
+                false,
+            ),
+            field(
+                "value",
+                Arc::new(BinaryArray::from(vec![
+                    fallback.map(|_| &[2, 1, 0, 0, 2, 12, 1][..]),
+                    None,
+                ])),
+                true,
+            ),
+        ]);
+        let physical = arrow_schema::Schema::new(vec![
+            schema
+                .field(0)
+                .clone()
+                .with_data_type(payload.data_type().clone()),
+            schema.field(1).clone(),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(physical),
+            vec![Arc::new(payload), Arc::new(Int32Array::from(vec![40, 41]))],
+        )?;
+        let mut out = StreamWriter::try_new(Vec::new(), batch.schema_ref())?;
+        out.write(&batch)?;
+        Ok((row, Bytes::copy_from_slice(out.get_ref())))
+    }
+
+    #[test]
+    fn row_scan_defers_only_the_requested_variant() -> Result<()> {
+        // The second row has both a readable id and a truncated fallback.
+        let (row, bytes) = shredded_ipc("x", Some(&[20]))?;
+        let schema = to_arrow_schema(&row)?;
+        let ctx = ReadContext::with_projection_pushdown(
+            schema,
+            Arc::new(row.project(&[1, 0])?),
+            vec![1, 0],
+            false,
+        )?;
+        let reader = ctx.row_reader(bytes.clone().into())?;
+        let bad = reader.read(1);
+        assert_eq!(bad.get_int(0)?, 41);
+        assert!(!bad.is_null_at(1)?);
+        let good = reader.read(0);
+        let value = good.get_variant(1)?;
+        assert_eq!(value.to_json()?, r#"{"a":1,"x":7}"#);
+        assert!(bad.get_variant(1).is_err());
+        assert_eq!(value.value.as_ptr(), good.get_variant(1)?.value.as_ptr());
+        assert!(ctx.record_batch(bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_file_keeps_its_layout_when_another_batch_arrives() -> Result<()> {
+        let (row, first) = shredded_ipc("x", Some(&[0]))?;
+        let (_, second) = shredded_ipc("y", Some(&[0]))?;
+        let ctx = ReadContext::with_projection_pushdown(
+            to_arrow_schema(&row)?,
+            Arc::new(row.project(&[0])?),
+            vec![0],
+            true,
+        )?;
+        let project = |bytes: &Bytes| -> Result<_> {
+            Ok(ctx
+                .read_projected_ipc(bytes.len(), |start, buf| {
+                    buf.copy_from_slice(&bytes[start..start + buf.len()]);
+                    Ok(())
+                })?
+                .unwrap())
+        };
+        let x = project(&first)?;
+        let again = project(&first)?;
+        assert!(Arc::ptr_eq(
+            x.physical.as_ref().unwrap(),
+            again.physical.as_ref().unwrap()
+        ));
+        let y = project(&second)?;
+        let rx = ctx.row_reader(x.clone())?.read(0);
+        let ry = ctx.row_reader(y)?.read(0);
+        assert_eq!(rx.get_variant(0)?.to_json()?, r#"{"a":1,"x":7}"#);
+        assert_eq!(ry.get_variant(0)?.to_json()?, r#"{"a":1,"y":7}"#);
+        assert_eq!(rx.get_record_batch().unwrap(), &ctx.record_batch(x)?);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_projection_checks_values_even_when_the_dictionary_repeats() -> Result<()> {
+        use crate::record::variant::Shredded;
+        use crate::row::column_vector::TypedColumn;
+        use arrow::array::{AsArray, BinaryArray, UInt32Array};
+
+        let (row, bytes) = shredded_ipc("x", None)?;
+        let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
+        let reader = ctx.row_reader(bytes.into())?;
+        let TypedColumn::Variant { array, value, .. } = &reader.columns()[0] else {
+            unreachable!()
+        };
+        // Start with an absent x, then a populated x.
+        let reversed = arrow::compute::take(array, &UInt32Array::from(vec![1, 0]), None)?;
+        let parent = reversed.as_struct();
+        let typed = parent.column_by_name("typed_value").unwrap().as_struct();
+        let shredded = Shredded::new(typed.clone());
+        let metadata = parent
+            .column_by_name("metadata")
+            .unwrap()
+            .as_binary::<i32>();
+        assert!(shredded.can_project_directly(parent, metadata, value)?);
+
+        // If both rows omit x from the dictionary, the second needs an extension.
+        let repeated = BinaryArray::from(vec![metadata.value(0); 2]);
+        assert!(!shredded.can_project_directly(parent, &repeated, value)?);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_reuses_compatible_shredded_buffers() -> Result<()> {
+        use crate::row::column_vector::TypedColumn;
+        use arrow::array::AsArray;
+        let (row, bytes) = shredded_ipc("x", None)?;
+        let schema = crate::metadata::Schema::builder()
+            .with_row_type(&DataType::Row(row.clone()))
+            .build()?;
+        let plan =
+            crate::record::VariantProjection::parse(schema.columns(), &["v:x::TINYINT", "id"])?;
+        let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
+        let reader = ctx.row_reader(bytes.into())?;
+        let TypedColumn::Variant {
+            shredded: Some(shredded),
+            ..
+        } = &reader.columns()[0]
+        else {
+            unreachable!()
+        };
+        let scalar = shredded
+            .scalar("x")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::Int8Type>();
+        let plan = plan.variant.unwrap();
+        let projected = plan.project(&reader)?;
+        let TypedColumn::TinyInt(values) = &projected.columns()[0] else {
+            unreachable!()
+        };
+        assert_eq!(values.values().as_ptr(), scalar.values().as_ptr());
+        assert_eq!(projected.read(0).get_byte(0)?, 7);
+        assert!(projected.read(1).is_null_at(0)?);
+
+        // Arrow can retain a non-null child underneath a null parent.
+        let mut columns = reader.columns().to_vec();
+        let TypedColumn::Variant { array, .. } = &mut columns[0] else {
+            unreachable!()
+        };
+        *array = StructArray::new(
+            array.fields().clone(),
+            array.columns().to_vec(),
+            Some(vec![false, true].into()),
+        );
+        let masked = plan.project(&ArrowReader::projected(columns, 2))?;
+        assert!(masked.read(0).is_null_at(0)?);
+        Ok(())
+    }
+
+    #[test]
+    fn field_projection_preserves_shredded_dictionary_ids() -> Result<()> {
+        let (row, bytes) = shredded_ipc("x", Some(&[2, 1, 2, 0, 2, 12, 42]))?;
+        let schema = crate::metadata::Schema::builder()
+            .with_row_type(&DataType::Row(row.clone()))
+            .build()?;
+        let plan = crate::record::VariantProjection::parse(
+            schema.columns(),
+            &["v:x", "id", "v:x::INT NULL", "v"],
+        )?;
+        let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
+        let projected = plan
+            .variant
+            .unwrap()
+            .project(&ctx.row_reader(bytes.into())?)?;
+        // The empty key in the first dictionary must not prevent the cast.
+        assert_eq!(projected.read(0).get_int(2)?, 7);
+        let second = projected.read(1);
+        assert_eq!(second.get_variant(0)?.to_json()?, r#"{"z":42}"#);
+        assert_eq!(second.get_int(1)?, 41);
+        assert!(second.is_null_at(2)?);
+        assert_eq!(second.get_variant(3)?.to_json()?, r#"{"x":{"z":42}}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_projection_restores_shredded_variant_and_following_column() -> Result<()> {
+        use arrow::array::AsArray;
+        let (row, bytes) = shredded_ipc("x", Some(&[2, 1, 2, 0, 2, 12, 42]))?;
+        let schema = to_arrow_schema(&row)?;
+        for pos in [0, 1] {
+            let ctx = ReadContext::with_projection_pushdown(
+                schema.clone(),
+                Arc::new(row.project(&[pos])?),
+                vec![pos],
+                true,
+            )?;
+            let data = ctx
+                .read_projected_ipc(bytes.len(), |start, buf| {
+                    buf.copy_from_slice(&bytes[start..start + buf.len()]);
+                    Ok(())
+                })?
+                .unwrap();
+            let result = ctx.record_batch(data)?;
+            assert_eq!(result.schema(), ctx.target_schema());
+            if pos == 0 {
+                let restored = result.column(0).as_struct();
+                let metadata = restored
+                    .column_by_name("metadata")
+                    .unwrap()
+                    .as_binary::<i32>();
+                assert_eq!(metadata.value(0), &[1, 3, 0, 1, 2, 2, b'a', b'x']);
+                let values = restored.column_by_name("value").unwrap().as_binary::<i32>();
+                assert_eq!(values.value(0), &[2, 2, 0, 1, 0, 2, 4, 12, 1, 12, 7]);
+                let value = crate::row::Variant::new(metadata.value(1), values.value(1))?;
+                assert_eq!(value.to_json()?, r#"{"x":{"z":42}}"#);
+            } else {
+                assert_eq!(
+                    result
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int32Type>()
+                        .values(),
+                    &[40, 41]
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3068,7 +3828,7 @@ mod tests {
         Ok(())
     }
 
-    /// An `(id INT, name STRING)` builder collecting statistics for `mapping`.
+    /// An uncompressed builder collecting statistics for `mapping`.
     fn builder_with_statistics(
         row_type: &RowType,
         mapping: Option<Vec<usize>>,
@@ -3168,6 +3928,29 @@ mod tests {
     }
 
     #[test]
+    fn builder_rejects_append_after_close_or_build() -> Result<()> {
+        let path = TablePath::new("db".to_string(), "tbl".to_string());
+        let table = Arc::new(build_table_info(path.clone(), 1, 1));
+        let physical_path = Arc::new(PhysicalTablePath::of(Arc::new(path)));
+        let row = GenericRow::from_data(vec![1_i32]);
+        let record = WriteRecord::for_append(table.clone(), physical_path, 1, &row);
+
+        for close_first in [false, true] {
+            let mut builder = builder_with_statistics(table.get_row_type(), None, false);
+            assert!(builder.append(&record)?);
+            if close_first {
+                builder.close();
+                assert!(builder.append(&record).is_err());
+            }
+            let bytes = builder.build_bytes()?;
+            assert!(builder.is_closed());
+            assert!(builder.append(&record).is_err());
+            assert_eq!(builder.build_bytes()?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn empty_statistics_mapping_writes_a_v1_batch_with_no_statistics() -> Result<()> {
         // A table can enable statistics while no column supports them.
         let row_type = RowType::new(vec![
@@ -3260,8 +4043,7 @@ mod tests {
         .expect("write header");
         bytes[RECORD_BATCH_HEADER_SIZE..].copy_from_slice(payload);
 
-        let crc = crc32c(&bytes[SCHEMA_ID_OFFSET..]);
-        bytes[CRC_OFFSET..CRC_OFFSET + CRC_LENGTH].copy_from_slice(&crc.to_le_bytes());
+        write_batch_crc(&mut bytes);
         bytes
     }
 

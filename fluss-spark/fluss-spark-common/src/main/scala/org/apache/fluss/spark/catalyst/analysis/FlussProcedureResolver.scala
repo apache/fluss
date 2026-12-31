@@ -58,7 +58,8 @@ case class FlussProcedureResolver(sparkSession: SparkSession) extends Rule[Logic
           val argumentType = argument.dataType
           if (parameterType != argumentType && !Cast.canUpCast(argumentType, parameterType)) {
             throw new RuntimeException(
-              s"Cannot cast $argumentType to $parameterType of ${parameter.name}.")
+              s"Expected ${parameterType.sql} for parameter '${parameter.name}', " +
+                s"but got ${argumentType.sql}.")
           }
           if (parameterType != argumentType) {
             Cast(argument, parameterType)

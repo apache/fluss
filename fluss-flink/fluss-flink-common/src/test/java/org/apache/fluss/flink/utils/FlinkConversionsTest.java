@@ -20,6 +20,7 @@ package org.apache.fluss.flink.utils;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.catalog.TestSchemaResolver;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.Schema.SequenceGroup;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -50,9 +51,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.flink.table.api.DataTypes.INT;
 import static org.apache.flink.table.api.DataTypes.VARBINARY;
 import static org.apache.flink.table.api.DataTypes.VARCHAR;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
@@ -310,10 +313,55 @@ public class FlinkConversionsTest {
     }
 
     @Test
+    void testSecondaryIndexConversion() {
+        Map<String, String> options = new HashMap<>();
+        String key = "secondary-index.idx.columns";
+        options.put(key, "region");
+        options.put("secondary-index.idx.bucket.num", "8");
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical(
+                                        "id", org.apache.flink.table.api.DataTypes.INT().notNull()),
+                                Column.physical(
+                                        "region", org.apache.flink.table.api.DataTypes.STRING())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("pk", Collections.singletonList("id")));
+        CatalogTable table =
+                CatalogTable.of(
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
+                        "orders",
+                        Collections.emptyList(),
+                        options);
+        TableDescriptor descriptor =
+                FlinkConversions.toFlussTable(new ResolvedCatalogTable(table, schema));
+        assertThat(descriptor.getProperties()).doesNotContainKey(key);
+        assertThat(descriptor.getCustomProperties()).doesNotContainKey(key);
+        assertThat(descriptor.getSchema().getIndexes()).hasSize(1);
+        assertThat(table.getOptions()).containsEntry(key, "region");
+
+        TableInfo info =
+                TableInfo.of(
+                        TablePath.of("db", "orders"),
+                        1L,
+                        1,
+                        descriptor.withBucketCount(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        1L,
+                        1L);
+        assertThat(FlinkConversions.toFlinkTable(info).getOptions())
+                .containsEntry(key, "region")
+                .containsEntry("secondary-index.idx.visibility", "sync")
+                .containsEntry("secondary-index.idx.bucket.num", "8");
+    }
+
+    @Test
     void testTableConversionWithOptions() {
         Map<String, String> options = new HashMap<>();
         // forward table option & enum type
         options.put(ConfigOptions.TABLE_LOG_FORMAT.key(), "indexed");
+        options.put(
+                ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(), "16mb");
         // forward client memory option
         options.put(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE.key(), "64mb");
         // forward client duration option
@@ -338,7 +386,10 @@ public class FlinkConversionsTest {
                 FlinkConversions.toFlussTable(new ResolvedCatalogTable(flinkTable, schema));
 
         assertThat(flussTable.getProperties())
-                .containsEntry(ConfigOptions.TABLE_LOG_FORMAT.key(), "indexed");
+                .containsEntry(ConfigOptions.TABLE_LOG_FORMAT.key(), "indexed")
+                .containsEntry(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(),
+                        "16mb");
         assertThat(flussTable.getCustomProperties())
                 .containsEntry(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE.key(), "64mb")
                 .containsEntry(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT.key(), "32s");
@@ -379,6 +430,154 @@ public class FlinkConversionsTest {
         customProperties.put(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE.key(), "64mb");
         customProperties.put(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT.key(), "32s");
         assertThat(flussTable.getCustomProperties()).containsExactlyEntriesOf(customProperties);
+    }
+
+    private static TableDescriptor toFlussTableWithOptions(Map<String, String> options) {
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical("k", INT().notNull()),
+                                Column.physical("a", INT()),
+                                Column.physical("b", INT()),
+                                Column.physical("c", INT()),
+                                Column.physical("g1", INT()),
+                                Column.physical("g2", INT()),
+                                Column.physical("g3", INT())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("PK_k", Collections.singletonList("k")));
+        return toFlussTableWithOptions(schema, options);
+    }
+
+    @Test
+    void testSequenceGroupsRoundTrip() {
+        Map<String, String> options = new LinkedHashMap<>();
+        options.put("sequence-group.ship.sequence-by", "g1");
+        options.put("sequence-group.ship.columns", "c");
+        options.put("sequence-group.ship.remove-record-on-delete", "FALSE");
+        options.put("sequence-group.pay.sequence-by", " g3 , g2 ");
+        options.put("sequence-group.pay.columns", " b , a ");
+        options.put("sequence-group.pay.remove-record-on-delete", "TrUe");
+        TableDescriptor table = toFlussTableWithOptions(options);
+        List<SequenceGroup> groups = table.getSchema().getSequenceGroups();
+        assertThat(FlinkConversions.parseSequenceGroups(Collections.emptyMap())).isEmpty();
+        assertThat(FlinkConversions.parseSequenceGroups(options)).containsExactlyElementsOf(groups);
+        assertThat(groups)
+                .containsExactly(
+                        SequenceGroup.builder("pay")
+                                .sequenceBy("g3", "g2")
+                                .columns("b", "a")
+                                .removeRecordOnDelete(true)
+                                .build(),
+                        SequenceGroup.builder("ship").sequenceBy("g1").columns("c").build());
+        assertThat(table.getCustomProperties()).isEmpty();
+
+        Map<String, String> normalized = toFlinkOptions(table);
+        assertThat(normalized)
+                .containsEntry("sequence-group.ship.sequence-by", "g1")
+                .containsEntry("sequence-group.ship.columns", "c")
+                .doesNotContainKey("sequence-group.ship.remove-record-on-delete")
+                .containsEntry("sequence-group.pay.sequence-by", "g3,g2")
+                .containsEntry("sequence-group.pay.columns", "b,a")
+                .containsEntry("sequence-group.pay.remove-record-on-delete", "true");
+        assertThat(toFlussTableWithOptions(normalized).getSchema().getSequenceGroups())
+                .isEqualTo(groups);
+    }
+
+    @Test
+    void testInvalidSequenceGroupOptions() {
+        for (String key :
+                Arrays.asList(
+                        "sequence-group.pay",
+                        "sequence-group..columns",
+                        "sequence-group.pay.",
+                        "sequence-group.pay.update-on-equal",
+                        "sequence-group.pay.columns.extra")) {
+            assertRejected(Collections.singletonMap(key, "a"), key);
+        }
+        Map<String, String> invalidName = new HashMap<>();
+        invalidName.put("sequence-group.pay-1.sequence-by", "g1");
+        invalidName.put("sequence-group.pay-1.columns", "a");
+        assertRejected(invalidName, "Invalid sequence group name");
+
+        String sequence = "sequence-group.pay.sequence-by";
+        String columns = "sequence-group.pay.columns";
+        assertRejected(
+                Collections.singletonMap("sequence-group.pay.remove-record-on-delete", "true"),
+                sequence);
+        assertRejected(Collections.singletonMap(sequence, "g1"), columns);
+        assertRejected(Collections.singletonMap(columns, "a"), sequence);
+        Map<String, String> options = new HashMap<>();
+        options.put(sequence, "g1");
+        options.put(columns, "a");
+        for (String key : Arrays.asList(sequence, columns)) {
+            String original = options.get(key);
+            for (String value : Arrays.asList(null, "", "a, ,b", "g1,")) {
+                options.put(key, value);
+                assertThatThrownBy(() -> FlinkConversions.parseSequenceGroups(options))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining(key);
+            }
+            options.put(key, original);
+        }
+        options.put("sequence-group.pay.remove-record-on-delete", "yes");
+        assertRejected(options, "expected true or false");
+    }
+
+    private static void assertRejected(Map<String, String> options, String message) {
+        assertThatThrownBy(() -> toFlussTableWithOptions(options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(message);
+    }
+
+    @Test
+    void testLegacyCustomPropertyDoesNotDeclareSequenceGroup() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder(toFlussTableWithOptions(Collections.emptyMap()))
+                        .customProperty("fields.g1.sequence-group", "a")
+                        .customProperty("sequence-group.pay.sequence-by", "g1")
+                        .customProperty("sequence-group.pay.columns", "a")
+                        .build();
+        Map<String, String> options = toFlinkOptions(descriptor);
+        assertThat(options)
+                .containsEntry("fields.g1.sequence-group", "a")
+                .doesNotContainKeys("sequence-group.pay.sequence-by", "sequence-group.pay.columns");
+        assertThat(FlinkConversions.parseSequenceGroups(options)).isEmpty();
+    }
+
+    @Test
+    void testSequenceGroupWithAmbiguousColumnName() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("k", DataTypes.INT())
+                                        .column("g", DataTypes.INT())
+                                        .column("a,b", DataTypes.INT())
+                                        .primaryKey("k")
+                                        .sequenceGroup(
+                                                SequenceGroup.builder("pay")
+                                                        .sequenceBy("g")
+                                                        .columns("a,b")
+                                                        .build())
+                                        .build())
+                        .distributedBy(1, "k")
+                        .build();
+        assertThatThrownBy(() -> toFlinkOptions(descriptor))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("a,b");
+    }
+
+    private static Map<String, String> toFlinkOptions(TableDescriptor flussTable) {
+        TableInfo tableInfo =
+                TableInfo.of(
+                        TablePath.of("db", "t"),
+                        1L,
+                        1,
+                        flussTable.withBucketCount(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        return FlinkConversions.toFlinkTable(tableInfo).getOptions();
     }
 
     @Test
@@ -450,6 +649,13 @@ public class FlinkConversionsTest {
                                 .stringType()
                                 .noDefaultValue()
                                 .withDescription(ConfigOptions.TABLE_LOG_LOCAL_TTL.description()));
+
+        assertThat(
+                        FlinkConversions.toFlinkOption(
+                                        ConfigOptions
+                                                .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
+                                .hasDefaultValue())
+                .isFalse();
 
         flinkOption =
                 FlinkConversions.toFlinkOption(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE);
@@ -576,6 +782,7 @@ public class FlinkConversionsTest {
         Map<String, String> options = new HashMap<>();
         options.put("table.merge-engine", "aggregation");
         options.put("fields.sum_val.agg", "sum");
+        options.put("fields.sum_val.ignore-retract", "true");
         options.put("fields.tags.agg", "listagg");
         options.put("fields.tags.listagg.delimiter", "|");
 
@@ -589,6 +796,10 @@ public class FlinkConversionsTest {
         // Flink → Fluss
         TableDescriptor flussTable =
                 FlinkConversions.toFlussTable(new ResolvedCatalogTable(flinkTable, schema));
+        assertThat(flussTable.getSchema().getAggFunction("sum_val").get().isIgnoreRetract())
+                .isTrue();
+        assertThat(flussTable.getCustomProperties())
+                .doesNotContainKey("fields.sum_val.ignore-retract");
 
         // Fluss → Flink
         TablePath tablePath = TablePath.of("db", "table");
@@ -606,6 +817,56 @@ public class FlinkConversionsTest {
 
         // Verify aggregation functions are preserved
         assertThat(convertedFlinkTable.getOptions()).containsAllEntriesOf(options);
+    }
+
+    @Test
+    void testIgnoreRetractRequiresKnownAggregationColumn() {
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical("id", org.apache.flink.table.api.DataTypes.INT()),
+                                Column.physical(
+                                        "total", org.apache.flink.table.api.DataTypes.INT())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("PK_id", Collections.singletonList("id")));
+        Map<String, String> options = new HashMap<>();
+        options.put("table.merge-engine", "aggregation");
+        options.put("fields.missing.ignore-retract", "true");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.missing.ignore-retract");
+
+        options.remove("fields.missing.ignore-retract");
+        options.put("fields.total.ignore-retract", "true");
+        options.remove("table.merge-engine");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.total.ignore-retract");
+
+        options.put("table.merge-engine", "aggregation");
+        options.remove("fields.total.ignore-retract");
+        options.put("fields.id.ignore-retract", "true");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("primary key column 'id'");
+
+        options.remove("fields.id.ignore-retract");
+        options.put("fields.total.agg", "sum");
+        options.put("fields.total.sum.ignore-retract", "true");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Use 'fields.total.ignore-retract'");
+    }
+
+    private static TableDescriptor toFlussTableWithOptions(
+            ResolvedSchema schema, Map<String, String> options) {
+        CatalogTable table =
+                CatalogTable.of(
+                        Schema.newBuilder().fromResolvedSchema(schema).build(),
+                        null,
+                        Collections.emptyList(),
+                        options);
+        return FlinkConversions.toFlussTable(new ResolvedCatalogTable(table, schema));
     }
 
     /**

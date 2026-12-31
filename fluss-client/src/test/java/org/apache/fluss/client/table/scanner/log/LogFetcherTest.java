@@ -22,6 +22,7 @@ import org.apache.fluss.client.metadata.TestingClientSchemaGetter;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.client.metrics.TestingScannerMetricGroup;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
+import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
@@ -30,9 +31,15 @@ import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.predicate.PredicateBuilder;
+import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -40,19 +47,32 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
+import org.apache.fluss.rpc.messages.ListOffsetsRequest;
+import org.apache.fluss.rpc.messages.ListOffsetsResponse;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForBucket;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.Projection;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
@@ -72,6 +92,7 @@ import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE2;
 import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE3;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
@@ -83,8 +104,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** UT Test for {@link LogFetcher}. */
+@Isolated("Observes Netty's process-wide direct-memory metric.")
 public class LogFetcherTest {
     private final TableBucket tb1 = new TableBucket(DATA1_TABLE_ID, 0);
+    private final TestingScannerMetricGroup metrics = TestingScannerMetricGroup.newInstance();
 
     private TestingMetadataUpdater metadataUpdater;
     private LogFetcher logFetcher = null;
@@ -116,11 +139,11 @@ public class LogFetcherTest {
                         initializeLogScannerStatus(),
                         conf,
                         updater,
-                        TestingScannerMetricGroup.newInstance(),
+                        metrics,
                         remoteFileDownloader,
                         LogRecordReadContext.SchemaResolution.TARGET);
         fetcher.registerTable(
-                new TableScanSpec(DATA1_TABLE_INFO, null, null),
+                new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
                 new TestingClientSchemaGetter(
                         DATA1_TABLE_PATH, new SchemaInfo(DATA1_SCHEMA, 0), updater, conf));
         return fetcher;
@@ -129,6 +152,136 @@ public class LogFetcherTest {
     private ClientSchemaGetter createSchemaGetter(Configuration conf) {
         return new TestingClientSchemaGetter(
                 DATA1_TABLE_PATH, new SchemaInfo(DATA1_SCHEMA, 0), metadataUpdater, conf);
+    }
+
+    @Test
+    void testFetchRequestPreservesBucketOrderAcrossTables() {
+        TablePath otherPath = TablePath.of("test_db", "other_table");
+        long otherTableId = DATA1_TABLE_ID + 1;
+        TableInfo otherTable =
+                TableInfo.of(
+                        otherPath,
+                        otherTableId,
+                        2,
+                        DATA1_TABLE_DESCRIPTOR,
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        0,
+                        0);
+        Map<TablePath, TableInfo> tables = new HashMap<>();
+        tables.put(DATA1_TABLE_PATH, DATA1_TABLE_INFO);
+        tables.put(otherPath, otherTable);
+        IOUtils.closeQuietly(logFetcher);
+        metadataUpdater =
+                new TestingMetadataUpdater(
+                        TestingMetadataUpdater.COORDINATOR,
+                        Arrays.asList(NODE1, NODE1, NODE2),
+                        tables,
+                        null,
+                        new Configuration());
+        logFetcher = createLogFetcher(new Configuration());
+        Predicate filter = new PredicateBuilder(otherTable.getRowType()).greaterThan(0, 5);
+        logFetcher.registerTable(
+                new TableScanSpec(
+                        otherTable, Projection.of(new int[] {1}), filter, Collections.emptyMap()),
+                new TestingClientSchemaGetter(
+                        otherPath,
+                        otherTable.getSchemaInfo(),
+                        metadataUpdater,
+                        new Configuration()));
+        TableBucket a0 = new TableBucket(otherTableId, 0);
+        TableBucket a1 = new TableBucket(otherTableId, 1);
+        TableBucket a2 = new TableBucket(otherTableId, 2);
+        TableBucket b0 = new TableBucket(DATA1_TABLE_ID, 0);
+        TableBucket b1 = new TableBucket(DATA1_TABLE_ID, 1);
+        List<TableBucket> buckets = Arrays.asList(a0, a2, b0, b1, a1);
+        Map<TableBucket, Long> offsets = new HashMap<>();
+        buckets.forEach(bucket -> offsets.put(bucket, 0L));
+        logFetcher.getLogScannerStatus().assignScanBuckets(offsets);
+
+        Map<Integer, FetchLogRequest> requests = logFetcher.prepareFetchLogRequests(buckets);
+
+        List<PbFetchLogReqForTable> tablesForLeader = requests.get(1).getTablesReqsList();
+        assertThat(tablesForLeader)
+                .extracting(PbFetchLogReqForTable::getTableId)
+                .containsExactly(otherTableId, DATA1_TABLE_ID, otherTableId);
+        for (PbFetchLogReqForTable entry :
+                Arrays.asList(tablesForLeader.get(0), tablesForLeader.get(2))) {
+            assertThat(entry.isProjectionPushdownEnabled()).isTrue();
+            assertThat(entry.getProjectedFields()).containsExactly(1);
+            assertThat(
+                            PredicateMessageUtils.toPredicate(
+                                    entry.getFilterPredicate(), otherTable.getRowType()))
+                    .isEqualTo(filter);
+            assertThat(entry.getFilterSchemaId()).isEqualTo(otherTable.getSchemaId());
+        }
+        assertThat(tablesForLeader.get(0).getBucketsReqsList())
+                .extracting(PbFetchLogReqForBucket::getBucketId)
+                .containsExactly(0);
+        assertThat(tablesForLeader.get(1).getBucketsReqsList())
+                .extracting(PbFetchLogReqForBucket::getBucketId)
+                .containsExactly(0, 1);
+        assertThat(tablesForLeader.get(2).getBucketsReqsList())
+                .extracting(PbFetchLogReqForBucket::getBucketId)
+                .containsExactly(1);
+        assertThat(requests.get(2).getTablesReqsList()).hasSize(1);
+        assertThat(requests.get(2).getTablesReqsList().get(0).getBucketsReqsList())
+                .extracting(PbFetchLogReqForBucket::getBucketId)
+                .containsExactly(2);
+    }
+
+    @Test
+    void testVariantHintsUseTableIndexesAfterColumnReordering() {
+        TablePath path = TablePath.of("test_db", "variant_projection");
+        long tableId = DATA1_TABLE_ID + 1;
+        TableInfo table =
+                TableInfo.of(
+                        path,
+                        tableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT())
+                                                .column("unused", DataTypes.VARIANT())
+                                                .column("v", DataTypes.VARIANT())
+                                                .build())
+                                .distributedBy(3)
+                                .build(),
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        0,
+                        0);
+        Map<TablePath, TableInfo> tables = new HashMap<>();
+        tables.put(DATA1_TABLE_PATH, DATA1_TABLE_INFO);
+        tables.put(path, table);
+        IOUtils.closeQuietly(logFetcher);
+        metadataUpdater =
+                new TestingMetadataUpdater(
+                        TestingMetadataUpdater.COORDINATOR,
+                        Arrays.asList(NODE1, NODE1, NODE2),
+                        tables,
+                        null,
+                        new Configuration());
+        logFetcher = createLogFetcher(new Configuration());
+        logFetcher.registerTable(
+                new TableScanSpec(
+                        table,
+                        Projection.of(new int[] {2, 0}),
+                        null,
+                        Collections.singletonMap(2, Arrays.asList("x", "y"))),
+                new TestingClientSchemaGetter(
+                        path, table.getSchemaInfo(), metadataUpdater, new Configuration()));
+        TableBucket bucket = new TableBucket(tableId, 0);
+        logFetcher.getLogScannerStatus().assignScanBuckets(Collections.singletonMap(bucket, 0L));
+        PbFetchLogReqForTable request =
+                logFetcher
+                        .prepareFetchLogRequests(Collections.singletonList(bucket))
+                        .get(1)
+                        .getTablesReqAt(0);
+        assertThat(request.getProjectedFields()).containsExactly(0, 2);
+        assertThat(request.getVariantFieldProjectionsCount()).isEqualTo(1);
+        assertThat(request.getVariantFieldProjectionAt(0).getColumnIndex()).isEqualTo(2);
+        assertThat(request.getVariantFieldProjectionAt(0).getFieldNamesList())
+                .containsExactly("x", "y");
     }
 
     @Test
@@ -155,8 +308,9 @@ public class LogFetcherTest {
         assertThat(metadataUpdater.getBucketLocation(tb1)).isNotPresent();
     }
 
-    @Test
-    void testRefetchBucketAfterLeaderNotAvailable() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRefetchBucketAfterLeaderNotAvailable(boolean useDirectMemory) throws Exception {
         IOUtils.closeQuietly(logFetcher);
         long fetchOffset = 5L;
         MemoryLogRecords records = genMemoryLogRecordsWithBaseOffset(fetchOffset, DATA1);
@@ -166,7 +320,12 @@ public class LogFetcherTest {
                                 Errors.LEADER_NOT_AVAILABLE_EXCEPTION,
                                 records,
                                 fetchOffset + DATA1.size()));
-        logFetcher = createLogFetcher(new Configuration());
+        Configuration conf = new Configuration();
+        if (useDirectMemory) {
+            conf.set(ConfigOptions.CLIENT_ARROW_USE_DIRECT_MEMORY, true);
+        }
+        logFetcher = createLogFetcher(conf);
+        long nettyMemoryBefore = UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory();
         LogScannerStatus scannerStatus = logFetcher.getLogScannerStatus();
         scannerStatus.assignScanBuckets(Collections.singletonMap(tb1, fetchOffset));
 
@@ -186,6 +345,79 @@ public class LogFetcherTest {
 
         assertThat(logFetcher.collectFetch().records(tb1)).hasSize(DATA1.size());
         assertThat(scannerStatus.getBucketOffset(tb1)).isEqualTo(fetchOffset + DATA1.size());
+        long nettyMemoryAfter = UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory();
+        if (useDirectMemory) {
+            assertThat(nettyMemoryAfter).isGreaterThan(nettyMemoryBefore);
+        } else {
+            assertThat(nettyMemoryAfter).isEqualTo(nettyMemoryBefore);
+        }
+        logFetcher.close();
+        assertThat(UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory())
+                .isEqualTo(nettyMemoryBefore);
+    }
+
+    @Test
+    void testInflightDataFetchIsDiscardedAfterOffsetReset() {
+        IOUtils.closeQuietly(logFetcher);
+        DelayedTabletServerGateway gateway = new DelayedTabletServerGateway();
+        metadataUpdater = initializeMetadataUpdater(gateway);
+        logFetcher = createLogFetcher(new Configuration());
+        logFetcher.sendFetches();
+
+        LogScannerStatus status = logFetcher.getLogScannerStatus();
+        status.assignScanBuckets(Collections.singletonMap(tb1, LogScanner.LATEST_OFFSET));
+        BucketScanStatus reset = status.beginOffsetResets(0L).get(tb1);
+        status.completeOffsetReset(tb1, reset, 10L);
+        gateway.completeResponse();
+
+        assertThat(logFetcher.getCompletedFetchesSize()).isZero();
+        assertThat(metadataUpdater.getBucketLocation(tb1)).isPresent();
+        assertThat(status.getBucketOffset(tb1)).isEqualTo(10L);
+    }
+
+    @Test
+    void testLatestResetRetriesWithFreshMetadata() throws Exception {
+        IOUtils.closeQuietly(logFetcher);
+        AtomicInteger requests = new AtomicInteger();
+        CompletableFuture<ListOffsetsResponse> retriedOffsets = new CompletableFuture<>();
+        TestTabletServerGateway gateway =
+                new TestTabletServerGateway(false, Collections.emptySet()) {
+                    @Override
+                    public CompletableFuture<ListOffsetsResponse> listOffsets(
+                            ListOffsetsRequest request) {
+                        if (requests.incrementAndGet() == 1) {
+                            ListOffsetsResponse response = new ListOffsetsResponse();
+                            response.addBucketsResp()
+                                    .setBucketId(tb1.getBucket())
+                                    .setErrorCode(Errors.NOT_LEADER_OR_FOLLOWER.code());
+                            return CompletableFuture.completedFuture(response);
+                        }
+                        return retriedOffsets;
+                    }
+                };
+        BlockingMetadataUpdater updater = new BlockingMetadataUpdater(gateway);
+        metadataUpdater = updater;
+        logFetcher = createLogFetcher(new Configuration());
+        LogScannerStatus status = logFetcher.getLogScannerStatus();
+        status.assignScanBuckets(Collections.singletonMap(tb1, LogScanner.LATEST_OFFSET));
+        logFetcher.resetPositionsIfNeeded();
+        assertThat(updater.getBucketLocation(tb1)).isNotPresent();
+        assertThat(status.getBucketOffset(tb1)).isNull();
+
+        updater.continueMetadataUpdate();
+        retry(
+                Duration.ofSeconds(10),
+                () -> {
+                    logFetcher.resetPositionsIfNeeded();
+                    assertThat(requests.get()).isEqualTo(2);
+                });
+        assertThat(updater.metadataUpdateStarted).isCompletedWithValue(Thread.currentThread());
+        assertThat(status.getBucketOffset(tb1)).isNull();
+
+        ListOffsetsResponse response = new ListOffsetsResponse();
+        response.addBucketsResp().setBucketId(tb1.getBucket()).setOffset(42L);
+        retriedOffsets.complete(response);
+        assertThat(status.getBucketOffset(tb1)).isEqualTo(42L);
     }
 
     @Test
@@ -217,7 +449,8 @@ public class LogFetcherTest {
         logFetcher.getLogScannerStatus().unassignScanBuckets(Collections.singletonList(tb1));
         logFetcher.unregisterTable(DATA1_TABLE_ID);
         logFetcher.registerTable(
-                new TableScanSpec(DATA1_TABLE_INFO, null, null), createSchemaGetter(conf));
+                new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
+                createSchemaGetter(conf));
         logFetcher.getLogScannerStatus().assignScanBuckets(Collections.singletonMap(tb1, 0L));
 
         delayedGateway.completeResponse();
@@ -239,9 +472,13 @@ public class LogFetcherTest {
         assertThat(delayedGateway.getRequestCount()).isOne();
 
         blockingMetadataUpdater.invalidateTableMetadata();
-        CompletableFuture<Void> secondSend = CompletableFuture.runAsync(logFetcher::sendFetches);
+        // Keep the test thread free to release the metadata update latch.
+        CompletableFuture<Void> secondSend =
+                CompletableFuture.runAsync(
+                        logFetcher::sendFetches,
+                        task -> new Thread(task, "log-fetcher-second-send").start());
         try {
-            assertThat(blockingMetadataUpdater.awaitMetadataUpdateStarted()).isTrue();
+            blockingMetadataUpdater.metadataUpdateStarted.get(30, TimeUnit.SECONDS);
             delayedGateway.completeResponse();
             assertThat(logFetcher.getCompletedFetchesSize()).isOne();
         } finally {
@@ -280,14 +517,50 @@ public class LogFetcherTest {
     }
 
     @Test
+    void testRemoteFetchSkipsPrefixOnlyForFirstSegment(@TempDir Path tabletDir) throws Exception {
+        MemoryLogRecords prefix = genMemoryLogRecordsWithBaseOffset(0L, DATA1);
+        MemoryLogRecords tail = genMemoryLogRecordsWithBaseOffset(DATA1.size(), DATA1);
+        long secondStart = 2L * DATA1.size();
+        MemoryLogRecords next = genMemoryLogRecordsWithBaseOffset(secondStart, DATA1);
+        RemoteLogSegment first = writeSegment(tabletDir, 0L, prefix, tail);
+        RemoteLogSegment second = writeSegment(tabletDir, secondStart, next);
+        TestingMetadataUpdater updater =
+                initializeMetadataUpdater(
+                        remoteFetchGateway(
+                                tabletDir.toString(), prefix.sizeInBytes(), first, second));
+        try (RemoteFileDownloader downloader = new RemoteFileDownloader(1);
+                LogFetcher fetcher = createLogFetcher(new Configuration(), updater, downloader)) {
+            // The index points to the second batch, but only its last record is requested.
+            long offset = secondStart - 1;
+            fetcher.getLogScannerStatus().updateOffset(tb1, offset);
+            fetcher.sendFetches();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (offset < second.remoteLogEndOffset()) {
+                assertThat(fetcher.awaitNotEmpty(deadline)).isTrue();
+                for (ScanRecord record : fetcher.collectFetch().records(tb1)) {
+                    assertThat(record.logOffset()).isEqualTo(offset++);
+                }
+            }
+            assertThat(offset).isEqualTo(second.remoteLogEndOffset());
+            assertThat(metrics.remoteFetchBytes().getCount())
+                    .isEqualTo(tail.sizeInBytes() + next.sizeInBytes());
+        }
+    }
+
+    @Test
     void throwExceptionWhenRemoteDownloadFails() throws Exception {
         TestingMetadataUpdater localMetadataUpdater =
-                initializeMetadataUpdater(new RemoteFetchTabletServerGateway());
+                initializeMetadataUpdater(
+                        remoteFetchGateway(
+                                "/tmp/remote/log",
+                                0,
+                                remoteSegment(UUID.randomUUID(), 0L, 100L, 1024)));
 
         try (RemoteFileDownloader failingDownloader =
                         new RemoteFileDownloader(1) {
                             @Override
-                            protected long downloadFile(Path targetFilePath, FsPath remoteFilePath)
+                            protected long downloadFile(
+                                    Path targetFilePath, FsPath remoteFilePath, long startPosition)
                                     throws IOException {
                                 throw new IOException("Simulated remote download failure");
                             }
@@ -316,45 +589,49 @@ public class LogFetcherTest {
         return status;
     }
 
-    private static class RemoteFetchTabletServerGateway extends TestTabletServerGateway {
-
-        public RemoteFetchTabletServerGateway() {
-            super(false, Collections.emptySet());
+    private RemoteLogSegment writeSegment(
+            Path tabletDir, long startOffset, MemoryLogRecords... batches) throws IOException {
+        UUID id = UUID.randomUUID();
+        Path dir = Files.createDirectory(tabletDir.resolve(id.toString()));
+        try (FileLogRecords file =
+                FileLogRecords.open(FlussPaths.logFile(dir.toFile(), startOffset))) {
+            for (MemoryLogRecords batch : batches) {
+                file.append(batch);
+            }
+            return remoteSegment(
+                    id,
+                    startOffset,
+                    startOffset + (long) batches.length * DATA1.size(),
+                    file.sizeInBytes());
         }
+    }
 
-        @Override
-        public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
-            Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
-            Map<TableBucket, FetchLogResultForBucket> resultForBucketMap = new HashMap<>();
-            fetchLogData.forEach(
-                    (tableBucket, fetchReqInfo) -> {
-                        RemoteLogSegment segment =
-                                RemoteLogSegment.Builder.builder()
-                                        .tableBucket(tableBucket)
-                                        .physicalTablePath(PhysicalTablePath.of(DATA1_TABLE_PATH))
-                                        .remoteLogSegmentId(UUID.randomUUID())
-                                        .remoteLogStartOffset(fetchReqInfo.getFetchOffset())
-                                        .remoteLogEndOffset(fetchReqInfo.getFetchOffset() + 100)
-                                        .maxTimestamp(1000L)
-                                        .segmentSizeInBytes(1024)
-                                        .build();
-                        RemoteLogFetchInfo remoteLogFetchInfo =
-                                new RemoteLogFetchInfo(
-                                        FlussPaths.remoteLogTabletDir(
-                                                        new FsPath("/tmp/remote/log"),
-                                                        segment.physicalTablePath(),
-                                                        tableBucket)
-                                                .toString(),
-                                        null,
-                                        Collections.singletonList(segment),
-                                        0);
-                        resultForBucketMap.put(
-                                tableBucket,
-                                FetchLogResultForBucket.remote(
-                                        tableBucket, remoteLogFetchInfo, 100L));
-                    });
-            return CompletableFuture.completedFuture(makeFetchLogResponse(resultForBucketMap));
-        }
+    private RemoteLogSegment remoteSegment(UUID id, long startOffset, long endOffset, int size) {
+        return RemoteLogSegment.Builder.builder()
+                .tableBucket(tb1)
+                .physicalTablePath(PhysicalTablePath.of(DATA1_TABLE_PATH))
+                .remoteLogSegmentId(id)
+                .remoteLogStartOffset(startOffset)
+                .remoteLogEndOffset(endOffset)
+                .maxTimestamp(1000L)
+                .segmentSizeInBytes(size)
+                .build();
+    }
+
+    private TestTabletServerGateway remoteFetchGateway(
+            String tabletDir, int firstStartPos, RemoteLogSegment... segments) {
+        RemoteLogFetchInfo info =
+                new RemoteLogFetchInfo(tabletDir, null, Arrays.asList(segments), firstStartPos);
+        FetchLogResultForBucket result =
+                FetchLogResultForBucket.remote(
+                        tb1, info, segments[segments.length - 1].remoteLogEndOffset());
+        return new TestTabletServerGateway(false, Collections.emptySet()) {
+            @Override
+            public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+                return CompletableFuture.completedFuture(
+                        makeFetchLogResponse(Collections.singletonMap(tb1, result)));
+            }
+        };
     }
 
     private static class TestingTabletServerGateway extends TestTabletServerGateway {
@@ -436,7 +713,7 @@ public class LogFetcherTest {
     }
 
     private static class BlockingMetadataUpdater extends TestingMetadataUpdater {
-        private final CountDownLatch metadataUpdateStarted = new CountDownLatch(1);
+        private final CompletableFuture<Thread> metadataUpdateStarted = new CompletableFuture<>();
         private final CountDownLatch continueMetadataUpdate = new CountDownLatch(1);
         private final Cluster refreshedCluster;
 
@@ -452,7 +729,7 @@ public class LogFetcherTest {
 
         @Override
         public void updateTableOrPartitionMetadata(TablePath tablePath, Long partitionId) {
-            metadataUpdateStarted.countDown();
+            metadataUpdateStarted.complete(Thread.currentThread());
             try {
                 if (!continueMetadataUpdate.await(30, TimeUnit.SECONDS)) {
                     throw new AssertionError("Timed out waiting to continue metadata update");
@@ -469,10 +746,6 @@ public class LogFetcherTest {
                     getCluster()
                             .invalidPhysicalTableBucketMeta(
                                     Collections.singleton(PhysicalTablePath.of(DATA1_TABLE_PATH))));
-        }
-
-        private boolean awaitMetadataUpdateStarted() throws InterruptedException {
-            return metadataUpdateStarted.await(30, TimeUnit.SECONDS);
         }
 
         private void continueMetadataUpdate() {

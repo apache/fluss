@@ -33,7 +33,9 @@ public enum ApiKeys {
     DROP_DATABASE(1002, 0, 0, PUBLIC),
     LIST_DATABASES(1003, 0, 0, PUBLIC),
     DATABASE_EXISTS(1004, 0, 0, PUBLIC),
-    CREATE_TABLE(1005, 0, 0, PUBLIC),
+    // Version 1: supports secondary index declarations.
+    // Version 2: the coordinator preserves sequence groups in the table schema.
+    CREATE_TABLE(1005, 0, 2, PUBLIC),
     DROP_TABLE(1006, 0, 0, PUBLIC),
     GET_TABLE_INFO(1007, 0, 0, PUBLIC),
     LIST_TABLES(1008, 0, 0, PUBLIC),
@@ -41,10 +43,13 @@ public enum ApiKeys {
     TABLE_EXISTS(1010, 0, 0, PUBLIC),
     GET_TABLE_SCHEMA(1011, 0, 0, PUBLIC),
     GET_METADATA(1012, 0, 0, PUBLIC),
-    UPDATE_METADATA(1013, 0, 0, PRIVATE),
+    // Version 1: table deletions carry the actual table ID and an explicit deletion flag.
+    UPDATE_METADATA(1013, 0, 1, PRIVATE),
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
     PRODUCE_LOG(1014, 0, 1, PUBLIC),
-    FETCH_LOG(1015, 0, 0, PUBLIC),
+    // Version 1: Supports Variant field projection hints in fetch requests.
+    // Version 2: Supports read_mode for synchronous secondary index watermark reads.
+    FETCH_LOG(1015, 0, 2, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -53,7 +58,9 @@ public enum ApiKeys {
     //            KV storage engine rejects a write under pressure; older versions receive the
     //            retriable KV_STORAGE_EXCEPTION instead.
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
-    PUT_KV(1016, 0, 3, PUBLIC),
+    // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
+    //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
+    PUT_KV(1016, 0, 4, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -64,8 +71,10 @@ public enum ApiKeys {
     STOP_REPLICA(1019, 0, 0, PRIVATE),
     ADJUST_ISR(1020, 0, 0, PRIVATE),
     LIST_OFFSETS(1021, 0, 0, PUBLIC),
-    COMMIT_KV_SNAPSHOT(1022, 0, 0, PRIVATE),
-    GET_LATEST_KV_SNAPSHOTS(1023, 0, 0, PUBLIC),
+    // Version 1: Carries the recovery identity of the KV context producing the snapshot.
+    COMMIT_KV_SNAPSHOT(1022, 0, 1, PRIVATE),
+    // Version 1: Supports read_mode for synchronous secondary index watermark snapshot discovery.
+    GET_LATEST_KV_SNAPSHOTS(1023, 0, 1, PUBLIC),
     GET_KV_SNAPSHOT_METADATA(1024, 0, 1, PUBLIC),
     GET_FILESYSTEM_SECURITY_TOKEN(1025, 0, 0, PUBLIC),
     INIT_WRITER(1026, 0, 0, PUBLIC),
@@ -80,7 +89,8 @@ public enum ApiKeys {
     // Version 0: Uses lake's encoder for prefix key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for prefix key encoding when bucket key differs from
     //            primary key, ensuring encoded bucket key bytes are a prefix of primary key bytes.
-    PREFIX_LOOKUP(1034, 0, 1, PUBLIC),
+    // Version 2: Supports an optional per-prefix max_candidates limit.
+    PREFIX_LOOKUP(1034, 0, 2, PUBLIC),
 
     GET_DATABASE_INFO(1035, 0, 0, PUBLIC),
     CREATE_PARTITION(1036, 0, 0, PUBLIC),
@@ -129,7 +139,32 @@ public enum ApiKeys {
     LIST_CONSUMER_GROUPS(1072, 0, 0, PUBLIC),
     DELETE_CONSUMER_GROUPS(1073, 0, 0, PUBLIC),
     CREATE_TABLE_FROM_LAKE(1074, 0, 0, PUBLIC),
-    DESCRIBE_CLUSTER(1075, 0, 0, PUBLIC);
+    DESCRIBE_CLUSTER(1075, 0, 0, PUBLIC),
+    ALLOCATE_BULK_LOAD_BUCKET_SNAPSHOT(1076, 0, 0, PUBLIC),
+    COMMIT_BULK_LOAD_BUCKET_SNAPSHOT(1077, 0, 0, PUBLIC),
+    BEGIN_BULK_LOAD(1078, 0, 0, PUBLIC),
+    COMMIT_BULK_LOAD(1079, 0, 0, PUBLIC),
+    ABORT_BULK_LOAD(1080, 0, 0, PUBLIC),
+    GET_BULK_LOAD_INFO(1081, 0, 0, PUBLIC),
+    LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC),
+    PUT_INDEX(1083, 0, 0, PRIVATE),
+    GET_DELETION_VECTORS(1084, 0, 0, PRIVATE),
+    LIST_POSITION_INDEX_DELTA_MANIFESTS(1085, 0, 0, PRIVATE);
+
+    /** First PUT_KV version supporting batches with per-record mutation types. */
+    public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;
+
+    /** First CREATE_TABLE version supporting secondary indexes. */
+    public static final short CREATE_TABLE_INDEXES_MIN_VERSION = 1;
+
+    /** First CREATE_TABLE version supporting sequence groups. */
+    public static final short CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION = 2;
+
+    /** First FETCH_LOG version supporting explicit read_mode. */
+    public static final short FETCH_LOG_READ_MODE_VERSION = 2;
+
+    /** First GET_LATEST_KV_SNAPSHOTS version supporting explicit read_mode. */
+    public static final short GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION = 1;
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

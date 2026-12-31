@@ -22,38 +22,58 @@ import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
+import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.flink.utils.FlussRowToFlinkRowConverter;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.PredicateBuilder;
+import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.server.log.FetchDataInfo;
+import org.apache.fluss.server.log.FilterContext;
+import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.RowType;
 
+import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.util.FiniteTestSource;
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkRowKind;
+import static org.apache.fluss.server.log.FetchIsolation.HIGH_WATERMARK;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Integration tests for the Fluss sink connector in Flink. */
 public class FlussSinkITCase extends FlinkTestBase {
@@ -80,8 +100,8 @@ public class FlussSinkITCase extends FlinkTestBase {
     private static final TableDescriptor logTableDescriptor =
             TableDescriptor.builder().schema(logSchema).build();
 
-    private static final String pkTableName = "orders_test_pk";
-    private static final String logTableName = "orders_test_log";
+    private final String pkTableName = tableNames.tableName("orders_test_pk");
+    private final String logTableName = tableNames.tableName("orders_test_log");
 
     private StreamExecutionEnvironment env;
     private String bootstrapServers;
@@ -184,6 +204,61 @@ public class FlussSinkITCase extends FlinkTestBase {
         assertThat(rows).containsAll(inputRows);
 
         logScanner.close();
+    }
+
+    @Test
+    void testAdaptiveRangeBatchPruning() throws Exception {
+        long tableId =
+                createTable(
+                        defaultTablePath,
+                        TableDescriptor.builder()
+                                .schema(DEFAULT_LOG_TABLE_SCHEMA)
+                                .distributedBy(1)
+                                .property(ConfigOptions.TABLE_STATISTICS_COLUMNS, "id")
+                                .build());
+        FlussSink<RowData> sink =
+                FlussSink.<RowData>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(defaultTablePath.getTableName())
+                        .setDistributionMode(DistributionMode.ADAPTIVE_RANGE)
+                        .setOption(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT.key(), "1 min")
+                        .setSerializationSchema(new RowDataSerializationSchema(true, false))
+                        .build();
+
+        // Paired keys make both round-robin writers see both values, regardless of the
+        // starting channel. FiniteTestSource replays them after two completed checkpoints.
+        List<Integer> keys = Arrays.asList(10, 10, 90, 90);
+        int rowsPerRound = keys.size() * env.getParallelism();
+        env.enableCheckpointing(200);
+        env.addSource(new FiniteTestSource<>(keys), Types.INT)
+                .broadcast()
+                .<RowData>map(id -> GenericRowData.of(id, null))
+                .sinkTo(sink);
+        env.execute();
+
+        Replica replica =
+                FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(tableId, 0));
+        LogTablet log = replica.getLogTablet();
+        RowType type = DEFAULT_LOG_TABLE_SCHEMA.getRowType();
+        SchemaGetter schemas = replica.getSchemaGetter();
+        int schemaId = replica.getLatestSchemaInfo().getSchemaId();
+        try (LogRecordReadContext context =
+                LogRecordReadContext.createArrowReadContext(type, schemaId, schemas)) {
+            assertThat(log.read(0, Integer.MAX_VALUE, HIGH_WATERMARK, true).getRecords().batches())
+                    .extracting(batch -> batch.getStatistics(context).get())
+                    .extracting(s -> s.getMinValues().getInt(0), s -> s.getMaxValues().getInt(0))
+                    .containsOnly(tuple(10, 90), tuple(10, 10), tuple(90, 90));
+
+            // Only the warm-up batches span 50.
+            FilterContext filter =
+                    new FilterContext(
+                            new PredicateBuilder(type).equal(0, 50), context, schemaId, schemas);
+            FetchDataInfo result =
+                    log.read(rowsPerRound, Integer.MAX_VALUE, HIGH_WATERMARK, true, null, filter);
+            assertThat(result.getRecords().sizeInBytes()).isZero();
+            assertThat(result.getFilteredEndOffset()).isEqualTo(2L * rowsPerRound);
+        }
     }
 
     @Test
@@ -310,9 +385,114 @@ public class FlussSinkITCase extends FlinkTestBase {
         logScanner.close();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCustomRetractUsesWriterProjection(boolean partial) throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "custom_retract");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.INT(), AggFunctions.SUM())
+                        .column("other", DataTypes.INT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build());
+        try (Table table = conn.getTable(path)) {
+            table.newUpsert().createWriter().upsert(row(1, 0, 100)).get();
+        }
+        FlussSinkBuilder<Integer> builder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true")
+                        .setSerializationSchema(new ContributionSerializer());
+        if (partial) {
+            builder.setPartialUpdateColumns("id", "total");
+        }
+        env.setParallelism(1);
+        env.fromData(5, -3).sinkTo(builder.build());
+        env.execute("Write and retract contributions");
+
+        try (Table table = conn.getTable(path)) {
+            InternalRow actual =
+                    table.newLookup().createLookuper().lookup(row(1)).get().getSingletonRow();
+            assertThat(actual.getInt(1)).isEqualTo(2);
+            assertThat(actual.getInt(2)).isEqualTo(partial ? 100 : 102);
+        }
+    }
+
+    @Test
+    void testEnableRetractRequiresAggregationTable() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "non_aggregation_retract");
+        createTable(path, pkTableDescriptor);
+        FlussSinkBuilder<Integer> builder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setSerializationSchema(new ContributionSerializer())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true");
+        assertThatThrownBy(builder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sink.enable-retract requires an aggregation table");
+    }
+
+    @Test
+    void testEnableRetractOptionValidation() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "retract_option_validation");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.INT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build());
+
+        FlussSinkBuilder<Integer> nonIdempotentBuilder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setSerializationSchema(new ContributionSerializer())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true")
+                        .setOption("client.writer.enable-idempotence", "false");
+        assertThatThrownBy(nonIdempotentBuilder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
+    }
+
+    private static class ContributionSerializer implements FlussSerializationSchema<Integer> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public void open(InitializationContext context) {}
+
+        @Override
+        public RowWithOp serialize(Integer value) {
+            int amount = Math.abs(value);
+            return new RowWithOp(
+                    row(1, amount, amount),
+                    value < 0 ? OperationType.RETRACT : OperationType.UPSERT);
+        }
+    }
+
     @Test
     public void testPartialUpdateWithTwoWriters() throws Exception {
-        createTable(TablePath.of(DEFAULT_DB, "partial_update_two_writers_test"), pkTableDescriptor);
+        String tableName = tableNames.tableName("partial_update_two_writers_test");
+        createTable(TablePath.of(DEFAULT_DB, tableName), pkTableDescriptor);
 
         // Initial inserts targeting only orderId+itemId; amount and address are non-target
         ArrayList<TestOrder> initialOrders = new ArrayList<>();
@@ -326,7 +506,7 @@ public class FlussSinkITCase extends FlinkTestBase {
                 FlussSink.<TestOrder>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable("partial_update_two_writers_test")
+                        .setTable(tableName)
                         .setPartialUpdateColumns("orderId", "itemId")
                         .setSerializationSchema(new TestOrderSerializationSchema())
                         .build();
@@ -344,7 +524,7 @@ public class FlussSinkITCase extends FlinkTestBase {
                 FlussSink.<TestOrder>builder()
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
-                        .setTable("partial_update_two_writers_test")
+                        .setTable(tableName)
                         .setPartialUpdateColumns("orderId", "amount", "address")
                         .setSerializationSchema(new TestOrderSerializationSchema())
                         .build();
@@ -352,7 +532,7 @@ public class FlussSinkITCase extends FlinkTestBase {
         updateStream.sinkTo(updateSink).name("Fluss Amount/Address Update Sink");
         env.execute("Test Amount/Address Updates");
 
-        Table table = conn.getTable(new TablePath(DEFAULT_DB, "partial_update_two_writers_test"));
+        Table table = conn.getTable(new TablePath(DEFAULT_DB, tableName));
         LogScanner logScanner = table.newScan().createLogScanner();
 
         int numBuckets = table.getTableInfo().getNumBuckets();

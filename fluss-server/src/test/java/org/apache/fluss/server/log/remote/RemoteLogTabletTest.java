@@ -165,15 +165,26 @@ class RemoteLogTabletTest extends RemoteLogTestBase {
 
         // currentTime = 1 hour. (1h - 0) < 7d, so the segment is NOT expired.
         long oneHourMs = java.time.Duration.ofHours(1).toMillis();
-        assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, null, defaultTtlMs))
+        assertThat(
+                        remoteLogTablet.expiredRemoteLogSegments(
+                                oneHourMs, Long.MAX_VALUE, defaultTtlMs))
                 .isEmpty();
 
         // With a 1 ms TTL, the same segment is expired.
-        assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, null, 1L))
+        assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, Long.MAX_VALUE, 1L))
                 .containsExactly(segment);
+        long end = segment.remoteLogEndOffset();
+        for (long limit : new long[] {-1L, 0L, end - 1}) {
+            assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, limit, 1L)).isEmpty();
+        }
+        for (long limit : new long[] {end, end + 1}) {
+            assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, limit, 1L))
+                    .containsExactly(segment);
+        }
 
         // A non-positive current TTL disables expiration.
-        assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, null, -1L)).isEmpty();
+        assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, Long.MAX_VALUE, -1L))
+                .isEmpty();
     }
 
     RemoteLogSegment createLogSegmentWithMaxTimestamp(

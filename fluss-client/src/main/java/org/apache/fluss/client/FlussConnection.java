@@ -43,11 +43,17 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.config.FlussConfigUtils.CLIENT_PREFIX;
@@ -63,6 +69,8 @@ public final class FlussConnection implements Connection {
 
     private volatile WriterClient writerClient;
     private volatile LookupClient lookupClient;
+    private volatile ExecutorService indexLookupExecutor;
+    private volatile Thread indexLookupThread;
     private volatile RemoteFileDownloader remoteFileDownloader;
     private volatile SecurityTokenManager securityTokenManager;
     private volatile Admin admin;
@@ -147,6 +155,16 @@ public final class FlussConnection implements Connection {
         return lookupClient;
     }
 
+    public synchronized Executor getOrCreateIndexLookupExecutor() {
+        if (indexLookupExecutor == null) {
+            ExecutorThreadFactory factory = new ExecutorThreadFactory("fluss-lookup-continuation");
+            indexLookupExecutor =
+                    Executors.newSingleThreadExecutor(
+                            task -> indexLookupThread = factory.newThread(task));
+        }
+        return indexLookupExecutor;
+    }
+
     public Admin getOrCreateAdmin() {
         if (admin == null) {
             synchronized (this) {
@@ -216,6 +234,20 @@ public final class FlussConnection implements Connection {
         if (lookupClient != null) {
             lookupClient.close(timeout);
         }
+        if (indexLookupExecutor != null) {
+            indexLookupExecutor.shutdown();
+            if (Thread.currentThread() != indexLookupThread) {
+                try {
+                    if (!indexLookupExecutor.awaitTermination(
+                            timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                        cancelQueuedIndexLookups();
+                    }
+                } catch (InterruptedException e) {
+                    cancelQueuedIndexLookups();
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
 
         if (remoteFileDownloader != null) {
             remoteFileDownloader.close();
@@ -230,6 +262,14 @@ public final class FlussConnection implements Connection {
         clientMetricGroup.close();
         rpcClient.close();
         metricRegistry.closeAsync().get();
+    }
+
+    private void cancelQueuedIndexLookups() {
+        for (Runnable task : indexLookupExecutor.shutdownNow()) {
+            if (task instanceof Future) {
+                ((Future<?>) task).cancel(false);
+            }
+        }
     }
 
     private void setupClientMetricsConfiguration() {

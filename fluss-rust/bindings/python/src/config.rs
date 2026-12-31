@@ -100,6 +100,14 @@ impl Config {
                                 ))
                             })?;
                     }
+                    "filesystem.security-token.renewal-backoff-ms" => {
+                        config.filesystem_security_token_renewal_backoff_ms =
+                            value.parse::<u64>().map_err(|e| {
+                                FlussError::new_err(format!(
+                                    "Invalid value '{value}' for '{key}': {e}"
+                                ))
+                            })?;
+                    }
                     "scanner.remote-log.read-concurrency" => {
                         config.scanner_remote_log_read_concurrency =
                             value.parse::<usize>().map_err(|e| {
@@ -144,6 +152,17 @@ impl Config {
                                     "Invalid value '{value}' for '{key}': {e}"
                                 ))
                             })?;
+                    }
+                    "scanner.log.check-crc" => {
+                        config.scanner_log_check_crc = match value.as_str() {
+                            "true" => true,
+                            "false" => false,
+                            other => {
+                                return Err(FlussError::new_err(format!(
+                                    "Invalid value '{other}' for '{key}', expected 'true' or 'false'"
+                                )));
+                            }
+                        };
                     }
                     "writer.enable-idempotence" => {
                         config.writer_enable_idempotence = match value.as_str() {
@@ -274,6 +293,9 @@ impl Config {
                     "security.sasl.password" => {
                         config.security_sasl_password = value;
                     }
+                    "security.sasl.authorization-id" => {
+                        config.security_sasl_authorization_id = Some(value);
+                    }
                     _ => {
                         return Err(FlussError::new_err(format!("Unknown property: {key}")));
                     }
@@ -390,6 +412,17 @@ impl Config {
     #[setter]
     fn set_remote_file_download_thread_num(&mut self, num: usize) {
         self.inner.remote_file_download_thread_num = num;
+    }
+
+    /// Retry delay in milliseconds after a failed filesystem token renewal.
+    #[getter]
+    fn filesystem_security_token_renewal_backoff_ms(&self) -> u64 {
+        self.inner.filesystem_security_token_renewal_backoff_ms
+    }
+
+    #[setter]
+    fn set_filesystem_security_token_renewal_backoff_ms(&mut self, backoff: u64) {
+        self.inner.filesystem_security_token_renewal_backoff_ms = backoff;
     }
 
     /// Get the scanner remote log read concurrency
@@ -629,6 +662,18 @@ impl Config {
         self.inner.security_sasl_password = password;
     }
 
+    /// SASL/PLAIN user to act as, which needs a server-side proxy grant.
+    /// None or an empty string uses the authenticated user.
+    #[getter]
+    fn security_sasl_authorization_id(&self) -> Option<String> {
+        self.inner.security_sasl_authorization_id.clone()
+    }
+
+    #[setter]
+    fn set_security_sasl_authorization_id(&mut self, authorization_id: Option<String>) {
+        self.inner.security_sasl_authorization_id = authorization_id;
+    }
+
     /// Get the maximum bytes per fetch response for LogScanner
     #[getter]
     fn scanner_log_fetch_max_bytes(&self) -> i32 {
@@ -675,6 +720,18 @@ impl Config {
     #[setter]
     fn set_scanner_log_fetch_max_bytes_for_bucket(&mut self, bytes: i32) {
         self.inner.scanner_log_fetch_max_bytes_for_bucket = bytes;
+    }
+
+    /// Get whether the CRC of fetched log batches is checked
+    #[getter]
+    fn scanner_log_check_crc(&self) -> bool {
+        self.inner.scanner_log_check_crc
+    }
+
+    /// Set whether the CRC of fetched log batches is checked
+    #[setter]
+    fn set_scanner_log_check_crc(&mut self, enabled: bool) {
+        self.inner.scanner_log_check_crc = enabled;
     }
 
     /// Get the send queue capacity; new lookups wait when it is full.

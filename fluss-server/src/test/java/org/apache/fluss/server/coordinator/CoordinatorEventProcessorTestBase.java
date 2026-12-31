@@ -31,6 +31,7 @@ import org.apache.fluss.server.coordinator.lease.KvSnapshotLeaseManager;
 import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
 import org.apache.fluss.server.entity.AdjustIsrResultForBucket;
 import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
+import org.apache.fluss.server.metadata.TabletServerResource;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZkEpoch;
@@ -43,6 +44,7 @@ import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdsZNode;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.ExecutorUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
@@ -62,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -103,6 +106,7 @@ class CoordinatorEventProcessorTestBase {
     protected KvSnapshotLeaseManager kvSnapshotLeaseManager;
     protected Scheduler scheduler;
     protected String remoteDataDir;
+    private ExecutorService ioExecutor;
 
     @BeforeAll
     static void baseBeforeAll() throws Exception {
@@ -130,7 +134,9 @@ class CoordinatorEventProcessorTestBase {
                             "rack" + i,
                             Collections.singletonList(
                                     new Endpoint("host" + i, 1000, DEFAULT_LISTENER_NAME)),
-                            System.currentTimeMillis()));
+                            System.currentTimeMillis(),
+                            TabletServerResource.unknown(),
+                            null));
         }
     }
 
@@ -164,6 +170,8 @@ class CoordinatorEventProcessorTestBase {
         scheduler = new FlussScheduler(1);
         scheduler.startup();
 
+        ioExecutor =
+                Executors.newSingleThreadExecutor(new ExecutorThreadFactory("test-coordinator-io"));
         eventProcessor = buildCoordinatorEventProcessor();
         eventProcessor.startup();
         metadataManager.createDatabase(
@@ -175,6 +183,9 @@ class CoordinatorEventProcessorTestBase {
     void afterEach() throws Exception {
         if (eventProcessor != null) {
             eventProcessor.shutdown();
+        }
+        if (ioExecutor != null) {
+            ExecutorUtils.gracefulShutdown(5, TimeUnit.SECONDS, ioExecutor);
         }
         if (scheduler != null) {
             scheduler.shutdown();
@@ -193,6 +204,7 @@ class CoordinatorEventProcessorTestBase {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
         conf.set(ConfigOptions.COORDINATOR_OFFLINE_LEADER_RETRY_DELAY, Duration.ofDays(1));
+        conf.set(ConfigOptions.COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS, 1);
         return new CoordinatorEventProcessor(
                 zookeeperClient,
                 serverMetadataCache,
@@ -203,7 +215,7 @@ class CoordinatorEventProcessorTestBase {
                 lakeTableTieringManager,
                 TestingMetricGroups.COORDINATOR_METRICS,
                 conf,
-                Executors.newFixedThreadPool(1, new ExecutorThreadFactory("test-coordinator-io")),
+                ioExecutor,
                 metadataManager,
                 kvSnapshotLeaseManager,
                 scheduler,
@@ -245,7 +257,9 @@ class CoordinatorEventProcessorTestBase {
                         "rack" + serverId,
                         Collections.singletonList(
                                 new Endpoint("host" + serverId, 1001, DEFAULT_LISTENER_NAME)),
-                        System.currentTimeMillis()));
+                        System.currentTimeMillis(),
+                        TabletServerResource.unknown(),
+                        null));
     }
 
     /** Retries assertions against state read on the coordinator event thread. */

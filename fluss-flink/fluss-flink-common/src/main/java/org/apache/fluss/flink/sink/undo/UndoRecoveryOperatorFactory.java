@@ -99,7 +99,8 @@ public class UndoRecoveryOperatorFactory<IN> extends AbstractStreamOperatorFacto
      * The producer ID used for producer offset snapshot management.
      *
      * <p>This is used by {@link RecoveryOffsetManager} to register and retrieve producer offsets
-     * for pre-checkpoint failure recovery. If null, the operator will use the Flink job ID.
+     * for pre-checkpoint failure recovery. If null, the operator derives the ID from the Flink job
+     * ID and the Fluss target table ID.
      */
     @Nullable private final String producerId;
 
@@ -125,7 +126,8 @@ public class UndoRecoveryOperatorFactory<IN> extends AbstractStreamOperatorFacto
      * @param targetColumnIndexes target column indexes for partial update (null for full row)
      * @param numBuckets the number of buckets in the table
      * @param isPartitioned whether the table is partitioned
-     * @param producerId the producer ID for producer offset management (null to use Flink job ID)
+     * @param producerId the producer ID for offset management (null to generate it for this job and
+     *     target table)
      */
     public UndoRecoveryOperatorFactory(
             TablePath tablePath,
@@ -159,7 +161,8 @@ public class UndoRecoveryOperatorFactory<IN> extends AbstractStreamOperatorFacto
      * @param targetColumnIndexes target column indexes for partial update (null for full row)
      * @param numBuckets the number of buckets in the table
      * @param isPartitioned whether the table is partitioned
-     * @param producerId the producer ID for producer offset management (null to use Flink job ID)
+     * @param producerId the producer ID for offset management (null to generate it for this job and
+     *     target table)
      * @param producerOffsetsPollIntervalMs the polling interval for producer offsets
      * @param maxPollTimeoutMs the maximum total time to poll for producer offsets
      */

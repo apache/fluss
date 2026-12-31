@@ -25,14 +25,22 @@ import org.apache.fluss.client.metadata.ClientSchemaGetter;
 import org.apache.fluss.client.table.scanner.Scan;
 import org.apache.fluss.client.table.scanner.TableScan;
 import org.apache.fluss.client.table.writer.Append;
+import org.apache.fluss.client.table.writer.BulkLoad;
 import org.apache.fluss.client.table.writer.TableAppend;
+import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.exception.SchemaNotExistException;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 
+import java.util.concurrent.CompletableFuture;
+
 import static org.apache.fluss.utils.Preconditions.checkState;
+import static org.apache.fluss.utils.concurrent.FutureUtils.completedExceptionally;
 
 /**
  * The base impl of {@link Table}.
@@ -54,7 +62,10 @@ public class FlussTable implements Table {
         this.tableInfo = tableInfo;
         this.hasPrimaryKey = tableInfo.hasPrimaryKey();
         this.schemaGetter =
-                new ClientSchemaGetter(tablePath, tableInfo.getSchemaInfo(), conn.getAdmin());
+                tableInfo.isIndexTable()
+                        ? new IndexSchemaGetter(tableInfo.getSchemaInfo())
+                        : new ClientSchemaGetter(
+                                tablePath, tableInfo.getSchemaInfo(), conn.getAdmin());
     }
 
     @Override
@@ -69,8 +80,7 @@ public class FlussTable implements Table {
 
     @Override
     public Lookup newLookup() {
-        return new TableLookup(
-                tableInfo, schemaGetter, conn.getMetadataUpdater(), conn.getOrCreateLookupClient());
+        return new TableLookup(tableInfo, schemaGetter, conn);
     }
 
     @Override
@@ -92,8 +102,55 @@ public class FlussTable implements Table {
     }
 
     @Override
+    public BulkLoad newBulkLoad() {
+        return new TableBulkLoad(
+                tablePath,
+                tableInfo.getTableId(),
+                conn.getMetadataUpdater(),
+                conn.getConfiguration());
+    }
+
+    @Override
     public void close() throws Exception {
         // do nothing
         schemaGetter.release();
+    }
+
+    /** Index schemas are derived locally; the catalog path resolves to the owner. */
+    private static final class IndexSchemaGetter implements SchemaGetter {
+        private final SchemaInfo info;
+
+        private IndexSchemaGetter(SchemaInfo info) {
+            this.info = info;
+        }
+
+        @Override
+        public Schema getSchema(int schemaId) {
+            if (schemaId != info.getSchemaId()) {
+                throw new SchemaNotExistException("Unknown schema ID: " + schemaId);
+            }
+            return info.getSchema();
+        }
+
+        @Override
+        public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int schemaId) {
+            return schemaId == info.getSchemaId()
+                    ? CompletableFuture.completedFuture(info)
+                    : completedExceptionally(
+                            new SchemaNotExistException("Unknown schema ID: " + schemaId));
+        }
+
+        @Override
+        public SchemaInfo getLatestSchemaInfo() {
+            return info;
+        }
+
+        @Override
+        public SchemaInfo refreshLatestSchemaInfo() {
+            return info;
+        }
+
+        @Override
+        public void release() {}
     }
 }

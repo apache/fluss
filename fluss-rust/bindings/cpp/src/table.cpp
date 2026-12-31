@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <ctime>
+#include <deque>
 #include <functional>
 
 #include "ffi_converter.hpp"
@@ -36,6 +38,15 @@
 #include <arrow/type.h>
 
 namespace fluss {
+
+LookupCompletion::~LookupCompletion() = default;
+LookupCompletion::LookupCompletion(LookupCompletion&&) noexcept = default;
+LookupCompletion& LookupCompletion::operator=(LookupCompletion&&) noexcept = default;
+
+PrefixLookupCompletion::~PrefixLookupCompletion() = default;
+PrefixLookupCompletion::PrefixLookupCompletion(PrefixLookupCompletion&&) noexcept = default;
+PrefixLookupCompletion& PrefixLookupCompletion::operator=(PrefixLookupCompletion&&) noexcept =
+    default;
 
 static constexpr int kSecondsPerDay = 24 * 60 * 60;
 
@@ -565,6 +576,37 @@ Value& Value::operator=(Value&& other) noexcept {
         if (!inner_) throw std::logic_error("Value: not available (moved-from)");      \
     } while (0)
 
+static ffi::FfiVariantView ffi_variant(VariantView v) {
+    return {{reinterpret_cast<const uint8_t*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const uint8_t*>(v.value.data()), v.value.size()}};
+}
+
+static Variant owned_variant(const ffi::FfiVariant& v) {
+    return {{reinterpret_cast<const char*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const char*>(v.value.data()), v.value.size()}};
+}
+
+std::optional<Variant> VariantView::GetField(std::string_view name) const {
+    auto child = ffi::variant_field(ffi_variant(*this), rust::Str(name.data(), name.size()));
+    if (child.value.empty()) return std::nullopt;
+    return owned_variant(child);
+}
+
+std::optional<Variant> VariantView::GetElement(size_t index) const {
+    auto child = ffi::variant_element(ffi_variant(*this), index);
+    if (child.value.empty()) return std::nullopt;
+    return owned_variant(child);
+}
+
+std::string VariantView::ToJson() const {
+    return std::string(ffi::variant_to_json(ffi_variant(*this)));
+}
+
+static VariantView variant_view(const ffi::FfiVariantView& v) {
+    return {{reinterpret_cast<const char*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const char*>(v.value.data()), v.value.size()}};
+}
+
 TypeId Value::Type() const noexcept {
     assert(inner_ && "Value::Type called on moved-from instance");
     return static_cast<TypeId>(inner_->v_type());
@@ -583,6 +625,10 @@ std::vector<uint8_t> Value::GetBytes() const {
     CHECK_VALUE();
     auto rv = inner_->v_get_bytes();
     return {rv.data(), rv.data() + rv.size()};
+}
+VariantView Value::GetVariant() const& {
+    CHECK_VALUE();
+    return variant_view(inner_->v_get_variant());
 }
 fluss::Date Value::GetDate() const { CHECK_VALUE(); return fluss::Date{inner_->v_get_date_days()}; }
 fluss::Time Value::GetTime() const {
@@ -831,6 +877,11 @@ std::pair<const uint8_t*, size_t> RowView::GetBytes(size_t idx) const {
     return {bytes.data(), bytes.size()};
 }
 
+VariantView RowView::GetVariant(size_t idx) const {
+    CHECK_DATA("RowView");
+    return variant_view(data_->raw->sv_get_variant(bucket_idx_, rec_idx_, idx));
+}
+
 Date RowView::GetDate(size_t idx) const {
     CHECK_DATA("RowView");
     return Date{data_->raw->sv_get_date_days(bucket_idx_, rec_idx_, idx)};
@@ -909,6 +960,10 @@ std::pair<const uint8_t*, size_t> PrefixRowView::GetBytes(size_t idx) const {
     auto bytes = data_->raw->plv_get_bytes(rec_idx_, idx);
     return {bytes.data(), bytes.size()};
 }
+VariantView PrefixRowView::GetVariant(size_t idx) const {
+    CHECK_DATA("PrefixRowView");
+    return variant_view(data_->raw->plv_get_variant(rec_idx_, idx));
+}
 Date PrefixRowView::GetDate(size_t idx) const {
     CHECK_DATA("PrefixRowView");
     return Date{data_->raw->plv_get_date_days(rec_idx_, idx)};
@@ -955,7 +1010,8 @@ ScanRecord ScanRecords::RecordAt(size_t bucket, size_t rec_idx) const {
                       RowView(data_, bucket, rec_idx)};
 }
 
-static TableBucket to_table_bucket(const ffi::FfiBucketInfo& g) {
+template <typename Bucket>
+static TableBucket to_table_bucket(const Bucket& g) {
     return TableBucket{g.table_id, g.bucket_id,
                        g.has_partition_id ? std::optional<int64_t>(g.partition_id) : std::nullopt};
 }
@@ -1127,6 +1183,11 @@ std::pair<const uint8_t*, size_t> LookupResult::GetBytes(size_t idx) const {
     CHECK_INNER("LookupResult");
     auto bytes = inner_->lv_get_bytes(idx);
     return {bytes.data(), bytes.size()};
+}
+
+VariantView LookupResult::GetVariant(size_t idx) const {
+    CHECK_INNER("LookupResult");
+    return variant_view(inner_->lv_get_variant(idx));
 }
 
 Date LookupResult::GetDate(size_t idx) const {
@@ -1419,13 +1480,16 @@ TableScan::TableScan(ffi::Table* table) noexcept : table_(table) {}
 
 TableScan& TableScan::ProjectByIndex(std::vector<size_t> column_indices) {
     projection_ = std::move(column_indices);
-    name_projection_.clear();
     return *this;
 }
 
 TableScan& TableScan::ProjectByName(std::vector<std::string> column_names) {
-    name_projection_ = std::move(column_names);
-    projection_.clear();
+    projection_ = std::move(column_names);
+    return *this;
+}
+
+TableScan& TableScan::ProjectFields(std::vector<ScanProjection> fields) {
+    projection_ = std::move(fields);
     return *this;
 }
 
@@ -1434,32 +1498,74 @@ TableScan& TableScan::Filter(Predicate predicate) {
     return *this;
 }
 
-std::vector<size_t> TableScan::ResolveNameProjection() const {
-    auto ffi_info = table_->get_table_info_from_table();
-    const auto& columns = ffi_info.schema.columns;
+// Limit and UnionRead accept only whole columns, including literal names with colons.
+std::vector<std::string_view> TableScan::ProjectionNames() const {
+    std::vector<std::string_view> names;
+    if (auto columns = std::get_if<std::vector<std::string>>(&projection_)) {
+        names.assign(columns->begin(), columns->end());
+    } else if (auto fields = std::get_if<std::vector<ScanProjection>>(&projection_)) {
+        for (const auto& selection : *fields) {
+            if (selection.field_)
+                throw std::invalid_argument("VARIANT field projection requires CreateLogScanner");
+            names.push_back(selection.column_);
+        }
+    }
+    return names;
+}
 
+std::vector<size_t> TableScan::ResolveProjection() const {
+    if (std::holds_alternative<std::monostate>(projection_)) return {};
+    if (auto indices = std::get_if<std::vector<size_t>>(&projection_)) {
+        if (indices->empty()) throw std::invalid_argument("Scanner projection cannot be empty");
+        return *indices;
+    }
+    auto names = ProjectionNames();
+    if (names.empty()) throw std::invalid_argument("Scanner projection cannot be empty");
+    auto info = table_->get_table_info_from_table();
+    const auto& columns = info.schema.columns;
     std::vector<size_t> indices;
-    for (const auto& name : name_projection_) {
-        bool found = false;
-        for (size_t i = 0; i < columns.size(); ++i) {
-            if (std::string(columns[i].name) == name) {
-                indices.push_back(i);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            throw std::runtime_error("Column '" + name + "' not found");
-        }
+    for (auto name : names) {
+        auto it = std::find_if(columns.begin(), columns.end(), [name](const auto& col) {
+            return std::string_view(col.name.data(), col.name.size()) == name;
+        });
+        if (it == columns.end())
+            throw std::runtime_error("Column '" + std::string(name) + "' not found");
+        indices.push_back(it - columns.begin());
     }
     return indices;
 }
 
 Result TableScan::CreateLogScanner(LogScanner& out) { return DoCreateScanner(out, false); }
 
+Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out) {
+    return DoCreateScanner(out, false, &group);
+}
+
+Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group,
+                                   const ConsumerOffsetOptions& options, LogScanner& out) {
+    return DoCreateScanner(out, false, &group, options);
+}
+
 Result TableScan::CreateRecordBatchLogScanner(RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, nullptr);
+}
+
+Result TableScan::CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                             RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, &group);
+}
+
+Result TableScan::CreateRecordBatchLogScanner(const ConsumerGroupOptions& group,
+                                              const ConsumerOffsetOptions& options,
+                                              RecordBatchLogScanner& out) {
+    return DoCreateBatchScanner(out, &group, options);
+}
+
+Result TableScan::DoCreateBatchScanner(RecordBatchLogScanner& out,
+                                       const ConsumerGroupOptions* group,
+                                       const ConsumerOffsetOptions& options) {
     LogScanner scanner;
-    auto result = DoCreateScanner(scanner, true);
+    auto result = DoCreateScanner(scanner, true, group, options);
     if (result.Ok()) {
         out = RecordBatchLogScanner(scanner.scanner_);
         scanner.scanner_ = nullptr;
@@ -1471,7 +1577,51 @@ Result TableScan::CreateRecordBatchLogScanner(LogScanner& out) {
     return DoCreateScanner(out, true);
 }
 
-Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch) {
+struct TableScan::EncodedPredicate {
+    rust::Vec<ffi::FfiPredicateNode> nodes;
+};
+
+TableScan::EncodedPredicate TableScan::EncodePredicate() const {
+    EncodedPredicate encoded;
+    if (predicate_.has_value()) {
+        std::function<void(const std::shared_ptr<const Predicate::Node>&)> append_node;
+        append_node = [&](const std::shared_ptr<const Predicate::Node>& node) {
+            ffi::FfiPredicateNode ffi_node;
+            ffi_node.node_type = node->node_type;
+            ffi_node.leaf_function = node->leaf_function;
+            ffi_node.compound_function = node->compound_function;
+            ffi_node.field = rust::String(node->field);
+            ffi_node.child_count = static_cast<uint32_t>(node->children.size());
+
+            for (const auto& literal : node->literals) {
+                ffi::FfiPredicateLiteral ffi_literal;
+                ffi_literal.literal_type = literal.literal_type_;
+                ffi_literal.boolean_value = literal.boolean_value_;
+                ffi_literal.integer_value = literal.integer_value_;
+                ffi_literal.floating_value = literal.floating_value_;
+                ffi_literal.string_value = rust::String(literal.string_value_);
+                for (uint8_t value : literal.bytes_value_) {
+                    ffi_literal.bytes_value.push_back(value);
+                }
+                ffi_literal.timestamp_millis = literal.timestamp_value_.epoch_millis;
+                ffi_literal.timestamp_nanos = literal.timestamp_value_.nano_of_millisecond;
+                ffi_node.literals.push_back(std::move(ffi_literal));
+            }
+
+            encoded.nodes.push_back(std::move(ffi_node));
+            for (const auto& child : node->children) {
+                append_node(child);
+            }
+        };
+        append_node(predicate_->root_);
+    }
+
+    return encoded;
+}
+
+Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
+                                  const ConsumerGroupOptions* group,
+                                  const ConsumerOffsetOptions& options) {
     if (table_ == nullptr) {
         return utils::make_client_error("Table not available");
     }
@@ -1481,55 +1631,40 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch) {
     }
 
     try {
-        auto resolved_indices = !name_projection_.empty() ? ResolveNameProjection() : projection_;
         rust::Vec<size_t> rust_indices;
-        for (size_t idx : resolved_indices) {
-            rust_indices.push_back(idx);
+        rust::Vec<rust::String> names;
+        rust::Vec<ffi::FfiScanProjection> fields;
+        if (auto selections = std::get_if<std::vector<ScanProjection>>(&projection_)) {
+            if (selections->empty())
+                throw std::invalid_argument("Scanner projection cannot be empty");
+            for (const auto& selection : *selections) {
+                ffi::FfiScanProjection f{};
+                f.column = rust::String(selection.column_);
+                f.is_field = selection.field_.has_value();
+                if (selection.field_) f.field = rust::String(*selection.field_);
+                if (selection.target_) utils::data_type_to_nodes(*selection.target_, "", f.target);
+                fields.push_back(std::move(f));
+            }
+        } else if (auto columns = std::get_if<std::vector<std::string>>(&projection_)) {
+            if (columns->empty()) throw std::invalid_argument("Scanner projection cannot be empty");
+            for (const auto& name : *columns) {
+                names.push_back(rust::String(name));
+            }
+        } else {
+            for (size_t idx : ResolveProjection()) {
+                rust_indices.push_back(idx);
+            }
         }
 
-        rust::Vec<ffi::FfiPredicateNode> rust_predicate;
-        if (predicate_.has_value()) {
-            std::function<void(const std::shared_ptr<const Predicate::Node>&)> append_node;
-            append_node = [&](const std::shared_ptr<const Predicate::Node>& node) {
-                ffi::FfiPredicateNode ffi_node;
-                ffi_node.node_type = node->node_type;
-                ffi_node.leaf_function = node->leaf_function;
-                ffi_node.compound_function = node->compound_function;
-                ffi_node.field = rust::String(node->field);
-                ffi_node.child_count = static_cast<uint32_t>(node->children.size());
-
-                for (const auto& literal : node->literals) {
-                    ffi::FfiPredicateLiteral ffi_literal;
-                    ffi_literal.literal_type = literal.literal_type_;
-                    ffi_literal.boolean_value = literal.boolean_value_;
-                    ffi_literal.integer_value = literal.integer_value_;
-                    ffi_literal.floating_value = literal.floating_value_;
-                    ffi_literal.string_value = rust::String(literal.string_value_);
-                    for (uint8_t value : literal.bytes_value_) {
-                        ffi_literal.bytes_value.push_back(value);
-                    }
-                    ffi_literal.timestamp_millis = literal.timestamp_value_.epoch_millis;
-                    ffi_literal.timestamp_nanos = literal.timestamp_value_.nano_of_millisecond;
-                    ffi_node.literals.push_back(std::move(ffi_literal));
-                }
-
-                rust_predicate.push_back(std::move(ffi_node));
-                for (const auto& child : node->children) {
-                    append_node(child);
-                }
-            };
-            append_node(predicate_->root_);
-        }
-
-        auto ffi_result = table_->create_scanner(std::move(rust_indices), std::move(rust_predicate),
-                                                 is_record_batch);
+        auto ffi_result = table_->create_scanner(
+            std::move(rust_indices), std::move(names), std::move(fields), EncodePredicate().nodes,
+            is_record_batch, utils::to_ffi_group_options(group, options));
         auto result = utils::from_ffi_result(ffi_result.result);
         if (result.Ok()) {
             out.scanner_ = utils::ptr_from_ffi<ffi::LogScanner>(ffi_result);
         }
         return result;
     } catch (const std::exception& e) {
-        // ResolveNameProjection() may throw
         return utils::make_client_error(e.what());
     }
 }
@@ -1574,7 +1709,7 @@ Result TableScan::CreateBucketBatchScanner(const TableBucket& bucket, BatchScann
     }
 
     try {
-        auto resolved_indices = !name_projection_.empty() ? ResolveNameProjection() : projection_;
+        auto resolved_indices = ResolveProjection();
         rust::Vec<size_t> rust_indices;
         for (size_t idx : resolved_indices) {
             rust_indices.push_back(idx);
@@ -1589,7 +1724,6 @@ Result TableScan::CreateBucketBatchScanner(const TableBucket& bucket, BatchScann
         }
         return result;
     } catch (const std::exception& e) {
-        // ResolveNameProjection() may throw
         return utils::make_client_error(e.what());
     }
 }
@@ -2015,6 +2149,48 @@ Result Lookuper::Lookup(const GenericRow& pk_row, PendingLookup& out) const {
     return result;
 }
 
+Result Lookuper::LookupAsync(const GenericRow& pk_row, uint64_t request_id) const {
+    if (!Available()) {
+        return utils::make_client_error("Lookuper not available");
+    }
+    if (!pk_row.Available()) {
+        return utils::make_client_error("GenericRow not available");
+    }
+    return utils::from_ffi_result(lookuper_->lookup_async_poll(*pk_row.inner_, request_id));
+}
+
+Result Lookuper::Poll(int64_t timeout_ms, std::vector<LookupCompletion>& out,
+                      size_t max_results) const {
+    if (!Available()) {
+        return utils::make_client_error("Lookuper not available");
+    }
+    if (max_results == 0) {
+        return utils::make_client_error("Poll max_results must be greater than zero");
+    }
+    out.clear();
+    auto poll = [&](int64_t wait_ms) { return lookuper_->poll_lookup(wait_ms); };
+    while (out.size() < max_results) {
+        auto ffi_result = poll(out.empty() ? timeout_ms : 0);
+        auto result = utils::from_ffi_result(ffi_result.result);
+        if (!result.Ok()) {
+            return result;
+        }
+        if (ffi_result.ptr == 0) {
+            break;
+        }
+        auto completion = utils::ptr_from_ffi<ffi::LookupCompletion>(ffi_result);
+        if (!completion) {
+            break;
+        }
+        LookupCompletion item;
+        item.request_id = completion->lookup_completion_request_id();
+        item.result = item.lookup.Adopt(completion->lookup_completion_take_result().into_raw());
+        ffi::delete_lookup_completion(completion);
+        out.push_back(std::move(item));
+    }
+    return {};
+}
+
 // ============================================================================
 // PendingLookup
 // ============================================================================
@@ -2122,6 +2298,49 @@ Result PrefixLookuper::PrefixLookup(const GenericRow& prefix_row, PendingPrefixL
     return result;
 }
 
+Result PrefixLookuper::PrefixLookupAsync(const GenericRow& prefix_row, uint64_t request_id) const {
+    if (!Available()) {
+        return utils::make_client_error("PrefixLookuper not available");
+    }
+    if (!prefix_row.Available()) {
+        return utils::make_client_error("GenericRow not available");
+    }
+    return utils::from_ffi_result(
+        lookuper_->prefix_lookup_async_poll(*prefix_row.inner_, request_id));
+}
+
+Result PrefixLookuper::Poll(int64_t timeout_ms, std::vector<PrefixLookupCompletion>& out,
+                            size_t max_results) const {
+    if (!Available()) {
+        return utils::make_client_error("PrefixLookuper not available");
+    }
+    if (max_results == 0) {
+        return utils::make_client_error("Poll max_results must be greater than zero");
+    }
+    out.clear();
+    while (out.size() < max_results) {
+        auto ffi_result = lookuper_->poll_prefix_lookup(out.empty() ? timeout_ms : 0);
+        auto result = utils::from_ffi_result(ffi_result.result);
+        if (!result.Ok()) {
+            return result;
+        }
+        if (ffi_result.ptr == 0) {
+            break;
+        }
+        auto completion = utils::ptr_from_ffi<ffi::PrefixLookupCompletion>(ffi_result);
+        if (!completion) {
+            break;
+        }
+        PrefixLookupCompletion item;
+        item.request_id = completion->prefix_lookup_completion_request_id();
+        item.result =
+            item.lookup.Adopt(completion->prefix_lookup_completion_take_result().into_raw());
+        ffi::delete_prefix_lookup_completion(completion);
+        out.push_back(std::move(item));
+    }
+    return {};
+}
+
 Result PrefixLookupResult::Adopt(ffi::PrefixLookupResultInner* inner) {
     auto owned = rust::Box<ffi::PrefixLookupResultInner>::from_raw(inner);
     if (owned->plv_has_error()) {
@@ -2226,6 +2445,192 @@ LogScanner& LogScanner::operator=(LogScanner&& other) noexcept {
 
 bool LogScanner::Available() const { return scanner_ != nullptr; }
 
+namespace {
+ffi::FfiConsumerOffset offset_entry(const TableBucket& bucket) {
+    ffi::FfiConsumerOffset value{};
+    value.table_id = bucket.table_id;
+    value.bucket_id = bucket.bucket_id;
+    value.has_partition = bucket.partition_id.has_value();
+    value.partition_id = bucket.partition_id.value_or(0);
+    return value;
+}
+
+rust::Vec<ffi::FfiConsumerOffset> offset_buckets(const std::vector<TableBucket>& buckets) {
+    rust::Vec<ffi::FfiConsumerOffset> values;
+    for (const auto& bucket : buckets) values.push_back(offset_entry(bucket));
+    return values;
+}
+
+TableBucket offset_bucket(const ffi::FfiConsumerOffset& value) {
+    return {value.table_id, value.bucket_id,
+            value.has_partition ? std::optional<int64_t>(value.partition_id) : std::nullopt};
+}
+
+OffsetCommitResult commit_result(ffi::FfiConsumerOffsetsResult value) {
+    OffsetCommitResult result{utils::from_ffi_result(value.result), value.unknown, {}};
+    for (const auto& entry : value.offsets) {
+        result.buckets.push_back(
+            {offset_bucket(entry), utils::from_ffi_result(entry.result), entry.unknown});
+    }
+    return result;
+}
+
+rust::Vec<ffi::FfiConsumerOffset> commit_values(const std::vector<ConsumerOffset>& offsets) {
+    rust::Vec<ffi::FfiConsumerOffset> values;
+    for (const auto& offset : offsets) {
+        auto value = offset_entry(offset.bucket);
+        value.offset = offset.value.offset;
+        if (offset.value.metadata) {
+            value.has_metadata = true;
+            value.metadata = rust::String(*offset.value.metadata);
+        }
+        values.push_back(std::move(value));
+    }
+    return values;
+}
+
+// Core reports completions inline on the consumer thread. Run user code only
+// after the FFI call and result conversion have released the scanner.
+thread_local std::deque<std::pair<OffsetCommitCallback, OffsetCommitResult>> ready_commits;
+
+struct DeliverCommitCallbacks {
+    ~DeliverCommitCallbacks() {
+        while (!ready_commits.empty()) {
+            auto [callback, result] = std::move(ready_commits.front());
+            ready_commits.pop_front();
+            try {
+                callback(result);
+            } catch (...) {
+                std::fputs("Fluss offset commit callback threw an exception\n", stderr);
+            }
+        }
+    }
+};
+
+Result start_commit(ffi::LogScanner* scanner, bool current,
+                    const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback) {
+    if (!scanner) return utils::make_client_error("LogScanner not available");
+    if (!callback) return utils::make_client_error("Offset commit callback is empty");
+    DeliverCommitCallbacks deliver;
+    auto done = std::make_unique<ffi::CommitCallback>(
+        [cb = std::move(callback)](ffi::FfiConsumerOffsetsResult& value) mutable {
+            ready_commits.emplace_back(std::move(cb), commit_result(std::move(value)));
+        });
+    return utils::from_ffi_result(
+        scanner->begin_commit(current, commit_values(offsets), std::move(done)));
+}
+
+OffsetCommitResult commit_sync(ffi::LogScanner* scanner, bool current,
+                               const std::vector<ConsumerOffset>& offsets) {
+    if (!scanner) return {utils::make_client_error("LogScanner not available"), false, {}};
+    DeliverCommitCallbacks deliver;
+    return commit_result(scanner->commit_sync(current, commit_values(offsets)));
+}
+Result read_committed_offsets(const ffi::FfiConsumerOffsetsResult& response,
+                              std::vector<CommittedOffset>& out) {
+    auto result = utils::from_ffi_result(response.result);
+    if (!result.Ok()) return result;
+    for (const auto& value : response.offsets) {
+        std::optional<OffsetAndMetadata> saved;
+        if (value.has_offset) {
+            saved = OffsetAndMetadata{value.offset,
+                                      value.has_metadata
+                                          ? std::optional<std::string>(std::string(value.metadata))
+                                          : std::nullopt};
+        }
+        out.push_back({offset_bucket(value), std::move(saved)});
+    }
+    return result;
+}
+}  // namespace
+
+Result LogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
+    if (!Available()) return utils::make_client_error("LogScanner not available");
+    return utils::from_ffi_result(scanner_->subscribe_from_committed(offset_buckets(buckets)));
+}
+Result LogScanner::Close() {
+    if (!scanner_) return {};
+    DeliverCommitCallbacks deliver;
+    return utils::from_ffi_result(ffi::close_log_scanner(
+        rust::Box<ffi::LogScanner>::from_raw(std::exchange(scanner_, nullptr))));
+}
+Result Admin::GetConsumerOffsets(const std::string& group_id,
+                                 const std::vector<TableBucket>& buckets,
+                                 std::vector<CommittedOffset>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->get_consumer_offsets(group_id, offset_buckets(buckets));
+    return read_committed_offsets(response, out);
+}
+
+Result Admin::ListConsumerGroupOffsets(const std::string& group_id,
+                                       std::vector<CommittedOffset>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->list_consumer_group_offsets(group_id);
+    return read_committed_offsets(response, out);
+}
+OffsetCommitResult Admin::AlterConsumerGroupOffsets(const std::string& group_id,
+                                                    const std::vector<ConsumerOffset>& offsets) {
+    if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
+    return commit_result(admin_->alter_consumer_group_offsets(group_id, commit_values(offsets)));
+}
+OffsetCommitResult Admin::DeleteConsumerGroupOffsets(const std::string& group_id,
+                                                     const std::vector<TableBucket>& buckets) {
+    if (!Available()) return {utils::make_client_error("Admin not available"), false, {}};
+    return commit_result(admin_->delete_consumer_group_offsets(group_id, offset_buckets(buckets)));
+}
+Result Admin::ListConsumerGroups(std::vector<std::string>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    auto response = admin_->list_consumer_groups();
+    auto result = utils::from_ffi_result(response.result);
+    if (result.Ok())
+        for (const auto& group : response.groups) out.push_back(std::string(group.group_id));
+    return result;
+}
+Result Admin::DeleteConsumerGroups(const std::vector<std::string>& groups,
+                                   std::vector<ConsumerGroupDeleteResult>& out) {
+    out.clear();
+    if (!Available()) return utils::make_client_error("Admin not available");
+    rust::Vec<rust::String> values;
+    for (const auto& group : groups) values.push_back(rust::String(group));
+    auto response = admin_->delete_consumer_groups(std::move(values));
+    for (const auto& group : response.groups) {
+        out.push_back(
+            {std::string(group.group_id), utils::from_ffi_result(group.result), group.unknown});
+    }
+    return utils::from_ffi_result(response.result);
+}
+
+Result LogScanner::CommitAsync(OffsetCommitCallback callback) {
+    return start_commit(scanner_, true, {}, std::move(callback));
+}
+Result LogScanner::CommitAsync(const std::vector<ConsumerOffset>& offsets,
+                               OffsetCommitCallback callback) {
+    return start_commit(scanner_, false, offsets, std::move(callback));
+}
+OffsetCommitResult LogScanner::CommitSync() { return commit_sync(scanner_, true, {}); }
+OffsetCommitResult LogScanner::CommitSync(const std::vector<ConsumerOffset>& offsets) {
+    return commit_sync(scanner_, false, offsets);
+}
+
+Result RecordBatchLogScanner::SubscribeFromCommitted(const std::vector<TableBucket>& buckets) {
+    return scanner_.SubscribeFromCommitted(buckets);
+}
+Result RecordBatchLogScanner::Close() { return scanner_.Close(); }
+Result RecordBatchLogScanner::CommitAsync(OffsetCommitCallback callback) {
+    return scanner_.CommitAsync(std::move(callback));
+}
+Result RecordBatchLogScanner::CommitAsync(const std::vector<ConsumerOffset>& offsets,
+                                          OffsetCommitCallback callback) {
+    return scanner_.CommitAsync(offsets, std::move(callback));
+}
+OffsetCommitResult RecordBatchLogScanner::CommitSync() { return scanner_.CommitSync(); }
+OffsetCommitResult RecordBatchLogScanner::CommitSync(const std::vector<ConsumerOffset>& offsets) {
+    return scanner_.CommitSync(offsets);
+}
+
 Result LogScanner::Subscribe(int32_t bucket_id, int64_t start_offset) {
     if (!Available()) {
         return utils::make_client_error("LogScanner not available");
@@ -2304,24 +2709,180 @@ Result LogScanner::Poll(int64_t timeout_ms, ScanRecords& out) {
         return utils::make_client_error("LogScanner not available");
     }
 
+    DeliverCommitCallbacks deliver;
     auto result_box = scanner_->poll(timeout_ms);
     if (result_box->sv_has_error()) {
         return utils::make_error(result_box->sv_error_code(),
                                  std::string(result_box->sv_error_message()));
     }
 
-    // Wrap raw pointer in ScanData immediately so it's never leaked on exception.
-    auto data = std::make_shared<detail::ScanData>(result_box.into_raw(), detail::ColumnMap{});
+    auto data = std::make_shared<detail::ScanData>(nullptr, detail::ColumnMap{});
+    data->raw = result_box.into_raw();
     // Build column map eagerly — shared by all RowViews/BucketRecords.
     auto col_count = data->raw->sv_column_count();
     for (size_t i = 0; i < col_count; ++i) {
         auto name = data->raw->sv_column_name(i);
-        data->columns[std::string(name.data(), name.size())] = {
-            i, static_cast<TypeId>(data->raw->sv_column_type(i))};
+        auto [it, inserted] = data->columns.try_emplace(
+            std::string(name.data(), name.size()),
+            detail::ColumnInfo{i, static_cast<TypeId>(data->raw->sv_column_type(i))});
+        if (!inserted) it->second.index = detail::ColumnInfo::kAmbiguousIndex;
     }
     out.data_ = std::move(data);
     return utils::make_ok();
 }
+
+static rust::Vec<ffi::FfiReaderStopOffset> to_ffi_reader_offsets(
+    const std::vector<ReaderStopOffset>& offsets) {
+    rust::Vec<ffi::FfiReaderStopOffset> result;
+    result.reserve(offsets.size());
+    for (const auto& [bucket, offset] : offsets) {
+        result.push_back({bucket.table_id, bucket.partition_id.has_value(),
+                          bucket.partition_id.value_or(0), bucket.bucket_id, offset});
+    }
+    return result;
+}
+
+#ifdef FLUSS_ENABLE_UNION_READ
+Result Table::CaptureUnionReadContext(std::vector<uint8_t>& out) const {
+    if (!table_) return utils::make_client_error("Table not available");
+    rust::Vec<uint8_t> bytes;
+    auto status = utils::from_ffi_result(table_->capture_union_context(bytes));
+    if (status.Ok()) out.assign(bytes.begin(), bytes.end());
+    return status;
+}
+
+Result TableScan::CreateBoundedUnionReader(const std::vector<uint8_t>& ctx, UnionReadReader& out,
+                                           const UnionReadOptions& options) const {
+    return OpenUnionReader(ctx, false, nullptr, out, options);
+}
+
+Result TableScan::CreateStreamingUnionReader(const std::vector<uint8_t>& ctx, UnionReadReader& out,
+                                             const UnionReadOptions& options) const {
+    return OpenUnionReader(ctx, true, nullptr, out, options);
+}
+
+Result TableScan::ResumeUnionReadBootstrap(const std::vector<uint8_t>& ctx,
+                                           const std::vector<std::string>& completed_tasks,
+                                           UnionReadReader& out,
+                                           const UnionReadOptions& options) const {
+    return OpenUnionReader(ctx, true, nullptr, out, options, completed_tasks);
+}
+
+Result TableScan::ResumeStreamingUnionReader(const std::vector<uint8_t>& ctx,
+                                             const UnionReadCheckpoint& checkpoint,
+                                             UnionReadReader& out,
+                                             const UnionReadOptions& options) const {
+    return OpenUnionReader(ctx, true, &checkpoint, out, options);
+}
+
+Result TableScan::OpenUnionReader(const std::vector<uint8_t>& ctx, bool streaming,
+                                  const UnionReadCheckpoint* checkpoint, UnionReadReader& out,
+                                  const UnionReadOptions& options,
+                                  const std::vector<std::string>& completed_tasks) const {
+    if (!table_) return utils::make_client_error("Table not available");
+    if (limit_) return utils::make_client_error("UnionRead does not support Limit");
+    ffi::FfiUnionOptions opts{};
+    opts.mode = checkpoint  ? ffi::FfiUnionMode::Resume
+                : streaming ? ffi::FfiUnionMode::Streaming
+                            : ffi::FfiUnionMode::Bounded;
+    if (!streaming && (options.bootstrap_concurrency || options.partition_discovery_interval_ms))
+        return utils::make_client_error("Streaming options require a streaming UnionRead reader");
+    if (options.bootstrap_concurrency == 0 ||
+        options.partition_discovery_interval_ms.value_or(1) <= 0)
+        return utils::make_client_error(
+            "Bootstrap concurrency and discovery interval must be positive");
+    opts.bootstrap_concurrency = options.bootstrap_concurrency.value_or(0);
+    opts.discovery_interval_ms = options.partition_discovery_interval_ms.value_or(0);
+    opts.has_projection = !std::holds_alternative<std::monostate>(projection_);
+    try {
+        for (const auto& token : completed_tasks)
+            opts.completed_tasks.push_back(rust::String(token));
+        opts.predicate = EncodePredicate().nodes;
+        if (auto indices = std::get_if<std::vector<size_t>>(&projection_)) {
+            for (auto index : *indices) opts.projection.push_back(index);
+        } else {
+            for (auto name : ProjectionNames())
+                opts.names.push_back(rust::String(name.data(), name.size()));
+        }
+        for (const auto& [k, v] : options.catalog_properties)
+            opts.properties.push_back({rust::String(k), rust::String(v)});
+    } catch (const std::invalid_argument& e) {
+        return utils::make_client_error(e.what());
+    }
+    opts.has_budget = options.pk_memory_budget_bytes.has_value();
+    opts.budget = options.pk_memory_budget_bytes.value_or(0);
+    if (checkpoint) {
+        opts.view_digest = checkpoint->view_digest;
+        opts.offsets = to_ffi_reader_offsets(checkpoint->next_offsets);
+    }
+    auto opened = table_->open_union({ctx.data(), ctx.size()}, std::move(opts));
+    auto result = utils::from_ffi_result(opened.result);
+    if (result.Ok()) out.reader_.reset(utils::ptr_from_ffi<ffi::UnionReader>(opened));
+    return result;
+}
+
+void UnionReadReader::Deleter::operator()(ffi::UnionReader* ptr) const noexcept {
+    ffi::delete_union_reader(ptr);
+}
+
+static Result import_union_batch(ArrowArray& data, ArrowSchema& schema,
+                                 std::shared_ptr<arrow::RecordBatch>& out) {
+    auto batch = arrow::ImportRecordBatch(&data, &schema);
+    if (!batch.ok()) return utils::make_client_error(batch.status().ToString());
+    out = std::move(batch).ValueOrDie();
+    return utils::make_ok();
+}
+
+Result UnionReadReader::Next(int64_t timeout_ms, UnionReadEvent& out) {
+    if (!reader_) return utils::make_client_error("UnionRead reader not available");
+    if (timeout_ms < 0) return utils::make_client_error("Negative UnionRead timeout");
+    ArrowArray array{};
+    ArrowSchema schema{};
+    auto event = reader_->union_next(timeout_ms, reinterpret_cast<size_t>(&array),
+                                     reinterpret_cast<size_t>(&schema));
+    auto result = utils::from_ffi_result(event.result);
+    if (!result.Ok()) return result;
+    UnionReadEvent next;
+    next.kind = event.kind;
+    next.task_token = std::string(event.task);
+    switch (event.kind) {
+        case UnionReadKind::Snapshot:
+        case UnionReadKind::BucketSnapshot: {
+            auto status = import_union_batch(array, schema, next.snapshot);
+            if (!status.Ok()) return status;
+            if (event.kind == UnionReadKind::BucketSnapshot)
+                next.bucket = to_table_bucket(event.bucket);
+            break;
+        }
+        case UnionReadKind::SchemaChanged:
+            next.captured_schema_id = event.captured_schema_id;
+            next.observed_schema_id = event.observed_schema_id;
+            break;
+        case UnionReadKind::Changes:
+            for (const auto& b : event.changes) {
+                ArrowArray data{};
+                ArrowSchema type{};
+                auto status = utils::from_ffi_result(b.data->export_union_batch(
+                    reinterpret_cast<size_t>(&data), reinterpret_cast<size_t>(&type)));
+                if (!status.Ok()) return status;
+                UnionReadChangeBatch change{to_table_bucket(b.bucket), nullptr, {}};
+                status = import_union_batch(data, type, change.batch);
+                if (!status.Ok()) return status;
+                for (auto kind : b.changes)
+                    change.change_types.push_back(static_cast<ChangeType>(kind));
+                next.changes.push_back(std::move(change));
+            }
+            break;
+        default:
+            break;
+    }
+    for (const auto& o : event.offsets) next.next_offsets.push_back({to_table_bucket(o), o.offset});
+    if (next.kind == UnionReadKind::SnapshotFinished)
+        next.checkpoint = UnionReadCheckpoint{event.view_digest, std::move(next.next_offsets)};
+    out = std::move(next);
+    return utils::make_ok();
+}
+#endif
 
 ArrowRecordBatch::ArrowRecordBatch(std::shared_ptr<arrow::RecordBatch> batch, int64_t table_id,
                                    int64_t partition_id, int32_t bucket_id,
@@ -2388,14 +2949,21 @@ struct ArrowBatchImporter {
     }
 
     static Result ImportAppend(ffi::FfiArrowRecordBatches& src, ArrowRecordBatches& out) {
+        // Arrow consumes the contents, but Rust still owns each pair of container structs.
+        // Keep all pairs owned until exit, including the suffix after a failed import.
+        struct Release {
+            ffi::FfiArrowRecordBatches& source;
+            ~Release() {
+                for (const auto& batch : source.batches) {
+                    ffi::free_arrow_ffi_structures(batch.array_ptr, batch.schema_ptr);
+                }
+            }
+        } release{src};
         for (const auto& ffi_batch : src.batches) {
             auto* c_array = reinterpret_cast<struct ArrowArray*>(ffi_batch.array_ptr);
             auto* c_schema = reinterpret_cast<struct ArrowSchema*>(ffi_batch.schema_ptr);
 
             auto import_result = arrow::ImportRecordBatch(c_array, c_schema);
-            // Free the Rust-allocated container structures whether or not the
-            // import succeeded, to avoid leaks.
-            ffi::free_arrow_ffi_structures(ffi_batch.array_ptr, ffi_batch.schema_ptr);
             if (!import_result.ok()) {
                 return utils::make_client_error("Failed to import Arrow record batch: " +
                                                 import_result.status().ToString());
@@ -2429,6 +2997,7 @@ Result LogScanner::PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) 
         return utils::make_client_error("LogScanner not available");
     }
 
+    DeliverCommitCallbacks deliver;
     auto ffi_result = scanner_->poll_record_batch(timeout_ms);
     auto result = utils::from_ffi_result(ffi_result.result);
     if (!result.Ok()) {
@@ -2551,19 +3120,8 @@ Result LogScanner::CreateRecordBatchLogReaderUntilOffsets(
         return utils::make_client_error("LogScanner not available");
     }
 
-    rust::Vec<ffi::FfiReaderStopOffset> ffi_offsets;
-    for (const auto& offset : offsets) {
-        ffi::FfiReaderStopOffset ffi_offset;
-        ffi_offset.table_id = offset.bucket.table_id;
-        ffi_offset.has_partition_id = offset.bucket.partition_id.has_value();
-        ffi_offset.partition_id = offset.bucket.partition_id.value_or(0);
-        ffi_offset.bucket_id = offset.bucket.bucket_id;
-        ffi_offset.offset = offset.offset;
-        ffi_offsets.push_back(ffi_offset);
-    }
-
     auto ffi_result =
-        scanner_->create_record_batch_log_reader_until_offsets(std::move(ffi_offsets));
+        scanner_->create_record_batch_log_reader_until_offsets(to_ffi_reader_offsets(offsets));
     auto result = utils::from_ffi_result(ffi_result.result);
     if (result.Ok()) {
         out.Destroy();

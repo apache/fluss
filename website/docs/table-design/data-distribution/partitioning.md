@@ -32,9 +32,29 @@ For example, in an `Order` primary key table, the partition key can be defined a
 
 ## Restrictions
 - The partition key must be a Fluss native data type and cannot be contained in a map or list.
+- Each new partition value must follow the [format for its partition key type](#partition-value-formats). For example, Fluss rejects `2026-02-30` for a `DATE` key but accepts it for a `STRING` key.
 - For auto partition table, the partition keys can be one or more. If the table has only one partition key, it supports automatic creation and automatic expiration of partitions. Otherwise, only automatic expiration is allowed.
 - If the table is a primary key table, the partition key must be a subset of the primary key.
 - Auto-partitioning rules can only be configured at the time of creating the partitioned table, except `table.auto-partition.num-retention` and `table.auto-partition.num-precreate`, which can be modified by `ALTER TABLE ... SET` or `ALTER TABLE ... RESET` after table creation. For a table with multiple partition keys, `table.auto-partition.num-precreate` must remain `0`.
+
+### Partition Value Formats
+
+When creating partitions manually, use the same format as the writer so that rows reach the intended partition.
+
+| Partition key type | Format | Example |
+|---|---|---|
+| `CHAR`, `STRING` | Literal text | `east` |
+| `BOOLEAN` | `true` or `false` | `true` |
+| `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | Decimal integer without leading zeros | `-42` |
+| `FLOAT`, `DOUBLE` | Use `_` for the decimal point | `3_14` |
+| `BINARY`, `BYTES` | Two lowercase hexadecimal digits per byte | `0aff` |
+| `DATE` | `yyyy-MM-dd` | `2026-01-01` |
+| `TIME` | `HH-mm-ss_SSS` (milliseconds required) | `10-00-00_000` |
+| `TIMESTAMP`, `TIMESTAMP_LTZ` | `yyyy-MM-dd-HH-mm-ss_` followed by 0–9 fractional digits. Use UTC for `TIMESTAMP_LTZ`. | `2026-01-01-10-00-00_123` |
+
+For `TIMESTAMP` and `TIMESTAMP_LTZ`, writers omit trailing zeros from the fractional seconds and always keep the underscore. For example, `10:00:00.120` becomes `10-00-00_12`, and `10:00:00.000` becomes `10-00-00_`.
+
+For compatibility with older Rust clients, Fluss also accepts alternative encodings for `FLOAT`, `DOUBLE`, `TIMESTAMP`, and `TIMESTAMP_LTZ`.
 
 ## Auto Partitioning
 ### Example

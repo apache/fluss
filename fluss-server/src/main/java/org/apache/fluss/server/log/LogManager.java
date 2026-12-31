@@ -27,6 +27,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.SchemaNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -493,7 +494,7 @@ public final class LogManager extends TabletManagerBase implements ServerReconfi
         long logRecoveryPoint = recoveryPoints.getOrDefault(tableBucket, 0L);
 
         TablePath tablePath = physicalTablePath.getTablePath();
-        TableInfo tableInfo = getTableInfo(zkClient, tablePath);
+        TableInfo tableInfo = getTableInfo(zkClient, tablePath, tableBucket.getTableId());
 
         // Table schema exists, but the partition may have been dropped (or dropped
         // and recreated with a new ID) while this TS was offline.
@@ -698,6 +699,7 @@ public final class LogManager extends TabletManagerBase implements ServerReconfi
                 } catch (Exception e) {
                     LOG.error("Fail to loadLog from {}", tabletDir, e);
                     if (e instanceof SchemaNotExistException
+                            || e instanceof TableNotExistException
                             || e instanceof PartitionNotExistException) {
                         LOG.error(
                                 "Table or partition for {} has already been dropped, the residual data will be removed.",

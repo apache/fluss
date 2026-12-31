@@ -53,10 +53,12 @@ public class TieringMetrics {
     public static final String FLUSS_METRIC_GROUP = "fluss";
     public static final String TIERING_SERVICE_GROUP = "tieringService";
 
+    private final MetricGroup tieringServiceGroup;
     private final Counter readBytesCounter;
 
+    /** Registers the built-in metrics for one source reader. */
     public TieringMetrics(SourceReaderMetricGroup sourceReaderMetricGroup) {
-        MetricGroup tieringServiceGroup =
+        this.tieringServiceGroup =
                 sourceReaderMetricGroup
                         .addGroup(FLUSS_METRIC_GROUP)
                         .addGroup(TIERING_SERVICE_GROUP);
@@ -64,6 +66,11 @@ public class TieringMetrics {
         this.readBytesCounter = tieringServiceGroup.counter(MetricNames.TIERING_SERVICE_READ_BYTES);
         tieringServiceGroup.meter(
                 MetricNames.TIERING_SERVICE_READ_BYTES_RATE, new MeterView(readBytesCounter));
+    }
+
+    /** Returns the reader's metric group for registering additional tiering metrics. */
+    public MetricGroup getMetricGroup() {
+        return tieringServiceGroup;
     }
 
     /** Records bytes read from Fluss records. Called per batch or record processing. */

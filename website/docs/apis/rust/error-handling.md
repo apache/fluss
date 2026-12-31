@@ -55,6 +55,7 @@ match result {
 | `IllegalArgument`              | Invalid arguments passed to an API method                    |
 | `UnsupportedOperation`         | Operation not supported on the table type                    |
 | `FlussAPIError`                | Server-side API errors returned by the Fluss cluster         |
+| `LogDecodeError`               | A log scan cannot decode a batch                             |
 
 Server side errors are represented as `FlussAPIError` with a specific error code. Use the `api_error()` helper to match them ergonomically:
 
@@ -84,13 +85,13 @@ Some errors are transient, where the server may be temporarily unavailable, mid-
 
 `Error::is_retriable()` is available directly on any `Error` value. `RpcError` is always retriable; `FlussAPIError` delegates to the server error code; all other variants return `false`.
 
-```rust
-use fluss::error::Error;
+For `ProduceLog` and `PutKv` write requests, the background sender preserves server RPC error codes and messages as `FlussAPIError`, including error codes not yet mapped to a named `FlussError` variant (inspect the numeric code via `api_error.code`). Non-retriable write RPC failures such as authentication, authorization, and unsupported API version errors fail fast instead of being retried as `NetworkException`.
 
-match writer.append(&row) {
+```rust
+match writer.append(&row)?.await {
     Ok(_) => {}
     Err(ref e) if e.is_retriable() => {
-        // Transient failure — safe to retry
+        // A retry may succeed. Deduplicate if the original write took effect.
     }
     Err(e) => {
         // Permanent failure — log and abort
@@ -116,7 +117,11 @@ match writer.append(&row) {
 | `FlussError::StorageException`               | 26   | Transient storage error                   |
 | `FlussError::NotEnoughReplicasAfterAppendException` | 28 | Wrote to server but with low ISR size |
 | `FlussError::NotEnoughReplicasException`     | 29   | Low ISR size at write time                |
-| `FlussError::LeaderNotAvailableException`    | 44   | No leader available for partition         |
+| `FlussError::LeaderNotAvailableException`    | 44   | No leader available for bucket            |
+| `FlussError::NotCoordinatorLeaderException`  | 65   | Coordinator is not the leader             |
+| `FlussError::DiskWriteLocked`                | 70   | Data disk reached the write limit         |
+| `FlussError::StorageBackpressureException`   | 72   | KV storage engine backpressure            |
+| `FlussError::HistoricalPartitionThrottled`   | 73   | Too many historical partition requests    |
 
 All other `Error` variants (e.g. `RowConvertError`, `IllegalArgument`, `UnsupportedOperation`) always return `false` from `is_retriable()`.
 
@@ -205,6 +210,42 @@ match result {
         eprintln!("Row does not match table schema");
     }
     _ => {}
+}
+```
+
+### Undecodable Log Batch
+
+Polling can return already decoded records before reporting `Error::LogDecodeError`. The scanner
+caches the error for the bucket's current subscription. To skip the remaining records of the
+failed batch, subscribe at `next_offset` when available.
+Subscribing at `offset + 1` can land inside the same batch.
+
+`offset` reports the failed batch's base offset when available. Otherwise it gives the scan
+position, which may be inside a batch. `next_offset` is present only when the client can
+confirm the batch boundary ahead of the scan position. Schema lookup failures and I/O errors
+on downloaded log files follow the fetch error path.
+
+For migration guidance for existing `Error` matches, see the
+[Rust upgrade notes](./upgrade-notes.md).
+
+```rust
+use fluss::error::Error;
+
+match scanner.poll(timeout).await {
+    Err(Error::LogDecodeError { table_bucket, offset, next_offset: Some(next_offset), .. }) => {
+        eprintln!("Skipping undecodable batch at offset {offset} of {table_bucket}");
+        let bucket = table_bucket.bucket_id();
+        match table_bucket.partition_id() {
+            Some(partition_id) => {
+                scanner.subscribe_partition(partition_id, bucket, next_offset).await?
+            }
+            None => scanner.subscribe(bucket, next_offset).await?,
+        }
+    }
+    Err(e) => return Err(e),
+    Ok(records) => {
+        // handle records
+    }
 }
 ```
 

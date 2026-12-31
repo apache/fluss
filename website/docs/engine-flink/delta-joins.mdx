@@ -125,7 +125,11 @@ Sink(table=[fluss_catalog.my_db.snk], fields=[city_id, order_id, content, city_n
 
 Delta Join relies on performing lookups by the join key (e.g., the `city_id` in the above example) on the Fluss source tables. This requires that the Fluss source tables are defined with appropriate index on the join key to enable efficient lookups.
 
-Currently, Fluss only supports to defines a single index key per table, which is also referred to as the **prefix key**. The general secondary index which allows define multiple indexes with arbitrary fields is planned to be supported in the near future releases.
+A Fluss primary key table supports three kinds of index keys for lookups:
+
+- **Primary key**: equality conditions covering the full primary key.
+- **Prefix key**: equality conditions covering the bucket key (and partition keys for partitioned tables) as a leading prefix of the primary key.
+- **[Global secondary index](../table-design/secondary-indexes.md)** (Flink 2.2+): equality conditions covering all columns of a declared `SYNC` secondary index, allowing lookups on non-primary-key columns without changing the table's primary key or bucket key.
 
 A prefix key defines the portion of a table’s primary key that can be used for efficient key-based lookups or index pruning.
 
@@ -142,6 +146,72 @@ In this setup:
 * This eliminates the need to hold all records for every city in Flink state, significantly reducing state size.
 
 Prefix keys thus form the foundation for efficient lookups in delta joins, enabling Flink to scale join workloads efficiently even under high throughput.
+
+## Example: Delta Join with Secondary Indexes
+
+Starting with **Flink 2.2**, you can declare a `SYNC` [global secondary index](../table-design/secondary-indexes.md) on a non-primary-key join column and let Flink optimize the streaming join into a delta join. Only `SYNC` secondary indexes are exposed to the Flink planner for delta joins (`ASYNC` indexes are not eligible).
+
+#### Create Source and Sink Tables
+
+```sql title="Flink SQL"
+-- Left source: orders keyed by order_id, with a SYNC secondary index on non-PK column user_id
+CREATE TABLE `fluss_catalog`.`my_db`.`orders` (
+  `order_id` INT NOT NULL,
+  `user_id` INT NOT NULL,
+  `amount` INT NOT NULL,
+  PRIMARY KEY (`order_id`) NOT ENFORCED
+) WITH (
+  'table.merge-engine' = 'first_row',
+  'secondary-index.by_user.columns' = 'user_id',
+  'secondary-index.by_user.visibility' = 'sync'
+);
+
+-- Right source: customers keyed by user_id
+CREATE TABLE `fluss_catalog`.`my_db`.`customers` (
+  `user_id` INT NOT NULL,
+  `tier` VARCHAR NOT NULL,
+  PRIMARY KEY (`user_id`) NOT ENFORCED
+) WITH (
+  'table.merge-engine' = 'first_row'
+);
+
+-- Sink table
+CREATE TABLE `fluss_catalog`.`my_db`.`order_details_snk` (
+  `order_id` INT NOT NULL,
+  `user_id` INT NOT NULL,
+  `amount` INT NOT NULL,
+  `tier` VARCHAR NOT NULL,
+  PRIMARY KEY (`order_id`) NOT ENFORCED
+);
+```
+
+#### Verify the Plan with EXPLAIN
+
+```sql title="Flink SQL"
+EXPLAIN
+INSERT INTO `fluss_catalog`.`my_db`.`order_details_snk`
+SELECT o.`order_id`, o.`user_id`, o.`amount`, c.`tier`
+FROM `fluss_catalog`.`my_db`.`orders` o
+INNER JOIN `fluss_catalog`.`my_db`.`customers` c
+ON o.`user_id` = c.`user_id`;
+```
+
+The optimized physical plan contains a `DeltaJoin` operator, confirming that Flink uses the `by_user` secondary index on `orders` and the primary key on `customers`:
+
+```title="Flink Plan"
+== Optimized Physical Plan ==
+Sink(table=[fluss_catalog.my_db.order_details_snk], fields=[order_id, user_id, amount, tier])
++- Calc(select=[order_id, user_id, amount, tier])
+   +- DeltaJoin(joinType=[InnerJoin], where=[=(user_id, user_id0)], select=[order_id, user_id, amount, user_id0, tier])
+      :- Exchange(distribution=[hash[user_id]])
+      :  +- TableSourceScan(table=[[fluss_catalog, my_db, orders]], fields=[order_id, user_id, amount])
+      +- Exchange(distribution=[hash[user_id]])
+         +- TableSourceScan(table=[[fluss_catalog, my_db, customers]], fields=[user_id, tier])
+```
+
+:::note
+In the example above, `'table.merge-engine' = 'first_row'` produces insert-only streams so `user_id` does not need to be part of `orders`'s primary key. For updating CDC streams (without `first_row`), the join key must still satisfy your Flink version's upsert-key requirements below.
+:::
 
 ## Flink Version Support
 
@@ -182,7 +252,7 @@ There is a known issue ([FLINK-38399](https://issues.apache.org/jira/browse/FLIN
 
 #### Limitations
 
-- The primary key or the prefix key of the tables must be included as part of the equivalence conditions in the join.
+- The primary key, a prefix key, or all columns of a declared `SYNC` secondary index must be included as part of the equivalence conditions in the join.
 - The join must be an INNER join. LEFT JOIN, RIGHT JOIN, and FULL OUTER JOIN are not supported.
 - Cascade joins (e.g., `A JOIN B JOIN C`) are not supported. Each join input must come directly from a table source.
 - The downstream node of the join must support idempotent updates, typically it's an upsert sink and should not have a `SinkUpsertMaterializer` node before it.
@@ -204,7 +274,7 @@ There is a known issue ([FLINK-38399](https://issues.apache.org/jira/browse/FLIN
 
 #### Limitations
 
-- The primary key or the prefix key of the tables must be included as part of the equivalence conditions in the join.
+- The primary key, a prefix key, or all columns of a declared `SYNC` secondary index must be included as part of the equivalence conditions in the join.
 - The join must be an INNER join. LEFT JOIN, RIGHT JOIN, and FULL OUTER JOIN are not supported.
 - The downstream node of the join must support idempotent updates, typically it's an upsert sink and should not have a `SinkUpsertMaterializer` node before it.
   - Flink planner automatically inserts a `SinkUpsertMaterializer` when the sink's primary key does not fully cover the upstream update key.
@@ -223,5 +293,5 @@ Starting from Flink 2.3, the requirement that "the join key must be part of the 
 
 The Fluss and Flink community are actively working together on enhancing delta join. Planned improvements include:
 - Support for additional join types, such as LEFT JOIN and FULL OUTER JOIN.
-- Support for **true multi-way joins** beyond the cascaded delta joins introduced in Flink 2.3. While Flink 2.3 can already optimize the `A JOIN B JOIN C` pattern by sequentially chaining delta joins, true multi-way join optimization (where a single join can be evaluated against multiple secondary indexes at once) still requires Fluss to support defining multiple secondary index keys on a single table.
+- Support for **true multi-way joins** beyond the cascaded delta joins introduced in Flink 2.3, where a single join operator evaluates multiple inputs directly rather than chaining binary joins.
 - Support for more complex query patterns to optimize a wider range of join scenarios.

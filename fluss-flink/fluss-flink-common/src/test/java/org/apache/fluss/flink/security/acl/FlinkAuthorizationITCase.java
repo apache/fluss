@@ -22,6 +22,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.flink.catalog.FlinkCatalogOptions;
+import org.apache.fluss.flink.source.SecondaryIndexVirtualTableITCase;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.security.acl.AccessControlEntry;
@@ -32,6 +33,7 @@ import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.auth.sasl.jaas.LoginManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.utils.ParentResourceBlockingClassLoader;
 import org.apache.fluss.utils.TemporaryClassLoaderContext;
@@ -131,6 +133,28 @@ abstract class FlinkAuthorizationITCase extends AbstractTestBase {
     @AfterEach
     void after() throws ExecutionException, InterruptedException {
         dropAcl(Resource.any(), OperationType.ANY);
+    }
+
+    @Test
+    @MultiVersionTest
+    void testIndexInspection() throws Exception {
+        TablePath path = new TestTableNames().tablePath(DEFAULT_DB, "orders");
+        SecondaryIndexVirtualTableITCase.createIndexedTable(FLUSS_CLUSTER_EXTENSION, path, false);
+        addAcl(Resource.table(path), DESCRIBE);
+        String name = path.getTableName();
+        assertThat(
+                        CollectionUtil.iteratorToList(
+                                tBatchEnv
+                                        .executeSql("SELECT index_name FROM `" + name + "$indexes`")
+                                        .collect()))
+                .containsExactly(Row.of("indexes"));
+        String query = "SELECT * FROM `" + name + "$index$indexes`";
+        for (String suffix : new String[] {"", " LIMIT 1", " WHERE v=7"}) {
+            assertThatThrownBy(() -> tBatchEnv.executeSql(query + suffix).await())
+                    .hasRootCauseInstanceOf(AuthorizationException.class);
+        }
+        addAcl(Resource.table(path), READ);
+        assertThat(CollectionUtil.iteratorToList(tBatchEnv.executeSql(query).collect())).isEmpty();
     }
 
     @Test

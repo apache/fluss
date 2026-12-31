@@ -28,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -64,6 +65,7 @@ import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
+import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.entity.TableStatsResultForBucket;
 import org.apache.fluss.rpc.messages.AcquireKvSnapshotLeaseRequest;
@@ -88,6 +90,7 @@ import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataResponse;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
@@ -145,6 +148,7 @@ import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseTable;
+import org.apache.fluss.rpc.messages.PbIndexMetadata;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
@@ -169,6 +173,8 @@ import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbProducerTableOffsets;
+import org.apache.fluss.rpc.messages.PbPutIndexReqForBucket;
+import org.apache.fluss.rpc.messages.PbPutIndexRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbRebalancePlanForBucket;
@@ -188,10 +194,13 @@ import org.apache.fluss.rpc.messages.PbTableStatsReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.PbValue;
 import org.apache.fluss.rpc.messages.PbValueList;
+import org.apache.fluss.rpc.messages.PbVariantFieldProjection;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
+import org.apache.fluss.rpc.messages.PutIndexResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.RebalanceResponse;
@@ -217,9 +226,11 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.entity.NotifyRemoteLogOffsetsData;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
+import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
+import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotJsonSerde;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
@@ -227,6 +238,7 @@ import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
+import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
@@ -241,11 +253,14 @@ import org.apache.fluss.utils.json.DataTypeJsonSerde;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -254,6 +269,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -267,6 +283,7 @@ import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProdu
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toByteBuffer;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclInfo;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.NON_PARTITIONED_PARTITION_ID;
+import static org.apache.fluss.server.utils.RoaringBitmapUtils.serializePortableRoaringBitmap64;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -360,6 +377,9 @@ public class ServerRpcMessageUtils {
             }
             if (serverNode.serverTag() != null) {
                 pbServerNode.setServerTag(serverNode.serverTag().value);
+            }
+            if (serverNode.softwareVersion() != null) {
+                pbServerNode.setSoftwareVersion(serverNode.softwareVersion());
             }
             pbServerNodeList.add(pbServerNode);
         }
@@ -565,7 +585,7 @@ public class ServerRpcMessageUtils {
 
         List<PbTableMetadata> pbTableMetadataList = new ArrayList<>();
         tableMetadataList.forEach(
-                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata)));
+                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata, false)));
 
         List<PbPartitionMetadata> pbPartitionMetadataList = new ArrayList<>();
         partitionMetadataList.forEach(
@@ -614,7 +634,7 @@ public class ServerRpcMessageUtils {
 
         List<PbTableMetadata> pbTableMetadataList = new ArrayList<>();
         tableMetadataList.forEach(
-                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata)));
+                tableMetadata -> pbTableMetadataList.add(toPbTableMetadata(tableMetadata, true)));
 
         List<PbPartitionMetadata> pbPartitionMetadataList = new ArrayList<>();
         partitionMetadataList.forEach(
@@ -685,7 +705,8 @@ public class ServerRpcMessageUtils {
                 coordinatorServer, aliveTabletServers, tableMetadataList, partitionMetadataList);
     }
 
-    private static PbTableMetadata toPbTableMetadata(TableMetadata tableMetadata) {
+    private static PbTableMetadata toPbTableMetadata(
+            TableMetadata tableMetadata, boolean internal) {
         TableInfo tableInfo = tableMetadata.getTableInfo();
         PbTableMetadata pbTableMetadata =
                 new PbTableMetadata()
@@ -704,6 +725,31 @@ public class ServerRpcMessageUtils {
                 .setTableName(tablePath.getTableName());
         pbTableMetadata.addAllBucketMetadatas(
                 toPbBucketMetadata(tableMetadata.getBucketMetadataList()));
+        for (TableMetadata.IndexMetadata index : tableMetadata.getIndexMetadataList()) {
+            if (!internal && index.isDeleted()) {
+                continue;
+            }
+            PbIndexMetadata pbIndexMetadata =
+                    pbTableMetadata.addIndexMetadata().setIndexTableId(index.getIndexTableId());
+            if (index.getIndexName() != null) {
+                pbIndexMetadata.setIndexName(index.getIndexName());
+            }
+            if (index.getBucketCount() != null) {
+                pbIndexMetadata.setBucketCount(index.getBucketCount());
+            }
+            if (internal) {
+                pbIndexMetadata.setDeleted(index.isDeleted());
+            }
+            pbIndexMetadata.addAllBucketMetadatas(
+                    toPbBucketMetadata(index.getBucketMetadataList()));
+        }
+        if (tableMetadata.isDeleted() && tableInfo.getTableId() != TableMetadata.DELETED_TABLE_ID) {
+            pbTableMetadata.setDeleted(true);
+        }
+        if (internal && tableMetadata.getPartitionTombstone() != null) {
+            pbTableMetadata.setDeletedPartitionIdsBitmap(
+                    tableMetadata.getPartitionTombstone().toBitmapBytes());
+        }
         return pbTableMetadata;
     }
 
@@ -758,12 +804,10 @@ public class ServerRpcMessageUtils {
     }
 
     private static TableMetadata toTableMetaData(PbTableMetadata pbTableMetadata) {
-        TablePath tablePath = toTablePath(pbTableMetadata.getTablePath());
-        long tableId = pbTableMetadata.getTableId();
         TableInfo tableInfo =
                 TableInfo.of(
-                        tablePath,
-                        tableId,
+                        toTablePath(pbTableMetadata.getTablePath()),
+                        pbTableMetadata.getTableId(),
                         pbTableMetadata.getSchemaId(),
                         TableDescriptor.fromJsonBytes(pbTableMetadata.getTableJson()),
                         // For backward capability. When an older Coordinator sends an
@@ -786,7 +830,31 @@ public class ServerRpcMessageUtils {
             bucketMetadata.add(toBucketMetadata(pbBucketMetadata));
         }
 
-        return new TableMetadata(tableInfo, bucketMetadata);
+        List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+        for (PbIndexMetadata pbIndexMetadata : pbTableMetadata.getIndexMetadatasList()) {
+            List<BucketMetadata> indexBuckets = new ArrayList<>();
+            for (PbBucketMetadata pbBucketMetadata : pbIndexMetadata.getBucketMetadatasList()) {
+                indexBuckets.add(toBucketMetadata(pbBucketMetadata));
+            }
+            indexes.add(
+                    new TableMetadata.IndexMetadata(
+                            pbIndexMetadata.getIndexTableId(),
+                            pbIndexMetadata.hasIndexName() ? pbIndexMetadata.getIndexName() : null,
+                            pbIndexMetadata.hasBucketCount()
+                                    ? pbIndexMetadata.getBucketCount()
+                                    : null,
+                            indexBuckets,
+                            pbIndexMetadata.hasDeleted() && pbIndexMetadata.isDeleted()));
+        }
+        return new TableMetadata(
+                tableInfo,
+                bucketMetadata,
+                pbTableMetadata.hasDeleted() && pbTableMetadata.isDeleted(),
+                pbTableMetadata.hasDeletedPartitionIdsBitmap()
+                        ? PartitionTombstone.fromBitmapBytes(
+                                pbTableMetadata.getDeletedPartitionIdsBitmap())
+                        : null,
+                indexes);
     }
 
     private static BucketMetadata toBucketMetadata(PbBucketMetadata pbBucketMetadata) {
@@ -1109,7 +1177,8 @@ public class ServerRpcMessageUtils {
     }
 
     public static Map<TableBucket, FetchReqInfo> getFetchLogData(FetchLogRequest request) {
-        Map<TableBucket, FetchReqInfo> fetchDataMap = new HashMap<>();
+        // The server consumes the shared fetch budget in request order.
+        Map<TableBucket, FetchReqInfo> fetchDataMap = new LinkedHashMap<>();
         for (PbFetchLogReqForTable fetchLogReqForTable : request.getTablesReqsList()) {
             long tableId = fetchLogReqForTable.getTableId();
             final int[] projectionFields;
@@ -1119,6 +1188,26 @@ public class ServerRpcMessageUtils {
                 projectionFields = null;
             }
 
+            Map<Integer, List<String>> variantFields =
+                    fetchLogReqForTable.getVariantFieldProjectionsCount() == 0
+                            ? Collections.emptyMap()
+                            : new LinkedHashMap<>();
+            for (PbVariantFieldProjection hint :
+                    fetchLogReqForTable.getVariantFieldProjectionsList()) {
+                if (projectionFields == null
+                        || !hint.hasColumnIndex()
+                        || hint.getFieldNamesCount() == 0
+                        || variantFields.containsKey(hint.getColumnIndex())) {
+                    throw new InvalidColumnProjectionException(
+                            "Invalid Variant field projection hint.");
+                }
+                variantFields.put(
+                        hint.getColumnIndex(),
+                        Collections.unmodifiableList(new ArrayList<>(hint.getFieldNamesList())));
+            }
+            if (!variantFields.isEmpty()) {
+                variantFields = Collections.unmodifiableMap(variantFields);
+            }
             List<PbFetchLogReqForBucket> bucketsReqsList = fetchLogReqForTable.getBucketsReqsList();
             for (PbFetchLogReqForBucket fetchLogReqForBucket : bucketsReqsList) {
                 int bucketId = fetchLogReqForBucket.getBucketId();
@@ -1133,7 +1222,8 @@ public class ServerRpcMessageUtils {
                                 tableId,
                                 fetchLogReqForBucket.getFetchOffset(),
                                 fetchLogReqForBucket.getMaxFetchBytes(),
-                                projectionFields));
+                                projectionFields,
+                                variantFields));
             }
         }
 
@@ -1159,6 +1249,12 @@ public class ServerRpcMessageUtils {
             }
             if (bucketResult.hasMinRetainOffset()) {
                 fetchLogRespForBucket.setMinRetainOffset(bucketResult.getMinRetainOffset());
+            }
+            if (bucketResult.hasAllIndexAckedOffset()) {
+                fetchLogRespForBucket.setAllIndexAckedOffset(bucketResult.getAllIndexAckedOffset());
+            }
+            if (bucketResult.getSyncIndexWatermark() != null) {
+                fetchLogRespForBucket.setSyncIndexWatermark(bucketResult.getSyncIndexWatermark());
             }
             if (tb.getPartitionId() != null) {
                 fetchLogRespForBucket.setPartitionId(tb.getPartitionId());
@@ -1256,13 +1352,7 @@ public class ServerRpcMessageUtils {
         for (PbCommitConsumerOffsetsRequestTable table : request.getTablesList()) {
             for (PbCommitConsumerOffsetsRequestBucket bucket : table.getBucketsList()) {
                 Long partitionId = bucket.hasPartitionId() ? bucket.getPartitionId() : null;
-                if (partitionId != null && partitionId == NON_PARTITIONED_PARTITION_ID) {
-                    throw new InvalidPartitionException(
-                            "partition_id="
-                                    + NON_PARTITIONED_PARTITION_ID
-                                    + " is reserved for internal offset storage; "
-                                    + "omit partition_id for non-partitioned tables.");
-                }
+                validateOffsetPartitionId(partitionId);
                 TableBucket tableBucket =
                         new TableBucket(table.getTableId(), partitionId, bucket.getBucketId());
                 offsets.put(
@@ -1270,6 +1360,15 @@ public class ServerRpcMessageUtils {
                         new ConsumerOffsetAndMetadata(
                                 bucket.getOffset(),
                                 bucket.hasMetadata() ? bucket.getMetadata() : null));
+            }
+        }
+        for (Map.Entry<TableBucket, ConsumerOffsetAndMetadata> entry : offsets.entrySet()) {
+            if (entry.getValue().getOffset() < 0) {
+                throw new InvalidRequestException(
+                        "Consumer offset for "
+                                + entry.getKey()
+                                + " must not be negative: "
+                                + entry.getValue().getOffset());
             }
         }
         return offsets;
@@ -1293,6 +1392,7 @@ public class ServerRpcMessageUtils {
         for (PbGetConsumerOffsetsRequestTable table : request.getTablesList()) {
             for (PbGetConsumerOffsetsRequestBucket bucket : table.getBucketsList()) {
                 Long partitionId = bucket.hasPartitionId() ? bucket.getPartitionId() : null;
+                validateOffsetPartitionId(partitionId);
                 TableBucket tableBucket =
                         new TableBucket(table.getTableId(), partitionId, bucket.getBucketId());
                 if (!seenBuckets.add(tableBucket)) {
@@ -1339,6 +1439,32 @@ public class ServerRpcMessageUtils {
                                                 .setTableId(tableId)
                                                 .addAllBuckets(buckets))));
         return response;
+    }
+
+    /** Extracts one source window per target index bucket. */
+    public static List<PutIndexDataForBucket> toPutIndexDataForBuckets(PutIndexRequest request) {
+        Set<Integer> buckets = new HashSet<>();
+        List<PutIndexDataForBucket> entries = new ArrayList<>(request.getBucketsReqsCount());
+        for (PbPutIndexReqForBucket bucket : request.getBucketsReqsList()) {
+            int indexBucketId = bucket.getIndexBucketId();
+            if (!buckets.add(indexBucketId)) {
+                throw new InvalidRequestException("Duplicate index bucket: " + indexBucketId);
+            }
+            ByteBuffer recordsBuffer = toByteBuffer(bucket.getRecordsSlice());
+            if (recordsBuffer.remaining() < DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE) {
+                throw new InvalidRequestException(
+                        "PutIndex records batch is shorter than the header size.");
+            }
+            entries.add(
+                    new PutIndexDataForBucket(
+                            new TableBucket(request.getIndexTableId(), indexBucketId),
+                            request.getMainTableId(),
+                            bucket.hasSourcePartitionId() ? bucket.getSourcePartitionId() : null,
+                            bucket.getSourceBucketId(),
+                            bucket.getWindowEndOffset(),
+                            DefaultKvRecordBatch.pointToByteBuffer(recordsBuffer.slice())));
+        }
+        return entries;
     }
 
     /**
@@ -1519,6 +1645,7 @@ public class ServerRpcMessageUtils {
         for (PbDeleteConsumerOffsetsRequestTable table : request.getTablesList()) {
             for (PbDeleteConsumerOffsetsRequestBucket bucket : table.getBucketsList()) {
                 Long partitionId = bucket.hasPartitionId() ? bucket.getPartitionId() : null;
+                validateOffsetPartitionId(partitionId);
                 TableBucket tableBucket =
                         new TableBucket(table.getTableId(), partitionId, bucket.getBucketId());
                 if (!seenBuckets.add(tableBucket)) {
@@ -1530,6 +1657,16 @@ public class ServerRpcMessageUtils {
             }
         }
         return requestedBuckets;
+    }
+
+    private static void validateOffsetPartitionId(Long partitionId) {
+        if (partitionId != null && partitionId == NON_PARTITIONED_PARTITION_ID) {
+            throw new InvalidPartitionException(
+                    "partition_id="
+                            + NON_PARTITIONED_PARTITION_ID
+                            + " is reserved for internal offset storage; "
+                            + "omit partition_id for non-partitioned tables.");
+        }
     }
 
     /** Builds the list-groups response. */
@@ -1594,6 +1731,20 @@ public class ServerRpcMessageUtils {
                                         new PbDeleteConsumerOffsetsResponseTable()
                                                 .setTableId(tableId)
                                                 .addAllBuckets(buckets))));
+        return response;
+    }
+
+    /** Returns the application status of each target bucket. */
+    public static PutIndexResponse makePutIndexResponse(
+            Collection<PutIndexResultForBucket> results) {
+        PutIndexResponse response = new PutIndexResponse();
+        for (PutIndexResultForBucket result : results) {
+            PbPutIndexRespForBucket bucket =
+                    response.addBucketsResp().setIndexBucketId(result.getBucketId());
+            if (result.failed()) {
+                bucket.setError(result.getErrorCode(), result.getErrorMessage());
+            }
+        }
         return response;
     }
 
@@ -1981,13 +2132,20 @@ public class ServerRpcMessageUtils {
         return listOffsetsRequest;
     }
 
+    /** Creates a commit with the recovery identity captured by the original KV context. */
     public static CommitKvSnapshotRequest makeCommitKvSnapshotRequest(
-            CompletedSnapshot completedSnapshot, int coordinatorEpoch, int bucketLeaderEpoch) {
+            CompletedSnapshot completedSnapshot,
+            int coordinatorEpoch,
+            int bucketLeaderEpoch,
+            @Nullable Long previousRecoverySnapshotId) {
         CommitKvSnapshotRequest request = new CommitKvSnapshotRequest();
         byte[] completedSnapshotBytes = CompletedSnapshotJsonSerde.toJson(completedSnapshot);
         request.setCompletedSnapshot(completedSnapshotBytes)
                 .setCoordinatorEpoch(coordinatorEpoch)
                 .setBucketLeaderEpoch(bucketLeaderEpoch);
+        if (previousRecoverySnapshotId != null) {
+            request.setPreviousRecoverySnapshotId(previousRecoverySnapshotId);
+        }
         return request;
     }
 
@@ -1995,8 +2153,9 @@ public class ServerRpcMessageUtils {
             long tableId,
             @Nullable Long partitionId,
             Map<Integer, Optional<BucketSnapshot>> latestSnapshots,
-            int numBuckets) {
-        List<PbKvSnapshot> pbSnapshots = makePbKvSnapshots(latestSnapshots, numBuckets);
+            int numBuckets,
+            boolean sync) {
+        List<PbKvSnapshot> pbSnapshots = makePbKvSnapshots(latestSnapshots, numBuckets, sync);
         GetLatestKvSnapshotsResponse response =
                 new GetLatestKvSnapshotsResponse()
                         .setTableId(tableId)
@@ -2008,7 +2167,7 @@ public class ServerRpcMessageUtils {
     }
 
     private static List<PbKvSnapshot> makePbKvSnapshots(
-            Map<Integer, Optional<BucketSnapshot>> snapshots, int numBuckets) {
+            Map<Integer, Optional<BucketSnapshot>> snapshots, int numBuckets, boolean sync) {
         List<PbKvSnapshot> result = new ArrayList<>();
         for (int bucket = 0; bucket < numBuckets; bucket++) {
             Optional<BucketSnapshot> snapshot = snapshots.get(bucket);
@@ -2017,6 +2176,8 @@ public class ServerRpcMessageUtils {
                 pbKvSnapshot
                         .setSnapshotId(snapshot.get().getSnapshotId())
                         .setLogOffset(snapshot.get().getLogOffset());
+            } else if (sync) {
+                pbKvSnapshot.setLogOffset(0L);
             }
             result.add(pbKvSnapshot);
         }
@@ -2251,7 +2412,8 @@ public class ServerRpcMessageUtils {
                     entry.getValue(),
                     tableBucketsMaxTimestamp.get(tableId),
                     null, // no metadata for V1
-                    LakeCommitResult.KEEP_LATEST); // V1: keep only latest snapshot
+                    LakeCommitResult.KEEP_LATEST, // V1: keep only latest snapshot
+                    null);
         }
 
         // Add V2 format snapshots (current)
@@ -2279,7 +2441,10 @@ public class ServerRpcMessageUtils {
                     lakeTableInfoByTableId.get(tableId), // may be null for V2-only
                     tableBucketsMaxTimestamp.get(tableId), // may be null
                     lakeSnapshotMetadata,
-                    earliestSnapshotIDToKeep);
+                    earliestSnapshotIDToKeep,
+                    pbLakeTableSnapshotMetadata.hasPositionIndexDeltaManifestPath()
+                            ? pbLakeTableSnapshotMetadata.getPositionIndexDeltaManifestPath()
+                            : null);
         }
 
         return builder.build();
@@ -2582,6 +2747,12 @@ public class ServerRpcMessageUtils {
                 new ListRebalanceProgressResponse()
                         .setRebalanceId(rebalanceProgress.rebalanceId())
                         .setRebalanceStatus(rebalanceProgress.status().getCode());
+        if (rebalanceProgress.startedAtMs() >= 0) {
+            response.setStartedAtMs(rebalanceProgress.startedAtMs());
+        }
+        if (rebalanceProgress.completedAtMs() >= 0) {
+            response.setCompletedAtMs(rebalanceProgress.completedAtMs());
+        }
 
         Map<Long, List<PbRebalanceProgressForBucket>> tableIdToPbBuckets = new HashMap<>();
         for (Map.Entry<TableBucket, RebalanceResultForBucket> progressForBucket :
@@ -2710,6 +2881,31 @@ public class ServerRpcMessageUtils {
                             reqForBucket.getBucketId()));
         }
         return tableBuckets;
+    }
+
+    public static GetDeletionVectorsResponse makeGetDeletionVectorsResponse(
+            BucketDeletionVectors deletionVectors) {
+        GetDeletionVectorsResponse response =
+                new GetDeletionVectorsResponse()
+                        .setReadableSnapshotId(deletionVectors.getLakeSnapshotId())
+                        .setLogStartOffset(deletionVectors.getLogStartOffset())
+                        .setLogEndOffset(deletionVectors.getLogEndOffset());
+        try {
+            if (!deletionVectors.getLogDeletionVector().isEmpty()) {
+                response.setLogDvBitmap(
+                        serializePortableRoaringBitmap64(deletionVectors.getLogDeletionVector()));
+            }
+            for (Map.Entry<String, Roaring64NavigableMap> entry :
+                    deletionVectors.getLakeDeletionVectors().entrySet()) {
+                response.addLakeDvEntry()
+                        .setFilePath(entry.getKey())
+                        .setDeletedPositionsBitmap(
+                                serializePortableRoaringBitmap64(entry.getValue()));
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return response;
     }
 
     public static GetTableStatsResponse makeGetTableStatsResponse(

@@ -24,6 +24,12 @@ import org.apache.fluss.utils.Projection;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -40,12 +46,26 @@ public final class TableScanSpec {
     private final TableInfo tableInfo;
     @Nullable private final Projection projection;
     @Nullable private final Predicate filter;
+    private final Map<Integer, List<String>> variantFields;
 
     public TableScanSpec(
-            TableInfo tableInfo, @Nullable Projection projection, @Nullable Predicate filter) {
+            TableInfo tableInfo,
+            @Nullable Projection projection,
+            @Nullable Predicate filter,
+            Map<Integer, List<String>> variantFields) {
         this.tableInfo = checkNotNull(tableInfo, "tableInfo");
         this.projection = projection;
         this.filter = filter;
+        Map<Integer, List<String>> fields = new LinkedHashMap<>();
+        variantFields.forEach(
+                (column, names) ->
+                        fields.put(column, Collections.unmodifiableList(new ArrayList<>(names))));
+        this.variantFields = Collections.unmodifiableMap(fields);
+    }
+
+    /** Returns optional top-level Variant field hints, indexed by table column. */
+    public Map<Integer, List<String>> getVariantFields() {
+        return variantFields;
     }
 
     public TableInfo getTableInfo() {
