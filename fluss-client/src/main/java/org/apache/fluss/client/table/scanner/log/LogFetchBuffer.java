@@ -303,19 +303,38 @@ public class LogFetchBuffer implements AutoCloseable {
      *
      * @return {@link TableBucket bucket} set
      */
-    @Nullable
     Set<TableBucket> bufferedBuckets() {
+        return bufferedBuckets(null);
+    }
+
+    /** Optionally collect buckets with unread RPC records in the same buffer snapshot. */
+    Set<TableBucket> bufferedBuckets(@Nullable Collection<TableBucket> withRecords) {
         return inLock(
                 lock,
                 () -> {
                     final Set<TableBucket> buckets = new HashSet<>();
                     if (nextInLineFetch != null && !nextInLineFetch.isConsumed()) {
-                        buckets.add(nextInLineFetch.tableBucket);
+                        addBufferedBucket(nextInLineFetch, buckets, withRecords);
                     }
-                    completedFetches.forEach(cf -> buckets.add(cf.tableBucket));
+                    for (CompletedFetch fetch : completedFetches) {
+                        addBufferedBucket(fetch, buckets, withRecords);
+                    }
                     buckets.addAll(pendingFetches.keySet());
                     return buckets;
                 });
+    }
+
+    private static void addBufferedBucket(
+            CompletedFetch fetch,
+            Set<TableBucket> buckets,
+            @Nullable Collection<TableBucket> withRecords) {
+        buckets.add(fetch.tableBucket);
+        // Empty responses and remote downloads must not cause repeated zero-wait fetches.
+        if (withRecords != null
+                && fetch instanceof DefaultCompletedFetch
+                && fetch.sizeInBytes > 0) {
+            withRecords.add(fetch.tableBucket);
+        }
     }
 
     /** Return the set of {@link TableBucket buckets} for which we have pending fetches. */

@@ -23,6 +23,7 @@ import org.apache.fluss.client.metrics.TestingScannerMetricGroup;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.LogRecordReadContext;
@@ -40,12 +41,18 @@ import org.apache.fluss.rpc.messages.PbServerNode;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -59,10 +66,191 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getFetchLogData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeFetchLogResponse;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithBaseOffset;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests the timeout budget across all blocking stages of a log scanner poll. */
+/** Tests fetch scheduling and timeout handling in the log scanner poll loop. */
 class AbstractLogScannerPollTest {
+
+    private static final TableBucket COLD = new TableBucket(DATA1_TABLE_ID, 0);
+    private static final TableBucket HOT = new TableBucket(DATA1_TABLE_ID, 1);
+
+    @Test
+    void testPrefetchNewRecordsAfterEmptyBucketResponse() throws Exception {
+        FetchGateway gateway = new FetchGateway();
+        try (TestScanner scanner =
+                createScanner(new Configuration(), gateway, new FetchGateway())) {
+            fetchFirstBatch(scanner, gateway, 0L);
+            // A record arrives after the empty response, before the next prefetch.
+            MemoryLogRecords records = genMemoryLogRecordsWithBaseOffset(0L, DATA1.subList(0, 1));
+            FetchLogResultForBucket result =
+                    FetchLogResultForBucket.records(COLD, records, 1L, -1L, -1L);
+            gateway.nextResponse.complete(
+                    makeFetchLogResponse(Collections.singletonMap(COLD, result)));
+
+            assertThat(scanner.poll(Duration.ZERO).records(HOT)).hasSize(2);
+            ScanRecords next = scanner.poll(Duration.ZERO);
+            assertThat(next.records(COLD)).hasSize(1);
+            assertThat(next.records(HOT)).hasSize(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 10L})
+    void testFetchWaitWhilePeerIsPartiallyConsumed(long highWatermark) throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.CLIENT_SCANNER_LOG_FETCH_WAIT_MAX_TIME, Duration.ofMillis(750));
+        conf.set(ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MIN_BYTES, new MemorySize(64));
+        FetchGateway gateway = new FetchGateway();
+        FetchGateway otherLeader = new FetchGateway();
+        try (TestScanner scanner = createScanner(conf, gateway, otherLeader)) {
+            fetchFirstBatch(scanner, gateway, highWatermark);
+            assertThat(gateway.request.getMaxWaitMs()).isEqualTo(750);
+            TableBucket other = new TableBucket(DATA1_TABLE_ID, 2);
+            scanner.logScannerStatus.assignScanBuckets(Collections.singletonMap(other, 0L));
+
+            assertThat(scanner.poll(Duration.ZERO).records(HOT)).hasSize(2);
+            assertThat(gateway.requests).isEqualTo(2);
+            assertThat(getFetchLogData(gateway.request)).containsOnlyKeys(COLD);
+            assertThat(gateway.request.hasMaxWaitMs()).isTrue();
+            assertThat(gateway.request.getMaxWaitMs()).isZero();
+            assertThat(gateway.request.getMinBytes()).isEqualTo(64);
+            assertThat(getFetchLogData(otherLeader.request)).containsOnlyKeys(other);
+            assertThat(otherLeader.request.getMaxWaitMs()).isEqualTo(750);
+
+            gateway.response.complete(emptyResponse());
+            assertThat(scanner.poll(Duration.ZERO).records(HOT)).hasSize(1);
+            assertThat(gateway.requests).isEqualTo(3);
+            assertThat(gateway.request.getMaxWaitMs()).isEqualTo(750);
+            assertThat(getFetchLogData(gateway.request)).containsOnlyKeys(COLD, HOT);
+            assertThat(getFetchLogData(gateway.request).get(HOT).getFetchOffset()).isEqualTo(3L);
+            assertThat(getFetchLogData(gateway.request).get(COLD).getFetchOffset()).isZero();
+        }
+    }
+
+    @Test
+    void testQueuedEmptyResponseKeepsLongPolling() throws Exception {
+        FetchGateway gateway = new FetchGateway();
+        try (TestScanner scanner =
+                createScanner(new Configuration(), gateway, new FetchGateway())) {
+            scanner.poll(Duration.ZERO);
+            int maxWaitMs = gateway.request.getMaxWaitMs();
+            gateway.response.complete(emptyResponse());
+            scanner.logScannerStatus.assignScanBuckets(Collections.singletonMap(HOT, 0L));
+            scanner.logFetcher.sendFetches();
+            assertThat(getFetchLogData(gateway.request)).containsOnlyKeys(HOT);
+            assertThat(gateway.request.getMaxWaitMs()).isEqualTo(maxWaitMs);
+        }
+    }
+
+    @Test
+    void testEmptyResponseWakesPollAfterBufferedBucketDrains() throws Exception {
+        FetchGateway gateway = new FetchGateway();
+        try (TestScanner scanner =
+                createScanner(new Configuration(), gateway, new FetchGateway())) {
+            fetchFirstBatch(scanner, gateway, 0L);
+            int maxWaitMs = gateway.request.getMaxWaitMs();
+            assertThat(scanner.poll(Duration.ZERO).records(HOT)).hasSize(2);
+            assertThat(gateway.request.getMaxWaitMs()).isZero();
+            // The zero-wait RPC can still be in flight when the hot bucket drains.
+            CompletableFuture<FetchLogResponse> pending = gateway.response;
+            assertThat(scanner.poll(Duration.ZERO).records(HOT)).hasSize(1);
+            assertThat(gateway.requests).isEqualTo(2);
+            FutureTask<ScanRecords> poll =
+                    new FutureTask<>(() -> scanner.poll(Duration.ofSeconds(30)));
+            Thread thread = new Thread(poll, "waiting-log-scanner");
+            thread.start();
+            try {
+                retry(
+                        Duration.ofSeconds(10),
+                        () -> assertThat(thread.getState()).isEqualTo(Thread.State.TIMED_WAITING));
+                pending.complete(emptyResponse());
+                assertThat(poll.get(10, TimeUnit.SECONDS).isEmpty()).isTrue();
+            } finally {
+                if (!poll.isDone()) {
+                    scanner.wakeup();
+                }
+                thread.join(TimeUnit.SECONDS.toMillis(10));
+            }
+            assertThat(gateway.requests).isEqualTo(3);
+            assertThat(gateway.request.getMaxWaitMs()).isEqualTo(maxWaitMs);
+            assertThat(getFetchLogData(gateway.request)).containsOnlyKeys(COLD, HOT);
+        }
+    }
+
+    private static FetchLogResponse emptyResponse() {
+        FetchLogResultForBucket empty =
+                FetchLogResultForBucket.records(COLD, MemoryLogRecords.EMPTY, 0L, -1L, -1L);
+        return makeFetchLogResponse(Collections.singletonMap(COLD, empty));
+    }
+
+    private static void fetchFirstBatch(
+            TestScanner scanner, FetchGateway gateway, long coldHighWatermark) throws Exception {
+        scanner.logScannerStatus.assignScanBuckets(Collections.singletonMap(HOT, 0L));
+        scanner.poll(Duration.ZERO);
+        assertThat(getFetchLogData(gateway.request)).containsOnlyKeys(COLD, HOT);
+        // Drain the empty bucket first so only the hot bucket has buffered records.
+        Map<TableBucket, FetchLogResultForBucket> results = new LinkedHashMap<>();
+        results.put(
+                COLD,
+                FetchLogResultForBucket.records(
+                        COLD, MemoryLogRecords.EMPTY, coldHighWatermark, -1L, -1L));
+        MemoryLogRecords records = genMemoryLogRecordsWithBaseOffset(0L, DATA1.subList(0, 3));
+        results.put(HOT, FetchLogResultForBucket.records(HOT, records, 20L, -1L, -1L));
+        gateway.response.complete(makeFetchLogResponse(results));
+    }
+
+    private static TestScanner createScanner(
+            Configuration conf, FetchGateway gateway, FetchGateway otherLeader) {
+        conf.set(ConfigOptions.CLIENT_SCANNER_LOG_MAX_POLL_RECORDS, 2);
+        Map<Integer, TestTabletServerGateway> gateways = new HashMap<>();
+        gateways.put(NODE1.id(), gateway);
+        gateways.put(NODE2.id(), otherLeader);
+        TestingMetadataUpdater updater =
+                new TestingMetadataUpdater(
+                        TestingMetadataUpdater.COORDINATOR,
+                        Arrays.asList(NODE1, NODE1, NODE2),
+                        Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_INFO),
+                        gateways,
+                        conf);
+        LogScannerStatus status = new LogScannerStatus();
+        status.assignScanBuckets(Collections.singletonMap(COLD, 0L));
+        TestingScannerMetricGroup metrics = TestingScannerMetricGroup.newInstance();
+        LogFetcher fetcher =
+                new LogFetcher(
+                        "test",
+                        status,
+                        conf,
+                        updater,
+                        metrics,
+                        new RemoteFileDownloader(1),
+                        LogRecordReadContext.SchemaResolution.TARGET);
+        fetcher.registerTable(
+                new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
+                new TestingClientSchemaGetter(
+                        DATA1_TABLE_PATH, new SchemaInfo(DATA1_SCHEMA, 0), updater, conf));
+        return new TestScanner(status, fetcher, metrics, conf, updater);
+    }
+
+    private static class FetchGateway extends TestTabletServerGateway {
+        private int requests;
+        private FetchLogRequest request;
+        private CompletableFuture<FetchLogResponse> response;
+        private CompletableFuture<FetchLogResponse> nextResponse = new CompletableFuture<>();
+
+        private FetchGateway() {
+            super(false, Collections.emptySet());
+        }
+
+        @Override
+        public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+            requests++;
+            this.request = request;
+            response = nextResponse;
+            nextResponse = new CompletableFuture<>();
+            return response;
+        }
+    }
 
     @Test
     void testCommittedOffsetLookupSharesTimeoutWithFetchWait() throws Exception {
