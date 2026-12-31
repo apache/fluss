@@ -31,7 +31,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -47,7 +46,7 @@ import java.util.Objects;
  * instead of treating missing data as empty.
  *
  * <p>A checkpoint is one bucket's full index at a registration, so the registrations before it can
- * be dropped. Everything is found by name: a registration names its delta manifest, and the
+ * be dropped. Readers find everything by name: a registration names its delta manifest, and the
  * manifest of a checkpoint lies under the delta of its registration.
  */
 @Internal
@@ -89,21 +88,11 @@ public interface PositionIndexStore {
     void deleteStaged(StagedBucketDelta staged) throws IOException;
 
     /**
-     * Deletes the delta at {@code manifest} and its checkpoints, except their SSTs, which later
-     * checkpoints can share. Only a delta that no registration names may be deleted. Deleting a
-     * delta that does not exist does nothing.
+     * Deletes the delta at {@code manifest} and its checkpoints, but only their retired SSTs, as
+     * later checkpoints can use the others. Only a delta that no registration names may be deleted.
+     * Deleting a delta that does not exist does nothing.
      */
     void deleteDelta(String manifest) throws IOException;
-
-    /**
-     * Deletes the dropped deltas, and the SSTs of their checkpoints that no kept delta uses. A
-     * failed deletion doesn't stop the others.
-     *
-     * @param keptDeltaManifests all other registered deltas
-     */
-    void deleteDroppedDeltas(
-            Collection<String> droppedDeltaManifests, Collection<String> keptDeltaManifests)
-            throws IOException;
 
     // ------------------------------------------------------------------------------------------
     // Checkpoints
@@ -132,11 +121,11 @@ public interface PositionIndexStore {
      * checkpoint already. Writers never replace a checkpoint, even an incomplete one. Only the
      * retention manager may delete a checkpoint after its registration is removed.
      *
-     * @param previousCheckpoint the last one that the same RocksDB instance has stored, whose SSTs
-     *     are not uploaded again, or null if there is none or its registration was dropped before
-     *     {@code registeredDelta}
+     * @param previousCheckpoint the last one that the same RocksDB instance has stored, or null.
+     *     Its SSTs are not uploaded again, and those that the new checkpoint doesn't use are
+     *     retired. It must not be passed again, as a failed call can still have stored a checkpoint
+     *     that uses them
      * @return the checkpoint, or null if there is one already
-     * @throws IOException also if a cleanup has deleted {@code previousCheckpoint}
      */
     @Nullable
     IndexCheckpoint writeCheckpoint(
@@ -145,6 +134,12 @@ public interface PositionIndexStore {
             LocalBucketCheckpoint checkpoint,
             @Nullable IndexCheckpoint previousCheckpoint)
             throws IOException;
+
+    /**
+     * Records that no later checkpoint uses the SSTs of {@code checkpoint}, so that {@link
+     * #deleteDelta} deletes them with its delta. If this fails, they stay.
+     */
+    void retireCheckpoint(IndexCheckpoint checkpoint);
 
     // ------------------------------------------------------------------------------------------
     // Writers and values

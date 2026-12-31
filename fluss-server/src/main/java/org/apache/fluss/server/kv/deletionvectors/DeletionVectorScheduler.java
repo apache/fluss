@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 import org.apache.fluss.utils.concurrent.Scheduler;
@@ -52,6 +53,7 @@ public final class DeletionVectorScheduler implements AutoCloseable {
     // apart from the loads, which a long rebuild or checkpoint must not hold up
     private final Scheduler rebuildScheduler;
     private final Scheduler checkpointScheduler;
+    private volatile boolean closed;
 
     public DeletionVectorScheduler(int rebuildThreads) {
         this(
@@ -113,6 +115,19 @@ public final class DeletionVectorScheduler implements AutoCloseable {
                 "write-position-index-checkpoint", manager::writeCheckpoint);
     }
 
+    /** Not on the checkpoint threads, as a long upload would delay it. */
+    void scheduleRetireCheckpoint(DeletionVectorManager manager, IndexCheckpoint checkpoint) {
+        loadScheduler.scheduleOnce(
+                "retire-position-index-checkpoint",
+                () -> {
+                    // shutdown() still runs the queued tasks, but a stopping server shouldn't wait
+                    // for a remote write of each bucket
+                    if (!closed) {
+                        manager.retireCheckpoint(checkpoint);
+                    }
+                });
+    }
+
     /** Runs the task now, and again after a delay while it fails, until the bucket is closed. */
     private static void scheduleWithRetries(
             Scheduler scheduler,
@@ -151,6 +166,7 @@ public final class DeletionVectorScheduler implements AutoCloseable {
     /** Waits for the running tasks. */
     @Override
     public void close() throws InterruptedException {
+        closed = true;
         applyScheduler.shutdown();
         loadScheduler.shutdown();
         rebuildScheduler.shutdown();

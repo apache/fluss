@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.checkFileName;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** The JSON serde for {@link RowPosCheckpointManifest}. */
@@ -102,8 +103,8 @@ public final class RowPosCheckpointManifestJsonSerde
         for (JsonNode file : node.get(CHECKPOINT_FILES_KEY)) {
             checkpointFiles.add(
                     new CheckpointFileEntry(
-                            file.get(LOCAL_NAME_KEY).asText(),
-                            file.get(REMOTE_NAME_KEY).asText(),
+                            checkFileName(file.get(LOCAL_NAME_KEY).asText()),
+                            checkFileName(file.get(REMOTE_NAME_KEY).asText()),
                             file.get(SIZE_KEY).asLong()));
         }
         Map<Long, String> dataFileNamesById = new HashMap<>();

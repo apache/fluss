@@ -67,8 +67,9 @@ final class PositionIndex implements Closeable {
     private RocksDBInstance rocksDB;
     private final Map<Long, String> dataFileNamesById = new HashMap<>();
 
-    // The last checkpoint that this RocksDB instance has stored. The next one reuses its SSTs. Not
-    // set for a loaded checkpoint, whose SSTs belong to another instance.
+    // The last checkpoint that this RocksDB instance has stored, whose SSTs the next one reuses.
+    // Not set while the next one is written or after it failed, nor for a loaded checkpoint, whose
+    // SSTs belong to another instance.
     @Nullable private IndexCheckpoint previousCheckpoint;
 
     // of the last checkpoint, 0 if there is none
@@ -204,8 +205,10 @@ final class PositionIndex implements Closeable {
     }
 
     @Nullable
-    IndexCheckpoint getPreviousCheckpoint() {
-        return previousCheckpoint;
+    IndexCheckpoint getAndClearPreviousCheckpoint() {
+        IndexCheckpoint checkpoint = previousCheckpoint;
+        previousCheckpoint = null;
+        return checkpoint;
     }
 
     /** Links the files of the index in {@code checkpointDir}, which must not exist. */

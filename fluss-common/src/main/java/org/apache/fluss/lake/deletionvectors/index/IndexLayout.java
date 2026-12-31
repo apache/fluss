@@ -24,6 +24,8 @@ import org.apache.fluss.shaded.guava32.com.google.common.primitives.Longs;
 
 import javax.annotation.Nullable;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
 /**
  * The paths of the files of a {@link FlussPositionIndexStore}:
  *
@@ -35,6 +37,7 @@ import javax.annotation.Nullable;
  * rowPos/deltas/{deltaId}/checkpoints/[{partitionId}/]{bucket}/
  *     {uuid}                                                  a RocksDB file other than an SST
  *     rowpos-checkpoint.manifest                              written after the files it lists
+ * rowPos/deltas/{deltaId}/retired/{uuid}                      a retirement record
  * rowPos/shared/[{partitionId}/]{bucket}/{uuid}               an SST of one or more checkpoints
  * </pre>
  *
@@ -45,6 +48,7 @@ final class IndexLayout {
 
     private static final String ROW_POS_DIR = "rowPos";
     private static final String CHECKPOINTS_DIR = "checkpoints";
+    private static final String RETIRED_DIR = "retired";
     private static final String SHARED_DIR = "shared";
 
     /** The format version of staged SSTs, which the staged part records. */
@@ -72,22 +76,18 @@ final class IndexLayout {
      *     store
      */
     FsPath checkpointDir(TableBucket bucket, String deltaManifest) {
-        return bucketDir(checkpointsDir(deltaManifest), bucket);
+        FsPath deltaDir = deltaDir(parseAndValidateDeltaId(deltaManifest));
+        return bucketDir(new FsPath(deltaDir, CHECKPOINTS_DIR), bucket);
     }
 
-    /** The parent of the {@link #checkpointDir} of all buckets. */
-    FsPath checkpointsDir(String deltaManifest) {
-        return new FsPath(deltaDir(parseAndValidateDeltaId(deltaManifest)), CHECKPOINTS_DIR);
+    /** The directory of the {@link RetiredSsts} of a delta's checkpoints. */
+    FsPath retiredDir(String deltaManifest) {
+        return new FsPath(deltaDir(parseAndValidateDeltaId(deltaManifest)), RETIRED_DIR);
     }
 
     /** The directory of the SSTs that the checkpoints of a bucket can share. */
     FsPath sharedDir(TableBucket bucket) {
-        return bucketDir(sharedDir(), bucket);
-    }
-
-    /** The parent of the {@link #sharedDir(TableBucket)} of all buckets. */
-    FsPath sharedDir() {
-        return new FsPath(rowPosDir, SHARED_DIR);
+        return bucketDir(new FsPath(rowPosDir, SHARED_DIR), bucket);
     }
 
     FsPath deltaManifestPath(long deltaId) {
@@ -119,6 +119,15 @@ final class IndexLayout {
                             manifest, rowPosDir));
         }
         return deltaId;
+    }
+
+    /** Returns {@code name}, or throws if it is a path instead of the name of a file. */
+    static String checkFileName(String name) {
+        checkArgument(
+                !name.contains("/") && !name.contains("\\") && !name.contains(":"),
+                "Invalid file name: %s",
+                name);
+        return name;
     }
 
     private static FsPath bucketDir(FsPath parent, TableBucket bucket) {

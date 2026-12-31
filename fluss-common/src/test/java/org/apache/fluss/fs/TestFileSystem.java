@@ -190,6 +190,9 @@ public class TestFileSystem extends LocalFileSystem {
             record("list " + f.getPath());
         }
         FileStatus[] stati = super.listStatus(f);
+        if (stati == null) {
+            return null;
+        }
         LocalFileStatus[] newStati = new LocalFileStatus[stati.length];
         for (int i = 0; i < stati.length; i++) {
             newStati[i] = new LocalFileStatus(((LocalFileStatus) stati[i]).getFile(), this);

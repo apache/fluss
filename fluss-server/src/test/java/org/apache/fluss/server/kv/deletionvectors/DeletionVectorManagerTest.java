@@ -21,7 +21,9 @@ import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.FilePos;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.utils.FileUtils;
 
@@ -469,13 +471,9 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
 
     @Test
     void testCheckpointReusesSsts() throws Exception {
-        registerSnapshot("file1", 0, "a");
-        loadLatestSnapshot();
-        checkpointScheduler.runNext();
+        loadAndCheckpointSnapshot("file1", "a");
         assertThat(lakeIndex.sharedSsts()).hasSize(1);
-        registerSnapshot("file2", 0, "b");
-        loadLatestSnapshot();
-        manager.writeCheckpoint();
+        loadAndCheckpointSnapshot("file2", "b");
         assertThat(lakeIndex.sharedSsts()).hasSize(2);
 
         // the reused SST stays when the first checkpoint is deleted
@@ -486,22 +484,92 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
                 .containsOnly(entry("file1", bitmapOf(0)), entry("file2", bitmapOf(0)));
     }
 
-    /** A new leader has written a later checkpoint, so the files of the first one get deleted. */
+    /** RocksDB compacts the SSTs after a few snapshots, so later checkpoints have other ones. */
     @Test
-    void testCheckpointOfReplacedLeader() throws Exception {
-        registerSnapshot("file1", 0, "a");
-        loadLatestSnapshot();
-        checkpointScheduler.runNext();
+    void testCheckpointRetiresCompactedSsts() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            loadAndCheckpointSnapshot("file" + i, "a");
+        }
+        lakeIndex.dropSnapshotsBeforeTheLatestCheckpoint();
+        try (LocalBucketCheckpoint last = lakeIndex.readCheckpoint(lakeIndex.latestDelta())) {
+            assertThat(lakeIndex.sharedSsts())
+                    .hasSameSizeAs(last.getLocalDir().list((dir, name) -> name.endsWith(".sst")));
+        }
+    }
+
+    /** A new leader uploads its own SSTs, so nobody reuses the ones of the old leader. */
+    @Test
+    void testLeaderChangeRetiresCheckpoint() throws Exception {
+        loadAndCheckpointSnapshot("file1", "a");
+        String[] oldSsts = lakeIndex.sharedSsts();
+        changeLeader();
+
+        loadAndCheckpointSnapshot("file2", "b");
+        assertThat(lakeIndex.dropSnapshotsBeforeTheLatestCheckpoint()).isEqualTo(1);
+        assertThat(lakeIndex.sharedSsts()).hasSize(2).doesNotContain(oldSsts);
+    }
+
+    @Test
+    void testStoppingServerSkipsRetirement() throws Exception {
+        loadAndCheckpointSnapshot("file1", "a");
+        manager.close();
+        deletionVectorScheduler.close();
+        assertThat(loadScheduler.delays).containsExactly(0L);
+        loadScheduler.runNext();
+
+        lakeIndex.store().deleteDelta(lakeIndex.latestDelta().getManifest());
+        assertThat(lakeIndex.sharedSsts()).hasSize(1);
+    }
+
+    @Test
+    void testCloseDuringCheckpoint() throws Exception {
+        loadAndCheckpointSnapshot("file1", "a");
         registerSnapshot("file2", 0, "b");
         loadLatestSnapshot();
-        lakeIndex.dropOldestSnapshot();
-
-        registerSnapshot("file3", 0, "c");
-        loadLatestSnapshot();
-        manager.writeCheckpoint();
+        TestFileSystem.beforeCreate(path -> manager.close());
+        try {
+            manager.writeCheckpoint();
+        } finally {
+            TestFileSystem.beforeCreate(null);
+        }
         assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isTrue();
-        // one of the first checkpoint, and three new ones
+        String[] oldSsts = lakeIndex.sharedSsts();
+        changeLeader();
+
+        loadAndCheckpointSnapshot("file3", "c");
+        assertThat(lakeIndex.dropSnapshotsBeforeTheLatestCheckpoint()).isEqualTo(2);
+        assertThat(lakeIndex.sharedSsts()).hasSize(3).doesNotContain(oldSsts);
+    }
+
+    /** The failed attempt could still store its checkpoint, so the next one shares no SSTs. */
+    @Test
+    void testCheckpointAfterFailedCheckpoint() throws Exception {
+        loadAndCheckpointSnapshot("file1", "a");
+        registerSnapshot("file2", 0, "b");
+        loadLatestSnapshot();
+        TestFileSystem.failNextCreates(1);
+        manager.writeCheckpoint();
+        assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isFalse();
+
+        loadAndCheckpointSnapshot("file3", "c");
+        // the one of the first checkpoint, and three new ones
         assertThat(lakeIndex.sharedSsts()).hasSize(4);
+    }
+
+    /** Another leader has written a later checkpoint, so the delta of the first one is deleted. */
+    @Test
+    void testCheckpointOfReplacedLeader() throws Exception {
+        loadAndCheckpointSnapshot("file1", "a");
+        registerSnapshot("file2", 0, "b");
+        loadLatestSnapshot();
+        lakeIndex.writeEmptyCheckpoint(lakeIndex.latestDelta(), Collections.emptyMap());
+        assertThat(lakeIndex.dropSnapshotsBeforeTheLatestCheckpoint()).isEqualTo(1);
+
+        loadAndCheckpointSnapshot("file3", "c");
+        changeLeader();
+        loadLatestSnapshot();
+        assertThat(DeletionVectorsTestUtils.lookup(manager.positionIndex(), "a", "b", "c"))
+                .containsOnlyKeys("file1", "file2", "file3");
     }
 
     /** A new leader applies nothing, and serves no reads, until its pending deletes are rebuilt. */
@@ -643,6 +711,14 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
     /** Registers a lake snapshot with one new data file, which has the rows of {@code keys}. */
     private long registerSnapshot(String dataFile, long readableOffset, String... keys) {
         return registerSnapshot(dataFile, readableOffset, rowsOf(keys));
+    }
+
+    /** Registers a lake snapshot like {@link #registerSnapshot}, and loads and checkpoints it. */
+    private void loadAndCheckpointSnapshot(String dataFile, String... keys) throws Exception {
+        registerSnapshot(dataFile, 0, keys);
+        loadLatestSnapshot();
+        manager.writeCheckpoint();
+        assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isTrue();
     }
 
     /** Returns the positions of {@code keys} in a data file that has their rows in this order. */

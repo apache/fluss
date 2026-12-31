@@ -23,7 +23,6 @@ import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.BucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.FileUtils;
 
 import javax.annotation.Nullable;
@@ -33,11 +32,8 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 
@@ -165,35 +161,11 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     @Override
     public void deleteDelta(String manifest) throws IOException {
         long deltaId = layout.parseAndValidateDeltaId(manifest);
+        // first, as the records are deleted with the delta
+        checkpoints.deleteRetiredSsts(manifest);
         // A reader fails on a delta without its manifest instead of reading part of it.
         deleteOrThrow(layout.deltaManifestPath(deltaId), false);
         deleteOrThrow(layout.deltaDir(deltaId), true);
-    }
-
-    @Override
-    public void deleteDroppedDeltas(
-            Collection<String> droppedDeltaManifests, Collection<String> keptDeltaManifests)
-            throws IOException {
-        Set<FsPath> ssts = new HashSet<>();
-        IOException failure = null;
-        for (String manifest : droppedDeltaManifests) {
-            try {
-                Set<FsPath> sstsOfDelta = checkpoints.listSsts(manifest);
-                deleteDelta(manifest);
-                // A leader can still reuse the SSTs of a delta that couldn't be deleted.
-                ssts.addAll(sstsOfDelta);
-            } catch (IOException e) {
-                failure = ExceptionUtils.firstOrSuppressed(e, failure);
-            }
-        }
-        try {
-            checkpoints.deleteUnusedSsts(ssts, keptDeltaManifests);
-        } catch (IOException e) {
-            failure = ExceptionUtils.firstOrSuppressed(e, failure);
-        }
-        if (failure != null) {
-            throw failure;
-        }
     }
 
     @Override
@@ -218,6 +190,11 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
             @Nullable IndexCheckpoint previousCheckpoint)
             throws IOException {
         return checkpoints.writeCheckpoint(registeredDelta, bucket, checkpoint, previousCheckpoint);
+    }
+
+    @Override
+    public void retireCheckpoint(IndexCheckpoint checkpoint) {
+        checkpoints.retireCheckpoint(checkpoint);
     }
 
     /** Creates a local directory for temporary files, under {@code parent} if it is not null. */

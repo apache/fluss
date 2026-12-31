@@ -162,7 +162,7 @@ class PositionIndexTest {
                 LocalBucketDelta delta = next("file3", Collections.emptyList())) {
             newIndex.initialize(checkpoint, Collections.singletonList(delta));
             assertThat(newIndex.needsCheckpoint()).isFalse();
-            assertThat(newIndex.getPreviousCheckpoint()).isNull();
+            assertThat(newIndex.getAndClearPreviousCheckpoint()).isNull();
             assertThat(DeletionVectorsTestUtils.lookup(newIndex, "a", "b"))
                     .containsOnly(entry("file1", bitmapOf(1)), entry("file3", bitmapOf(0)));
         }
@@ -228,9 +228,9 @@ class PositionIndexTest {
         ingest("file3", Collections.emptyList());
         PendingCheckpoint checkpoint = index.createCheckpoint(new File(tempDir, "checkpoint"));
         index.initialize(null, Collections.emptyList());
-        assertThat(index.getPreviousCheckpoint()).isNull();
+        assertThat(index.getAndClearPreviousCheckpoint()).isNull();
         store(checkpoint, lakeIndex.latestDelta());
-        assertThat(index.getPreviousCheckpoint()).isNull();
+        assertThat(index.getAndClearPreviousCheckpoint()).isNull();
     }
 
     @Test
@@ -276,7 +276,7 @@ class PositionIndexTest {
         index.completeCheckpoint(
                 checkpoint,
                 lakeIndex.writeCheckpoint(
-                        delta, checkpoint.localCheckpoint, index.getPreviousCheckpoint()));
+                        delta, checkpoint.localCheckpoint, index.getAndClearPreviousCheckpoint()));
     }
 
     private void ingest(String addedFile, List<String> removedFiles) throws IOException {

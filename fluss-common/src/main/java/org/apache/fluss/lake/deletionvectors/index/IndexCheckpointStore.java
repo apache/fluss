@@ -27,8 +27,10 @@ import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucke
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.RowPosCheckpointManifest.CheckpointFileEntry;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.FileUtils;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -37,13 +39,12 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.fs.utils.FileSystemUtils.copyFromLocal;
@@ -51,23 +52,30 @@ import static org.apache.fluss.fs.utils.FileSystemUtils.copyToLocal;
 import static org.apache.fluss.fs.utils.FileSystemUtils.deleteOrThrow;
 import static org.apache.fluss.fs.utils.FileSystemUtils.listStatusIfExists;
 import static org.apache.fluss.fs.utils.FileSystemUtils.readBytesIfExists;
+import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
 import static org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore.createTempDirectory;
 
 /**
  * The checkpoints of a {@link FlussPositionIndexStore}: one bucket's full index at a registration.
  *
  * <p>Each bucket writes its checkpoint under the delta directory of its registration, except the
- * SSTs, which its later checkpoints share. A writer uploads the RocksDB files that its previous
- * checkpoint doesn't have, under unique names, and publishes a {@link RowPosCheckpointManifest}
+ * SSTs, which its later checkpoints can share. A writer uploads the RocksDB files, except the SSTs
+ * of its previous checkpoint, under unique names, and publishes a {@link RowPosCheckpointManifest}
  * only if none exists. The manifest marks the checkpoint as complete. Writers never replace a
  * manifest, even an incomplete one, so a delayed writer cannot overwrite another writer's
  * checkpoint.
+ *
+ * <p>Before a writer publishes a checkpoint, it records which SSTs of its previous one the new one
+ * doesn't use, and a replaced leader records all SSTs of its last one, see {@link RetiredSsts}.
+ * Deleting a delta deletes only the recorded SSTs.
  *
  * <p>Readers skip missing, truncated or unsupported manifests and can use a checkpoint at another
  * registration. The registered delta manifest path identifies the checkpoint directory for each
  * bucket, so recovery never lists the store.
  */
 final class IndexCheckpointStore {
+
+    private static final Logger LOG = LoggerFactory.getLogger(IndexCheckpointStore.class);
 
     private static final String SST_SUFFIX = ".sst";
 
@@ -82,7 +90,10 @@ final class IndexCheckpointStore {
     IndexCheckpoint getCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
             throws IOException {
         FsPath dir = layout.checkpointDir(bucket, registeredDelta.getManifest());
-        RowPosCheckpointManifest manifest = readCheckpointManifest(dir);
+        RowPosCheckpointManifest manifest =
+                parseIfReadable(
+                        new FsPath(dir, RowPosCheckpointManifest.FILE_NAME),
+                        RowPosCheckpointManifest::fromJsonBytes);
         return manifest == null ? null : new IndexCheckpoint(registeredDelta, bucket, manifest);
     }
 
@@ -127,6 +138,10 @@ final class IndexCheckpointStore {
         FsPath dir = layout.checkpointDir(bucket, registeredDelta.getManifest());
         FsPath manifestPath = new FsPath(dir, RowPosCheckpointManifest.FILE_NAME);
         if (readBytesIfExists(manifestPath) != null) {
+            if (previousCheckpoint != null) {
+                // no later checkpoint reuses its SSTs
+                retireCheckpoint(previousCheckpoint);
+            }
             return null;
         }
         RowPosCheckpointManifest manifest =
@@ -134,9 +149,8 @@ final class IndexCheckpointStore {
                         uploadFiles(dir, bucket, checkpoint.getLocalDir(), previousCheckpoint),
                         checkpoint.getDataFileNamesById());
         if (previousCheckpoint != null) {
-            // A cleanup can have deleted it during the upload. One that deletes it from now on sees
-            // the uploaded files, and keeps the SSTs of the bucket.
-            checkNotDeleted(previousCheckpoint.getRegisteredDelta().getManifest());
+            // before the checkpoint is published, as the previous one can be deleted from then on
+            retireSsts(previousCheckpoint, manifest.getCheckpointFiles());
         }
         FSDataOutputStream out;
         try {
@@ -175,14 +189,14 @@ final class IndexCheckpointStore {
         List<CheckpointFileEntry> files = new ArrayList<>();
         for (Path path : FileUtils.listDirectory(localDir.toPath())) {
             File local = path.toFile();
-            CheckpointFileEntry uploaded = uploadedSsts.get(local.getName());
-            if (uploaded == null) {
-                uploaded =
+            CheckpointFileEntry file = uploadedSsts.get(local.getName());
+            if (file == null) {
+                file =
                         new CheckpointFileEntry(
                                 local.getName(), UUID.randomUUID().toString(), local.length());
-                copyFromLocal(local, remotePath(dir, bucket, uploaded));
+                copyFromLocal(local, remotePath(dir, bucket, file));
             }
-            files.add(uploaded);
+            files.add(file);
         }
         return files;
     }
@@ -196,115 +210,69 @@ final class IndexCheckpointStore {
         return file.getLocalName().endsWith(SST_SUFFIX);
     }
 
-    Set<FsPath> listSsts(String deltaManifest) throws IOException {
-        Set<FsPath> ssts = new HashSet<>();
-        for (Map.Entry<FsPath, FsPath> e : listCheckpointDirs(deltaManifest).entrySet()) {
-            RowPosCheckpointManifest manifest = readCheckpointManifest(e.getValue());
-            if (manifest != null) {
-                ssts.addAll(getSsts(manifest, e.getKey()));
-            }
-        }
-        return ssts;
+    /** See {@link PositionIndexStore#retireCheckpoint}. */
+    void retireCheckpoint(IndexCheckpoint checkpoint) {
+        retireSsts(checkpoint, Collections.emptyList());
     }
 
-    /** Deletes the SSTs of dropped deltas that no checkpoint of the kept ones uses. */
-    void deleteUnusedSsts(Set<FsPath> ssts, Collection<String> keptDeltaManifests)
-            throws IOException {
-        if (ssts.isEmpty()) {
+    /** Records which SSTs of {@code checkpoint} are not in {@code nextCheckpointFiles}. */
+    private void retireSsts(
+            IndexCheckpoint checkpoint, List<CheckpointFileEntry> nextCheckpointFiles) {
+        List<String> retiredSsts =
+                checkpoint.getManifest().getCheckpointFiles().stream()
+                        .filter(f -> isSst(f) && !nextCheckpointFiles.contains(f))
+                        .map(CheckpointFileEntry::getRemoteName)
+                        .collect(Collectors.toList());
+        if (retiredSsts.isEmpty()) {
             return;
         }
-        Set<FsPath> unused = new HashSet<>(ssts);
-        for (String deltaManifest : keptDeltaManifests) {
-            for (Map.Entry<FsPath, FsPath> e : listCheckpointDirs(deltaManifest).entrySet()) {
-                FsPath sharedDir = e.getKey();
-                RowPosCheckpointManifest manifest = readCheckpointManifest(e.getValue());
-                if (manifest == null) {
-                    // It is unfinished or unreadable, so it could use any SST of its bucket.
-                    unused.removeIf(sst -> sst.getParent().equals(sharedDir));
-                } else {
-                    unused.removeAll(getSsts(manifest, sharedDir));
-                }
+        FsPath dir = layout.retiredDir(checkpoint.getRegisteredDelta().getManifest());
+        try {
+            writeBytes(
+                    new FsPath(dir, UUID.randomUUID().toString()),
+                    new RetiredSsts(checkpoint.getBucket(), retiredSsts).toJsonBytes(),
+                    FileSystem.WriteMode.NO_OVERWRITE);
+        } catch (IOException e) {
+            // must not fail the next checkpoint, whose files are uploaded already
+            LOG.warn(
+                    "Failed to record the retired SSTs of the position index {}, orphaned files may"
+                            + " exist.",
+                    checkpoint,
+                    e);
+        }
+    }
+
+    /** Deletes the SSTs that the retirement records of a delta list. */
+    void deleteRetiredSsts(String deltaManifest) throws IOException {
+        // TODO: Let remove_orphan_files delete the SSTs that no readable record lists (#5692).
+        for (FileStatus record : listStatusIfExists(layout.retiredDir(deltaManifest))) {
+            RetiredSsts retiredSsts = parseIfReadable(record.getPath(), RetiredSsts::fromJsonBytes);
+            if (retiredSsts == null) {
+                continue;
             }
-            // A later cleanup, for example by a new coordinator, can delete these checkpoints
-            // meanwhile, and their SSTs would look unused.
-            checkNotDeleted(deltaManifest);
-        }
-        IOException failure = null;
-        for (FsPath sst : unused) {
-            try {
-                deleteOrThrow(sst, false);
-            } catch (IOException e) {
-                failure = ExceptionUtils.firstOrSuppressed(e, failure);
-            }
-        }
-        if (failure != null) {
-            throw failure;
-        }
-    }
-
-    /** A cleanup deletes the manifest of a delta before the SSTs of its checkpoints. */
-    private static void checkNotDeleted(String deltaManifest) throws IOException {
-        FsPath path = new FsPath(deltaManifest);
-        if (!path.getFileSystem().exists(path)) {
-            throw new IOException(
-                    "The index delta " + deltaManifest + " has already been deleted.");
-        }
-    }
-
-    private static Set<FsPath> getSsts(RowPosCheckpointManifest manifest, FsPath sharedDir) {
-        return manifest.getCheckpointFiles().stream()
-                .filter(IndexCheckpointStore::isSst)
-                .map(f -> new FsPath(sharedDir, f.getRemoteName()))
-                .collect(Collectors.toSet());
-    }
-
-    /** Returns the directories of the delta's checkpoints, by the directories of their SSTs. */
-    private Map<FsPath, FsPath> listCheckpointDirs(String deltaManifest) throws IOException {
-        Map<FsPath, FsPath> checkpointDirs = new HashMap<>();
-        listCheckpointDirs(
-                layout.checkpointsDir(deltaManifest), layout.sharedDir(), checkpointDirs);
-        return checkpointDirs;
-    }
-
-    /** Both directories have the same subdirectories for partitions and buckets. */
-    private static void listCheckpointDirs(
-            FsPath dir, FsPath sharedDir, Map<FsPath, FsPath> checkpointDirs) throws IOException {
-        for (FileStatus child : listStatusIfExists(dir)) {
-            FsPath path = child.getPath();
-            if (child.isDir()) {
-                listCheckpointDirs(path, new FsPath(sharedDir, path.getName()), checkpointDirs);
-            } else {
-                checkpointDirs.put(sharedDir, dir);
+            FsPath sharedDir = layout.sharedDir(retiredSsts.getBucket());
+            for (String fileName : retiredSsts.getFileNames()) {
+                deleteOrThrow(new FsPath(sharedDir, fileName), false);
             }
         }
     }
 
     /**
-     * Reads the manifest of the checkpoint in {@code dir}, or returns null if it is missing, cut
-     * short by a crash on a file system without atomic writes, or in a format version this release
-     * cannot read, such as a newer one.
+     * Reads the file at {@code path}, or returns null if it is missing, cut short by a crash on a
+     * file system without atomic writes, or in a format version this release cannot read, such as a
+     * newer one.
      */
     @Nullable
-    private static RowPosCheckpointManifest readCheckpointManifest(FsPath dir) throws IOException {
-        byte[] bytes = readBytesIfExists(new FsPath(dir, RowPosCheckpointManifest.FILE_NAME));
+    private static <T> T parseIfReadable(FsPath path, Function<byte[], T> parser)
+            throws IOException {
+        byte[] bytes = readBytesIfExists(path);
         if (bytes == null) {
             return null;
         }
         try {
-            RowPosCheckpointManifest manifest = RowPosCheckpointManifest.fromJsonBytes(bytes);
-            // Reads and deletions resolve these names relative to a directory.
-            for (CheckpointFileEntry f : manifest.getCheckpointFiles()) {
-                if (!isFileName(f.getLocalName()) || !isFileName(f.getRemoteName())) {
-                    return null;
-                }
-            }
-            return manifest;
+            return parser.apply(bytes);
         } catch (UncheckedIOException | IllegalArgumentException e) {
             return null;
         }
-    }
-
-    private static boolean isFileName(String name) {
-        return !name.contains("/") && !name.contains("\\") && !name.contains(":");
     }
 }

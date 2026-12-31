@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
@@ -49,7 +50,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.SortedMap;
-import java.util.stream.Collectors;
 
 import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
 
@@ -65,7 +65,9 @@ final class TestingLakePositionIndex {
     TestingLakePositionIndex(TableBucket bucket, File dir) {
         this.bucket = bucket;
         this.dir = dir;
-        this.store = new FlussPositionIndexStore(new FsPath(new File(dir, "lake").toURI()), dir);
+        this.store =
+                new FlussPositionIndexStore(
+                        new FsPath(TestFileSystem.SCHEME + "://" + new File(dir, "lake")), dir);
         this.registeredDeltas = new TestingRegisteredIndexDeltas(store);
     }
 
@@ -98,21 +100,14 @@ final class TestingLakePositionIndex {
         for (int i = registeredSnapshots.size() - 1; i > 0; i--) {
             if (hasCheckpoint(registeredSnapshots.get(i).toRegisteredIndexDelta())) {
                 List<LakeSnapshotMetadata> dropped = registeredSnapshots.subList(0, i);
-                store.deleteDroppedDeltas(
-                        deltaManifestsOf(dropped),
-                        deltaManifestsOf(
-                                registeredSnapshots.subList(i, registeredSnapshots.size())));
+                for (LakeSnapshotMetadata snapshot : dropped) {
+                    store.deleteDelta(snapshot.toRegisteredIndexDelta().getManifest());
+                }
                 dropped.clear();
                 return i;
             }
         }
         return 0;
-    }
-
-    private static List<String> deltaManifestsOf(List<LakeSnapshotMetadata> snapshots) {
-        return snapshots.stream()
-                .map(snapshot -> snapshot.getIndexRegistration().getManifest())
-                .collect(Collectors.toList());
     }
 
     /** Stores {@code checkpoint} as the one at the lake snapshot of {@code delta}. */

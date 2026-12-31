@@ -356,7 +356,9 @@ public final class DeletionVectorManager implements Closeable {
             }
             checkpointedDelta = currentSnapshot.registeredDelta;
             checkpoint = positionIndex.createCheckpoint(tempDir);
-            previousCheckpoint = getReusableCheckpoint();
+            // Cleared even if this checkpoint fails, as it can still have been stored and use these
+            // SSTs.
+            previousCheckpoint = positionIndex.getAndClearPreviousCheckpoint();
         }
         // writes remote files, so without the lock
         IndexCheckpoint storedCheckpoint =
@@ -376,7 +378,12 @@ public final class DeletionVectorManager implements Closeable {
             return;
         }
         synchronized (this) {
-            positionIndex.completeCheckpoint(checkpoint, storedCheckpoint);
+            if (closed) {
+                // stored too late for close() to retire it
+                scheduler.scheduleRetireCheckpoint(this, storedCheckpoint);
+            } else {
+                positionIndex.completeCheckpoint(checkpoint, storedCheckpoint);
+            }
         }
         LOG.info(
                 "Wrote a checkpoint of the position index of {} at lake snapshot {} in {} ms.",
@@ -385,18 +392,8 @@ public final class DeletionVectorManager implements Closeable {
                 System.currentTimeMillis() - startTimeMs);
     }
 
-    /**
-     * Returns the previous checkpoint, or null if there is none or its registration has been
-     * dropped. Its cleanup doesn't know later registrations, so it would delete the SSTs that their
-     * checkpoints reuse.
-     */
-    @GuardedBy("this")
-    @Nullable
-    private IndexCheckpoint getReusableCheckpoint() {
-        IndexCheckpoint previous = positionIndex.getPreviousCheckpoint();
-        return previous != null && currentSnapshot.isKnownOlderSnapshot(previous.getSnapshotId())
-                ? previous
-                : null;
+    void retireCheckpoint(IndexCheckpoint checkpoint) {
+        positionIndexLoader.store().retireCheckpoint(checkpoint);
     }
 
     /**
@@ -557,6 +554,11 @@ public final class DeletionVectorManager implements Closeable {
             return;
         }
         closed = true;
+        IndexCheckpoint previousCheckpoint = positionIndex.getAndClearPreviousCheckpoint();
+        if (previousCheckpoint != null) {
+            // no later checkpoint reuses its SSTs
+            scheduler.scheduleRetireCheckpoint(this, previousCheckpoint);
+        }
         IOUtils.closeQuietly(pendingDeletesRebuilder);
         pendingDeletesStore.close();
         positionIndex.close();
