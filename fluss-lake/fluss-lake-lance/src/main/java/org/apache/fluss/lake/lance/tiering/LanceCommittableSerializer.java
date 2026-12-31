@@ -19,7 +19,7 @@ package org.apache.fluss.lake.lance.tiering;
 
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 
-import com.lancedb.lance.FragmentMetadata;
+import org.lance.FragmentMetadata;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;

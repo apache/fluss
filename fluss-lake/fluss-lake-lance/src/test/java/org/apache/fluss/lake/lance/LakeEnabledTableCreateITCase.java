@@ -42,6 +42,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.lance.Dataset;
 
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -194,7 +195,9 @@ class LakeEnabledTableCreateITCase {
                         Arrays.asList(
                                 logC1, logC2, logC3, logC4, logC5, logC6, logC7, logC8, logC9,
                                 logC10, logC11, logC12, logC13, logC14, logC15, logC16));
-        assertThat(expectedSchema).isEqualTo(LanceDatasetAdapter.getSchema(config).get());
+        try (Dataset dataset = LanceDatasetAdapter.openDataset(config)) {
+            assertThat(dataset.getSchema()).isEqualTo(expectedSchema);
+        }
     }
 
     @Test

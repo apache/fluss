@@ -27,9 +27,9 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 
-import com.lancedb.lance.WriteParams;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.lance.WriteParams;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -56,7 +56,7 @@ public class LanceLakeCatalog implements LakeCatalog {
                         tableDescriptor.getCustomProperties(),
                         tablePath.getDatabaseName(),
                         tablePath.getTableName());
-        WriteParams params = LanceConfig.genWriteParamsFromConfig(config);
+        WriteParams params = LanceConfig.writeParamsBuilder(config).build();
 
         List<Field> fields = new ArrayList<>();
         // set schema

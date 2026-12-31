@@ -17,8 +17,8 @@
 
 package org.apache.fluss.lake.lance;
 
-import com.lancedb.lance.ReadOptions;
-import com.lancedb.lance.WriteParams;
+import org.lance.ReadOptions;
+import org.lance.WriteParams;
 
 import java.io.Serializable;
 import java.util.HashMap;
@@ -92,13 +92,14 @@ public class LanceConfig implements Serializable {
             builder.setBlockSize(Integer.parseInt(maps.get(block_size)));
         }
         if (maps.containsKey(version)) {
-            builder.setVersion(Integer.parseInt(maps.get(version)));
+            builder.setVersion(Long.parseLong(maps.get(version)));
         }
         builder.setStorageOptions(genStorageOptions(config));
         return builder.build();
     }
 
-    public static WriteParams genWriteParamsFromConfig(LanceConfig config) {
+    /** Returns write parameters shared by dataset creation and fragment writes. */
+    public static WriteParams.Builder writeParamsBuilder(LanceConfig config) {
         WriteParams.Builder builder = new WriteParams.Builder();
         Map<String, String> maps = config.getOptions();
         if (maps.containsKey(max_row_per_file)) {
@@ -110,8 +111,7 @@ public class LanceConfig implements Serializable {
         if (maps.containsKey(max_bytes_per_file)) {
             builder.withMaxBytesPerFile(Long.parseLong(maps.get(max_bytes_per_file)));
         }
-        builder.withStorageOptions(genStorageOptions(config));
-        return builder.build();
+        return builder.withStorageOptions(genStorageOptions(config));
     }
 
     public static Map<String, String> genStorageOptions(LanceConfig config) {
