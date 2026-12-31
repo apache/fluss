@@ -30,9 +30,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 
 /** Generator for configuration documentation. */
 public class ConfigOptionsDocGenerator {
@@ -63,22 +63,26 @@ public class ConfigOptionsDocGenerator {
         builder.append("{/* This file is auto-generated. Do not edit directly. */}\n\n");
 
         Field[] fields = ConfigOptions.class.getDeclaredFields();
-        Map<String, List<Field>> sections = new TreeMap<>();
 
+        // A section marker field starts a section. The option fields after it belong to it. A
+        // LinkedHashMap keeps the declaration order of the markers, which is the order of the
+        // tables in the generated page.
+        Map<String, List<Field>> sections = new LinkedHashMap<>();
+        String current = "Common";
         for (Field field : fields) {
-            if (field.getType().equals(ConfigOption.class)) {
-                String section = "Common";
-                if (field.isAnnotationPresent(ConfigSection.class)) {
-                    section = field.getAnnotation(ConfigSection.class).value();
-                } else {
-                    ConfigOption<?> option = (ConfigOption<?>) field.get(null);
-                    String key = option.key();
-                    if (key != null && key.contains(".")) {
-                        section = capitalize(key.split("\\.")[0]);
-                    }
-                }
-                sections.computeIfAbsent(section, k -> new ArrayList<>()).add(field);
+            if (!field.getType().equals(ConfigOption.class)) {
+                continue;
             }
+            if (field.isAnnotationPresent(ConfigSection.class)) {
+                current = field.getAnnotation(ConfigSection.class).value();
+                sections.computeIfAbsent(current, k -> new ArrayList<>());
+                continue;
+            }
+            ConfigOption<?> option = (ConfigOption<?>) field.get(null);
+            if (option == null) {
+                continue;
+            }
+            sections.computeIfAbsent(current, k -> new ArrayList<>()).add(field);
         }
 
         for (Map.Entry<String, List<Field>> entry : sections.entrySet()) {
@@ -127,13 +131,6 @@ public class ConfigOptionsDocGenerator {
             return def.getClass().getSimpleName();
         }
         return "String";
-    }
-
-    private static String capitalize(String str) {
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-        return str.substring(0, 1).toUpperCase() + str.substring(1);
     }
 
     private static Path findProjectRoot() {
