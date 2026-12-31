@@ -51,13 +51,21 @@ class VersionedRowMergerTest {
                         Arrays.asList(
                                 TestSpec.of(1, 2, "new"),
                                 TestSpec.of(2, 1, "old"),
-                                TestSpec.of(1, 1, "new"))),
+                                TestSpec.of(1, 1, "new", "old"),
+                                TestSpec.of(null, null, "new", "old"),
+                                TestSpec.of(null, Integer.MIN_VALUE, "new", "old"),
+                                TestSpec.of(null, 1, "new"),
+                                TestSpec.of(1, null, "old"))),
                 Arguments.of(
                         DataTypes.BIGINT(),
                         Arrays.asList(
                                 TestSpec.of(1L, 2L, "new"),
                                 TestSpec.of(2L, 1L, "old"),
-                                TestSpec.of(1L, 1L, "new"))),
+                                TestSpec.of(1L, 1L, "new", "old"),
+                                TestSpec.of(null, null, "new", "old"),
+                                TestSpec.of(null, Long.MIN_VALUE, "new", "old"),
+                                TestSpec.of(null, 1L, "new"),
+                                TestSpec.of(1L, null, "old"))),
                 Arguments.of(
                         DataTypes.TIMESTAMP(),
                         Arrays.asList(
@@ -72,7 +80,9 @@ class VersionedRowMergerTest {
                                 TestSpec.of(
                                         timestampNtz("2025-01-10T12:00:00.123"),
                                         timestampNtz("2025-01-10T12:00:00.123"),
-                                        "new"))),
+                                        "new",
+                                        "old"),
+                                TestSpec.of(null, null, "new", "old"))),
                 Arguments.of(
                         DataTypes.TIMESTAMP(9),
                         Arrays.asList(
@@ -87,7 +97,9 @@ class VersionedRowMergerTest {
                                 TestSpec.of(
                                         timestampNtz("2025-01-10T12:00:00.123456789"),
                                         timestampNtz("2025-01-10T12:00:00.123456789"),
-                                        "new"))),
+                                        "new",
+                                        "old"),
+                                TestSpec.of(null, null, "new", "old"))),
                 Arguments.of(
                         DataTypes.TIMESTAMP_LTZ(),
                         Arrays.asList(
@@ -102,7 +114,9 @@ class VersionedRowMergerTest {
                                 TestSpec.of(
                                         timestampLtz("2025-01-10T12:00:00.123"),
                                         timestampLtz("2025-01-10T12:00:00.123"),
-                                        "new"))),
+                                        "new",
+                                        "old"),
+                                TestSpec.of(null, null, "new", "old"))),
                 Arguments.of(
                         DataTypes.TIMESTAMP_LTZ(9),
                         Arrays.asList(
@@ -117,7 +131,9 @@ class VersionedRowMergerTest {
                                 TestSpec.of(
                                         timestampLtz("2025-01-10T12:00:00.123456789"),
                                         timestampLtz("2025-01-10T12:00:00.123456789"),
-                                        "new"))));
+                                        "new",
+                                        "old"),
+                                TestSpec.of(null, null, "new", "old"))));
     }
 
     @ParameterizedTest
@@ -126,19 +142,33 @@ class VersionedRowMergerTest {
         Schema schema =
                 Schema.newBuilder().column("a", type).column("b", DataTypes.STRING()).build();
         RowType rowType = schema.getRowType();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
-        merger.configureTargetColumns(null, (short) 1, schema);
-
-        for (TestSpec testSpec : testSpecs) {
-            BinaryValue oldValue = binaryValue(rowType, new Object[] {testSpec.oldValue, "dummy"});
-            BinaryValue newValue = binaryValue(rowType, new Object[] {testSpec.newValue, "dummy"});
-            BinaryValue mergedValue = merger.merge(oldValue, newValue);
-            if (testSpec.expected.equals("old")) {
-                assertThat(mergedValue).isSameAs(oldValue);
-            } else if (testSpec.expected.equals("new")) {
-                assertThat(mergedValue).isSameAs(newValue);
-            } else {
-                throw new IllegalArgumentException("Unknown expected value: " + testSpec.expected);
+        for (boolean updateOnEqual : new boolean[] {true, false}) {
+            VersionedRowMerger merger =
+                    new VersionedRowMerger("a", updateOnEqual, DeleteBehavior.DISABLE);
+            merger.configureTargetColumns(null, (short) 1, schema);
+            BinaryValue firstNull = binaryValue(rowType, new Object[] {null, "first"});
+            assertThat(merger.merge(null, firstNull)).isSameAs(firstNull);
+            for (TestSpec spec : testSpecs) {
+                BinaryValue oldValue = binaryValue(rowType, new Object[] {spec.oldValue, "old"});
+                BinaryValue newValue = binaryValue(rowType, new Object[] {spec.newValue, "new"});
+                String expected =
+                        updateOnEqual ? spec.expectedUpdateOnEqual : spec.expectedKeepOnEqual;
+                BinaryValue mergedValue = merger.merge(oldValue, newValue);
+                if (expected.equals("old")) {
+                    assertThat(mergedValue)
+                            .as(
+                                    "updateOnEqual=%s: %s -> %s",
+                                    updateOnEqual, spec.oldValue, spec.newValue)
+                            .isSameAs(oldValue);
+                } else if (expected.equals("new")) {
+                    assertThat(mergedValue)
+                            .as(
+                                    "updateOnEqual=%s: %s -> %s",
+                                    updateOnEqual, spec.oldValue, spec.newValue)
+                            .isSameAs(newValue);
+                } else {
+                    throw new IllegalArgumentException("Unknown expected value: " + expected);
+                }
             }
         }
     }
@@ -151,12 +181,13 @@ class VersionedRowMergerTest {
                         .column("b", DataTypes.STRING())
                         .build();
         RowType rowType = schema.getRowType();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
-        merger.configureTargetColumns(null, (short) 1, schema);
-
         BinaryValue newValue = binaryValue(rowType, new Object[] {42, "first"});
-        BinaryValue result = merger.merge(null, newValue);
-        assertThat(result).isSameAs(newValue);
+        for (boolean updateOnEqual : new boolean[] {true, false}) {
+            VersionedRowMerger merger =
+                    new VersionedRowMerger("a", updateOnEqual, DeleteBehavior.DISABLE);
+            merger.configureTargetColumns(null, (short) 1, schema);
+            assertThat(merger.merge(null, newValue)).isSameAs(newValue);
+        }
     }
 
     @Test
@@ -166,7 +197,7 @@ class VersionedRowMergerTest {
                         .column("a", DataTypes.INT())
                         .column("b", DataTypes.STRING())
                         .build();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
+        VersionedRowMerger merger = new VersionedRowMerger("a", true, DeleteBehavior.DISABLE);
         merger.configureTargetColumns(null, (short) 1, schema);
 
         assertThat(merger.deleteBehavior()).isEqualTo(DeleteBehavior.DISABLE);
@@ -181,7 +212,7 @@ class VersionedRowMergerTest {
                         .column("b", DataTypes.STRING())
                         .build();
         RowType rowType = schema.getRowType();
-        VersionedRowMerger merger = new VersionedRowMerger("a", DeleteBehavior.DISABLE);
+        VersionedRowMerger merger = new VersionedRowMerger("a", true, DeleteBehavior.DISABLE);
         merger.configureTargetColumns(null, (short) 1, schema);
         BinaryValue oldValue = binaryValue(rowType, new Object[] {11, "dummy"});
         BinaryValue newValue = binaryValue(rowType, new Object[] {2, "dummy"});
@@ -226,16 +257,30 @@ class VersionedRowMergerTest {
     private static class TestSpec {
         private final Object oldValue;
         private final Object newValue;
-        private final String expected;
+        private final String expectedUpdateOnEqual;
+        private final String expectedKeepOnEqual;
 
-        private TestSpec(Object oldValue, Object newValue, String expected) {
+        private TestSpec(
+                Object oldValue,
+                Object newValue,
+                String expectedUpdateOnEqual,
+                String expectedKeepOnEqual) {
             this.oldValue = oldValue;
             this.newValue = newValue;
-            this.expected = expected;
+            this.expectedUpdateOnEqual = expectedUpdateOnEqual;
+            this.expectedKeepOnEqual = expectedKeepOnEqual;
         }
 
         public static TestSpec of(Object oldValue, Object newValue, String expected) {
-            return new TestSpec(oldValue, newValue, expected);
+            return new TestSpec(oldValue, newValue, expected, expected);
+        }
+
+        public static TestSpec of(
+                Object oldValue,
+                Object newValue,
+                String expectedUpdateOnEqual,
+                String expectedKeepOnEqual) {
+            return new TestSpec(oldValue, newValue, expectedUpdateOnEqual, expectedKeepOnEqual);
         }
     }
 }

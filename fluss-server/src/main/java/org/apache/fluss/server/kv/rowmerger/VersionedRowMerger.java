@@ -48,12 +48,17 @@ public class VersionedRowMerger implements RowMerger {
             TimestampLtz.fromEpochMillis(Long.MIN_VALUE, 0);
 
     private final String versionColumnName;
+    private final boolean updateOnEqual;
     private final DeleteBehavior deleteBehavior;
 
     private int schemaId;
     private Comparator<InternalRow> versionComparator;
 
-    public VersionedRowMerger(String versionColumnName, @Nullable DeleteBehavior deleteBehavior) {
+    /** Creates a merger that optionally updates rows with equal versions. */
+    public VersionedRowMerger(
+            String versionColumnName,
+            boolean updateOnEqual,
+            @Nullable DeleteBehavior deleteBehavior) {
         if (deleteBehavior == DeleteBehavior.ALLOW) {
             throw new IllegalArgumentException(
                     "DELETE is not supported for the versioned merge engine.");
@@ -61,6 +66,7 @@ public class VersionedRowMerger implements RowMerger {
         // for compatibility, default to IGNORE if not specified
         this.deleteBehavior = deleteBehavior != null ? deleteBehavior : DeleteBehavior.IGNORE;
         this.versionColumnName = versionColumnName;
+        this.updateOnEqual = updateOnEqual;
     }
 
     @Nullable
@@ -69,8 +75,8 @@ public class VersionedRowMerger implements RowMerger {
         if (oldValue == null) {
             return newValue;
         }
-        // return newRow if newRow's version is larger or equal than oldRow's version
-        return versionComparator.compare(oldValue.row, newValue.row) <= 0 ? newValue : oldValue;
+        int cmp = versionComparator.compare(oldValue.row, newValue.row);
+        return cmp < 0 || (cmp == 0 && updateOnEqual) ? newValue : oldValue;
     }
 
     @Override

@@ -780,6 +780,13 @@ public class TableDescriptorValidation {
     private static void checkMergeEngine(
             Configuration tableConf, boolean hasPrimaryKey, Schema schema) {
         MergeEngineType mergeEngine = tableConf.get(ConfigOptions.TABLE_MERGE_ENGINE);
+        if (mergeEngine != MergeEngineType.VERSIONED
+                && tableConf.contains(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL)) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for the versioned merge engine.",
+                            ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL.key()));
+        }
         if (mergeEngine != MergeEngineType.AGGREGATION) {
             validateNoAggregationFunctions(schema);
         }
