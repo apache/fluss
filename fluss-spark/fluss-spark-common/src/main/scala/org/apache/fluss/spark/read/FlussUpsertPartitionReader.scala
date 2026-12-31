@@ -19,7 +19,7 @@ package org.apache.fluss.spark.read
 
 import org.apache.fluss.client.table.scanner.{ScanRecord, SortMergeReader}
 import org.apache.fluss.client.table.scanner.batch.BatchScanner
-import org.apache.fluss.client.table.scanner.log.LogScanner
+import org.apache.fluss.client.table.scanner.log.{LogScanner, ScanRecords}
 import org.apache.fluss.config.Configuration
 import org.apache.fluss.memory.MemorySegment
 import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
@@ -59,7 +59,6 @@ class FlussUpsertPartitionReader(
   private val snapshotId: Long = flussPartition.snapshotId
   private val logStartingOffset: Long = flussPartition.logStartingOffset
   private val logStoppingOffset: Long = flussPartition.logStoppingOffset
-  private val timeRange: Option[FlussTimeRange] = flussPartition.timeRange
   private val logScanFinished = logStartingOffset >= logStoppingOffset || logStoppingOffset <= 0
 
   private val (projectionWithPks, pkProjection) = initializeResources {
@@ -132,41 +131,15 @@ class FlussUpsertPartitionReader(
         logScanner.subscribe(tableBucket.getPartitionId, tableBucket.getBucket, logStartingOffset)
       }
 
-      // Collect all log records until logStoppingOffset
-      val allLogRecords = mutable.ArrayBuffer[ScanRecord]()
-      var continue = true
+      val allLogRecords = FlussUpsertPartitionReader.collectLogRecords(
+        flussPartition,
+        () => logScanner.poll(POLL_TIMEOUT))
 
-      while (continue) {
-        val records = logScanner.poll(POLL_TIMEOUT)
-        if (!records.isEmpty) {
-          val flatRecords = records.asScala
-          for (scanRecord <- flatRecords) {
-            if (timeRange.exists(_.isAfter(scanRecord.timestamp()))) {
-              // Past the end of the requested window, and commit timestamps only grow from here.
-              continue = false
-            } else {
-              // Maybe data with logStoppingOffset doesn't exist.
-              if (
-                scanRecord.logOffset() <= logStoppingOffset - 1 &&
-                timeRange.forall(_.contains(scanRecord.timestamp()))
-              ) {
-                allLogRecords += scanRecord
-              }
-              if (scanRecord.logOffset() >= logStoppingOffset - 1) {
-                continue = false // Stop if we reach the stopping offset
-              }
-            }
-          }
-        }
-      }
-
-      // An incremental read scans up to the latest offset and applies its end bound above, so a
-      // non-empty offset range can still leave nothing behind. LogChangesIterator seeds its cursor
-      // from the first record, so it must not be handed an empty batch.
+      // Empty batches and time filtering can both leave LogChangesIterator without a first row.
       if (allLogRecords.isEmpty) {
         CloseableIterator.emptyIterator[KeyValueRow]()
       } else {
-        LogChangesIterator(allLogRecords.toArray, pkProjection, comparator)
+        LogChangesIterator(allLogRecords, pkProjection, comparator)
       }
     }
 
@@ -253,5 +226,43 @@ class FlussUpsertPartitionReader(
       case _ => null
     }
     IOUtils.closeAll(closeableIterator, logScanner, snapshotScanner)
+  }
+}
+
+private[spark] object FlussUpsertPartitionReader {
+
+  /** Collects the log records in the requested offset range and optional time window. */
+  def collectLogRecords(
+      partition: FlussUpsertInputPartition,
+      poll: () => ScanRecords): Array[ScanRecord] = {
+    val logStoppingOffset = partition.logStoppingOffset
+    val timeRange = partition.timeRange
+    val allLogRecords = mutable.ArrayBuffer[ScanRecord]()
+    var finished = false
+
+    while (!finished) {
+      val records = poll()
+      val rows = records.records(partition.tableBucket).iterator()
+      while (!finished && rows.hasNext) {
+        val row = rows.next()
+        if (row.logOffset() >= logStoppingOffset || timeRange.exists(_.isAfter(row.timestamp()))) {
+          finished = true
+        } else {
+          if (timeRange.forall(_.contains(row.timestamp()))) {
+            allLogRecords += row
+          }
+          finished = row.logOffset() == logStoppingOffset - 1
+        }
+      }
+
+      // Empty log batches advance the exclusive offset without emitting a row. Check progress
+      // after processing this poll's rows, even if the last batch was empty.
+      val consumed = records.consumedUpToOffset(partition.tableBucket)
+      if (consumed != null && consumed >= logStoppingOffset) {
+        finished = true
+      }
+    }
+
+    allLogRecords.toArray
   }
 }
