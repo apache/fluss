@@ -736,6 +736,30 @@ public interface Admin extends AutoCloseable {
             OffsetSpec offsetSpec);
 
     /**
+     * Lists offsets for buckets identified by table and partition IDs.
+     *
+     * <p>If the table or partition is dropped and recreated under the same name, this method never
+     * returns offsets from the replacement. While deletion propagates, a request may fail or still
+     * return offsets for the original IDs.
+     *
+     * @param tablePath the table path corresponding to the table ID
+     * @param tableId the physical table ID
+     * @param partitionId the physical partition ID, or null for a non-partitioned table
+     * @param buckets the buckets to fetch offsets for
+     * @param offsetSpec the offset specification
+     * @return the offset results by bucket
+     * @since 1.1
+     */
+    default ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
+        throw new UnsupportedOperationException("Listing offsets by ID is not supported.");
+    }
+
+    /**
      * Alters the committed offsets of a consumer group for the given table buckets.
      *
      * <p>This method is useful for resetting offsets, e.g. re-playing or skipping records. The
