@@ -17,6 +17,14 @@
 
 package org.apache.fluss.flink.sink.shuffle;
 
+import org.apache.flink.api.common.typeutils.TypeSerializer;
+import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
+import org.apache.flink.api.common.typeutils.base.IntSerializer;
+import org.apache.flink.api.common.typeutils.base.StringSerializer;
+import org.apache.flink.api.java.typeutils.runtime.RowSerializer;
+import org.apache.flink.core.memory.DataInputDeserializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
+import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
 
 import static org.apache.fluss.flink.sink.shuffle.StatisticsUtil.createDataStatistics;
@@ -30,9 +38,54 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DataStatisticsSerializerTest {
 
     @Test
+    void testPartitionSerializerSnapshot() throws Exception {
+        DataStatisticsSerializer<String> serializer =
+                new DataStatisticsSerializer<>(StringSerializer.INSTANCE);
+        DataStatisticsSerializer.DataStatisticsSerializerSnapshot<String> snapshot =
+                new DataStatisticsSerializer.DataStatisticsSerializerSnapshot<>(serializer);
+        assertThat(snapshot.getNestedSerializers(serializer)).isEmpty();
+        DataOutputSerializer output = new DataOutputSerializer(128);
+        TypeSerializerSnapshot.writeVersionedSnapshot(output, snapshot);
+        TypeSerializerSnapshot<DataStatistics<String>> restored =
+                TypeSerializerSnapshot.readVersionedSnapshot(
+                        new DataInputDeserializer(output.getCopyOfBuffer()),
+                        getClass().getClassLoader());
+        assertThat(restored.restoreSerializer()).isEqualTo(serializer);
+    }
+
+    @Test
+    void testCopyRangeStatisticsAndRecord() throws Exception {
+        RowSerializer keySerializer =
+                new RowSerializer(
+                        new TypeSerializer<?>[] {
+                            StringSerializer.INSTANCE, IntSerializer.INSTANCE
+                        });
+        StatisticsOrRecordSerializer<String, Row> serializer =
+                new StatisticsOrRecordSerializer<>(
+                        new DataStatisticsSerializer<>(keySerializer), StringSerializer.INSTANCE);
+        DataStatistics<Row> statistics = new DataStatistics<>();
+        statistics.add(Row.of("p1", null), 2L);
+        statistics.add(Row.of("p2", 42), 3L);
+        DataOutputSerializer output = new DataOutputSerializer(128);
+        serializer.serialize(StatisticsOrRecord.fromStatistics(statistics), output);
+        serializer.serialize(StatisticsOrRecord.fromRecord("record"), output);
+
+        DataInputDeserializer input = new DataInputDeserializer(output.getCopyOfBuffer());
+        DataOutputSerializer copied = new DataOutputSerializer(128);
+        serializer.copy(input, copied);
+        serializer.copy(input, copied);
+
+        DataInputDeserializer result = new DataInputDeserializer(copied.getCopyOfBuffer());
+        TypeSerializer<StatisticsOrRecord<String, Row>> reader = serializer.duplicate();
+        assertThat(reader.deserialize(result).statistics()).isEqualTo(statistics);
+        assertThat(reader.deserialize(result).record()).isEqualTo("record");
+    }
+
+    @Test
     void testSerializeAndDeserialize() {
-        DataStatisticsSerializer serializer = new DataStatisticsSerializer();
-        DataStatistics dataStatistics = createDataStatistics();
+        DataStatisticsSerializer<String> serializer =
+                new DataStatisticsSerializer<>(StringSerializer.INSTANCE);
+        DataStatistics<String> dataStatistics = createDataStatistics();
         assertThat(
                         deserializeDataStatistics(
                                         serializeDataStatistics(dataStatistics, serializer),

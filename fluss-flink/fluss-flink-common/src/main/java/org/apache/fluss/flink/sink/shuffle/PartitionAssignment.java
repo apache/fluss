@@ -20,15 +20,15 @@ package org.apache.fluss.flink.sink.shuffle;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.row.InternalRow;
 
-/**
- * Assignment for a partition key, used to compute the target subtask for a record with a given
- * partition key.
- *
- * <p>Implementations of this interface determine how records with specific partition keys are
- * routed to downstream subtasks, enabling various distribution strategies such as round-robin,
- * key-hash, or weighted-random assignment.
- */
+/** Assignment for a shuffle key, used to select a downstream subtask for each record. */
 @Internal
 public interface PartitionAssignment {
+    /** Selects a writer for the current record. */
     int select(InternalRow row);
+
+    /** Returns the first writer in assignment order. */
+    int firstSubtask();
+
+    /** Returns the last writer in assignment order. */
+    int lastSubtask();
 }

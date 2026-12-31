@@ -85,5 +85,13 @@ public enum DistributionMode {
      * supported for tables using the aggregation merge engine because Undo Recovery requires each
      * physical bucket to be written by exactly one subtask.
      */
-    BUCKET_BALANCE
+    BUCKET_BALANCE,
+
+    /**
+     * Clusters log table records by key range to improve batch pruning. At each checkpoint, the
+     * sink adapts writer assignments to observed key traffic. Keys start with partition columns
+     * followed by range columns, which default to the table statistics columns. Hot keys may span
+     * multiple subtasks. Memory usage grows with the number of distinct composite keys.
+     */
+    ADAPTIVE_RANGE
 }

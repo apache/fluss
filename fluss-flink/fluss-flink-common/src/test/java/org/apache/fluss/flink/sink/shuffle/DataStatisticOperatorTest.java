@@ -19,6 +19,7 @@ package org.apache.fluss.flink.sink.shuffle;
 
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 
+import org.apache.flink.api.common.typeutils.base.StringSerializer;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
@@ -43,10 +44,11 @@ public class DataStatisticOperatorTest {
 
     @Test
     void testProcessElement() throws Exception {
-        DataStatisticsOperatorFactory<RowData> factory =
+        DataStatisticsOperatorFactory<RowData, String> factory =
                 new DataStatisticsOperatorFactory<>(
                         DATA1_ROW_TYPE,
-                        Collections.singletonList("b"),
+                        new PartitionShuffleKeyExtractor(
+                                DATA1_ROW_TYPE, Collections.singletonList("b")),
                         new RowDataSerializationSchema(false, false));
         List<StreamRecord<RowData>> inputRecords =
                 Arrays.asList(
@@ -54,7 +56,7 @@ public class DataStatisticOperatorTest {
                         new StreamRecord<>(GenericRowData.of(2, StringData.fromString("a"))),
                         new StreamRecord<>(GenericRowData.of(3, StringData.fromString("b"))));
 
-        List<StreamRecord<StatisticsOrRecord<RowData>>> expectedOutput = new ArrayList<>();
+        List<StreamRecord<StatisticsOrRecord<RowData, String>>> expectedOutput = new ArrayList<>();
 
         try (DataStatisticOperatorTestHarness testHarness =
                 new DataStatisticOperatorTestHarness(factory, 1, 1, 0)) {
@@ -82,20 +84,21 @@ public class DataStatisticOperatorTest {
             testHarness.handleOperatorEvent(
                     createStatisticsEvent(
                             0,
-                            new DataStatistics(expectedGlobalStatistic),
-                            new DataStatisticsSerializer()));
+                            new DataStatistics<>(expectedGlobalStatistic),
+                            new DataStatisticsSerializer<>(StringSerializer.INSTANCE)));
             expectedOutput.add(
                     new StreamRecord<>(
                             StatisticsOrRecord.fromStatistics(
-                                    new DataStatistics(expectedGlobalStatistic))));
+                                    new DataStatistics<>(expectedGlobalStatistic))));
             assertThat(testHarness.getRecordOutput()).isEqualTo(expectedOutput);
         }
     }
 
     static class DataStatisticOperatorTestHarness
-            extends OneInputStreamOperatorTestHarness<RowData, StatisticsOrRecord<RowData>> {
+            extends OneInputStreamOperatorTestHarness<
+                    RowData, StatisticsOrRecord<RowData, String>> {
         public DataStatisticOperatorTestHarness(
-                DataStatisticsOperatorFactory<RowData> factory,
+                DataStatisticsOperatorFactory<RowData, String> factory,
                 int maxParallelism,
                 int parallelism,
                 int subtaskIndex)
@@ -104,11 +107,13 @@ public class DataStatisticOperatorTest {
         }
 
         void handleOperatorEvent(OperatorEvent event) {
-            ((DataStatisticsOperator<RowData>) operator).handleOperatorEvent(event);
+            ((DataStatisticsOperator<RowData, String>) operator).handleOperatorEvent(event);
         }
 
         Map<String, Long> getLocalStatistics() {
-            return ((DataStatisticsOperator<RowData>) operator).getLocalStatistics().result();
+            return ((DataStatisticsOperator<RowData, String>) operator)
+                    .getLocalStatistics()
+                    .result();
         }
     }
 }

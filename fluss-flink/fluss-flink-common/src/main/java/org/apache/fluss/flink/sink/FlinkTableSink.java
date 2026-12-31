@@ -20,6 +20,7 @@ package org.apache.fluss.flink.sink;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
@@ -90,6 +91,8 @@ public class FlinkTableSink
     private final int numBucket;
     private final List<String> bucketKeys;
     private final DistributionMode distributionMode;
+    private final StatisticsColumnsConfig statisticsColumns;
+    @Nullable private final String rangeDistributionColumns;
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
 
@@ -115,6 +118,8 @@ public class FlinkTableSink
             int numBucket,
             List<String> bucketKeys,
             DistributionMode distributionMode,
+            StatisticsColumnsConfig statisticsColumns,
+            @Nullable String rangeDistributionColumns,
             @Nullable String producerId,
             boolean enableRetract,
             List<Schema.SequenceGroup> sequenceGroups) {
@@ -130,6 +135,8 @@ public class FlinkTableSink
         this.numBucket = numBucket;
         this.bucketKeys = bucketKeys;
         this.distributionMode = distributionMode;
+        this.statisticsColumns = statisticsColumns;
+        this.rangeDistributionColumns = rangeDistributionColumns;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.enableRetract = enableRetract;
@@ -290,6 +297,8 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
+                                statisticsColumns,
+                                rangeDistributionColumns,
                                 new RowDataSerializationSchema(true, sinkIgnoreDelete));
 
         return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
@@ -320,6 +329,8 @@ public class FlinkTableSink
                         numBucket,
                         bucketKeys,
                         distributionMode,
+                        statisticsColumns,
+                        rangeDistributionColumns,
                         producerId,
                         enableRetract,
                         sequenceGroups);

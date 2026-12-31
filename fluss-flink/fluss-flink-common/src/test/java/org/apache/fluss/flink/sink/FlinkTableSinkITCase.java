@@ -57,6 +57,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -271,6 +272,11 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                             "PARTITION_DYNAMIC is only supported for partitioned tables");
             return;
         }
+        if (distributionMode == DistributionMode.ADAPTIVE_RANGE) {
+            assertThatThrownBy(() -> tEnv.executeSql(insertSql))
+                    .hasStackTraceContaining("ADAPTIVE_RANGE requires");
+            return;
+        }
         String insertPlan = tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN);
         if (distributionMode == DistributionMode.BUCKET) {
             assertThat(insertPlan).contains("\"ship_strategy\" : \"BUCKET\"");
@@ -318,6 +324,51 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                     prevIndex = index;
                 }
             }
+        }
+    }
+
+    @ParameterizedTest
+    @MultiVersionTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testAdaptiveRangeAppend(boolean partitioned, boolean explicitColumns) throws Exception {
+        tEnv.getConfig().getConfiguration().setString("execution.checkpointing.interval", "1 s");
+        String tableOptions =
+                explicitColumns
+                        ? "'table.statistics.columns' = '*'"
+                        : "'table.statistics.columns' = 'region,device_id', "
+                                + "'sink.distribution-mode' = 'ADAPTIVE_RANGE'";
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + scopedSinkTest
+                        + " (dt STRING, region STRING, device_id INT) "
+                        + (partitioned ? "PARTITIONED BY (dt) " : "")
+                        + "WITH ('bucket.num' = '3', "
+                        + tableOptions
+                        + ")");
+        String hint =
+                explicitColumns
+                        ? " /*+ OPTIONS('sink.distribution-mode' = 'ADAPTIVE_RANGE', "
+                                + "'sink.range-distribution.columns' = 'device_id') */"
+                        : "";
+        String insertSql =
+                "INSERT INTO "
+                        + scopedSinkTest
+                        + hint
+                        + " VALUES "
+                        + "('p1','us',10), ('p1','us',2), ('p1','eu',CAST(NULL AS INT)), ('p2','us',10)";
+        assertThat(tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN))
+                .contains("Collect Statistics", "\"ship_strategy\" : \"ADAPTIVE_RANGE\"");
+        tEnv.executeSql(insertSql).await();
+        try (CloseableIterator<Row> rows =
+                tEnv.executeSql("SELECT * FROM " + scopedSinkTest).collect()) {
+            assertResultsIgnoreOrder(
+                    rows,
+                    Arrays.asList(
+                            "+I[p1, us, 10]",
+                            "+I[p1, us, 2]",
+                            "+I[p1, eu, null]",
+                            "+I[p2, us, 10]"),
+                    true);
         }
     }
 
@@ -441,7 +492,8 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         }
 
         String insertPlan = tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN);
-        if (distributionMode == DistributionMode.PARTITION_DYNAMIC) {
+        if (distributionMode == DistributionMode.PARTITION_DYNAMIC
+                || distributionMode == DistributionMode.ADAPTIVE_RANGE) {
             assertThat(insertPlan)
                     .contains(String.format("\"ship_strategy\" : \"%s\"", distributionMode.name()));
         } else {
@@ -499,6 +551,11 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
             assertThatThrownBy(() -> tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN))
                     .hasMessageContaining(
                             "Unsupported distribution mode: PARTITION_DYNAMIC for primary key table");
+            return;
+        }
+        if (distributionMode == DistributionMode.ADAPTIVE_RANGE) {
+            assertThatThrownBy(() -> tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN))
+                    .hasStackTraceContaining("ADAPTIVE_RANGE is only supported for log tables");
             return;
         }
 
