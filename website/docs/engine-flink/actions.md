@@ -14,7 +14,7 @@ Fluss ships maintenance jobs, called actions, inside the Flink connector jar. Ru
 
 Pass `--help` to list the available actions, or `<action> --help` to print the options of one action.
 Use a connector for Flink 1.19 or later that matches your Flink runtime, together with a Fluss cluster that supports the action's metadata APIs.
-Actions access remote storage directly, so the [filesystem jar](/downloads#filesystem-jars) for your remote storage must be in `<FLINK_HOME>/lib`.
+Actions access remote storage directly, so the [filesystem jar](../maintenance/tiered-storage/filesystems/overview.md) for your remote storage must be in `<FLINK_HOME>/lib`.
 
 ## remove_orphan_files
 
