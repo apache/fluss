@@ -360,6 +360,69 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         assertThat(recordingAutoPartitionManager.getLiveTabletServerCountAtInit()).isEqualTo(3);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDropWithoutTableInfoReleasesThrottler(boolean partition) throws Exception {
+        initCoordinatorChannel();
+        TableLifecycleThrottler throttler = eventProcessor.getLifecycleThrottler();
+        long tableId = 101L;
+        long partitionId = 102L;
+
+        // Simulate a create skipped by the watcher before the schema could be read.
+        if (partition) {
+            throttler.submitPartitionDrop(tableId, partitionId, "p1");
+        } else {
+            throttler.submitTableDrop(tableId, false, false, false);
+        }
+
+        // Read on the event thread after the drop, without waiting for a throttler timeout.
+        fromCtx(
+                ctx -> {
+                    assertThat(ctx.getTablesToBeDeleted()).doesNotContain(tableId);
+                    assertThat(ctx.getPartitionsToBeDeleted())
+                            .doesNotContain(new TablePartition(tableId, partitionId));
+                    assertThat(throttler.getInflightCount()).isZero();
+                    assertThat(throttler.getPendingDropCount()).isZero();
+                    return null;
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDropWithoutTableInfoWaitsForReplica(boolean partition) throws Exception {
+        initCoordinatorChannel();
+        TableLifecycleThrottler throttler = eventProcessor.getLifecycleThrottler();
+        long tableId = 101L;
+        long partitionId = 102L;
+        int offlineServer = 999;
+        TableBucket bucket =
+                partition ? new TableBucket(tableId, partitionId, 0) : new TableBucket(tableId, 0);
+        TableBucketReplica replica = new TableBucketReplica(bucket, offlineServer);
+
+        // Failover can restore an assignment even when the table info is already gone.
+        fromCtx(
+                ctx -> {
+                    ctx.updateBucketReplicaAssignment(
+                            bucket, Collections.singletonList(offlineServer));
+                    ctx.putBucketState(bucket, OnlineBucket);
+                    ctx.putReplicaState(replica, OnlineReplica);
+                    return null;
+                });
+        if (partition) {
+            throttler.submitPartitionDrop(tableId, partitionId, "p1");
+        } else {
+            throttler.submitTableDrop(tableId, false, false, false);
+        }
+
+        fromCtx(
+                ctx -> {
+                    assertThat(ctx.getReplicaState(replica))
+                            .isEqualTo(ReplicaState.ReplicaDeletionIneligible);
+                    assertThat(throttler.getInflightCount()).isOne();
+                    return null;
+                });
+    }
+
     @Test
     void testCreateAndDropTable() throws Exception {
         // make sure all request to gateway should be successful

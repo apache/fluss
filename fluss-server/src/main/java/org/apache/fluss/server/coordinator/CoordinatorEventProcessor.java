@@ -1653,12 +1653,12 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TableInfo dropTableInfo = coordinatorContext.getTableInfoById(tableId);
 
         // Remove table metrics before dropping their backing snapshot stores.
-        if (!dropTableInfo.isIndexTable()) {
+        if (dropTableInfo != null && !dropTableInfo.isIndexTable()) {
             coordinatorMetricGroup.removeTableMetricGroup(dropTableInfo.getTablePath(), tableId);
         }
 
         // If this is a primary key table, drop the kv snapshot store.
-        if (dropTableInfo.hasPrimaryKey()) {
+        if (dropTableInfo != null && dropTableInfo.hasPrimaryKey()) {
             Set<TableBucket> deleteTableBuckets = coordinatorContext.getAllBucketsForTable(tableId);
             completedSnapshotStoreManager.removeCompletedSnapshotStoreByTableBuckets(
                     deleteTableBuckets);
@@ -1676,7 +1676,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
         // for partitioned table, if all the partitions of this table have been deleted,
         // there's no event to trigger resumeTableDeletions, so we need to trigger here
-        if (dropTableInfo.isPartitioned()) {
+        if (dropTableInfo != null && dropTableInfo.isPartitioned()) {
             tableManager.resumeTableDeletions();
         }
 
@@ -1694,10 +1694,14 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // in tablesToBeDeleted (and the tableCount metric) until some unrelated
         // replica-deletion response happens to invoke resumeDeletions(), which
         // can be never if no other table is being dropped.
-        if (dropTableInfo.isPartitioned()) {
+        // A skipped create also leaves no response to trigger completion. After failover,
+        // however, assignments can survive without table metadata.
+        if (dropTableInfo == null
+                ? coordinatorContext.getAllReplicasForTable(tableId).isEmpty()
+                : dropTableInfo.isPartitioned()) {
             tableManager.resumeDeletions();
         }
-        if (dropTableInfo.hasPrimaryKey()) {
+        if (dropTableInfo != null && dropTableInfo.hasPrimaryKey()) {
             bulkLoadManager.onTableDropped(
                     tableId, bulkLoadResultRetentionMs, coordinatorEventManager);
         }
@@ -1711,16 +1715,18 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         // If this is a primary key table partition, drop the kv snapshot store.
         TableInfo dropTableInfo = coordinatorContext.getTableInfoById(tableId);
 
-        // Remove partition metrics before dropping their backing snapshot stores.
-        coordinatorMetricGroup.removeTablePartitionMetricsGroup(
-                dropTableInfo.getTablePath(), tableId, tablePartition.getPartitionId());
+        if (dropTableInfo != null) {
+            // Remove partition metrics before dropping their backing snapshot stores.
+            coordinatorMetricGroup.removeTablePartitionMetricsGroup(
+                    dropTableInfo.getTablePath(), tableId, tablePartition.getPartitionId());
 
-        if (dropTableInfo.hasPrimaryKey()) {
-            Set<TableBucket> deleteTableBuckets =
-                    coordinatorContext.getAllBucketsForPartition(
-                            tableId, dropPartitionEvent.getPartitionId());
-            completedSnapshotStoreManager.removeCompletedSnapshotStoreByTableBuckets(
-                    deleteTableBuckets);
+            if (dropTableInfo.hasPrimaryKey()) {
+                Set<TableBucket> deleteTableBuckets =
+                        coordinatorContext.getAllBucketsForPartition(
+                                tableId, dropPartitionEvent.getPartitionId());
+                completedSnapshotStoreManager.removeCompletedSnapshotStoreByTableBuckets(
+                        deleteTableBuckets);
+            }
         }
 
         coordinatorContext.queuePartitionDeletion(Collections.singleton(tablePartition));
@@ -1729,6 +1735,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
         // send update metadata request.
         updateTabletServerPartitionTombstone(tableId, tablePartition.getPartitionId());
+
+        if (dropTableInfo == null
+                && coordinatorContext
+                        .getAllReplicasForPartition(tableId, tablePartition.getPartitionId())
+                        .isEmpty()) {
+            tableManager.resumeDeletions();
+        }
     }
 
     private void processDeleteReplicaResponseReceived(
