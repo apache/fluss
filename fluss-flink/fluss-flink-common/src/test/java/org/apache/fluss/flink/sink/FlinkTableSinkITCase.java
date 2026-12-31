@@ -19,6 +19,7 @@ package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
@@ -26,13 +27,16 @@ import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
+import org.apache.fluss.metadata.Schema.SequenceGroup;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -2674,6 +2678,95 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         try (CloseableIterator<Row> rows =
                 tBatchEnv.executeSql("SELECT * FROM " + table + " WHERE id = 1").collect()) {
             assertThat(rows).toIterable().isEmpty();
+        }
+    }
+
+    @Test
+    void testWholeRowAutoIncrement() throws Exception {
+        disableSinkRequireOnConflict();
+        String table = tableNames.tableName("whole_row_generated");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("k", DataTypes.INT())
+                                        .column("ts", DataTypes.BIGINT())
+                                        .column("v", DataTypes.INT())
+                                        .column("uid", DataTypes.BIGINT())
+                                        .primaryKey("k")
+                                        .enableAutoIncrement("uid")
+                                        .sequenceGroup(
+                                                SequenceGroup.builder("events")
+                                                        .sequenceBy("ts")
+                                                        .allColumns()
+                                                        .build())
+                                        .build())
+                        .distributedBy(1, "k")
+                        .build();
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            admin.createTable(TablePath.of(DEFAULT_DB, table), descriptor, false).get();
+        }
+        try (CloseableIterator<Row> ddl =
+                tBatchEnv.executeSql("SHOW CREATE TABLE " + table).collect()) {
+            assertThat(ddl.next().getField(0).toString())
+                    .contains(
+                            "'auto-increment.fields' = 'uid'",
+                            "'sequence-group.events.columns' = '*'");
+        }
+        String insert = "INSERT INTO " + table + " (k, ts, v) VALUES ";
+        tBatchEnv.executeSql(insert + "(1, 10, 20)").await();
+        tBatchEnv.executeSql(insert + "(1, 9, 30)").await();
+        assertQueryResultExactOrder(
+                tBatchEnv,
+                "SELECT k, ts, v, uid IS NOT NULL FROM " + table,
+                Collections.singletonList("+I[1, 10, 20, true]"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clear", "ignore", "remove"})
+    void testWholeRowSequenceGroup(String mode) throws Exception {
+        disableSinkRequireOnConflict();
+        String table = tableNames.tableName("whole_row_" + mode);
+        String options = "";
+        if (mode.equals("ignore")) {
+            options = ", 'table.delete.behavior' = 'ignore'";
+        } else if (mode.equals("remove")) {
+            options = ", 'sequence-group.events.remove-record-on-delete' = 'true'";
+        }
+        tBatchEnv.executeSql(
+                "CREATE TABLE "
+                        + table
+                        + " (k INT NOT NULL PRIMARY KEY NOT ENFORCED, ts BIGINT, v INT) WITH ('sequence-group.events.sequence-by' = 'ts', 'sequence-group.events.columns' = '*'"
+                        + options
+                        + ")");
+        tBatchEnv.executeSql("ALTER TABLE " + table + " ADD added INT");
+        try (CloseableIterator<Row> ddl =
+                tBatchEnv.executeSql("SHOW CREATE TABLE " + table).collect()) {
+            assertThat(ddl.next().getField(0).toString())
+                    .contains("'sequence-group.events.columns' = '*'", "added");
+        }
+        assertThatThrownBy(
+                        () ->
+                                tBatchEnv.executeSql(
+                                        "UPDATE " + table + " SET added = 1 WHERE k = 1"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("sequence group");
+        tBatchEnv.executeSql("INSERT INTO " + table + " VALUES (1, 10, 20, 30)").await();
+        tBatchEnv.executeSql("DELETE FROM " + table + " WHERE k = 1").await();
+        String select = "SELECT * FROM " + table;
+        if (mode.equals("remove")) {
+            try (CloseableIterator<Row> rows = tBatchEnv.executeSql(select).collect()) {
+                assertThat(rows.hasNext()).isFalse();
+            }
+        } else {
+            assertQueryResultExactOrder(
+                    tBatchEnv,
+                    select,
+                    Collections.singletonList(
+                            mode.equals("ignore") ? "+I[1, 10, 20, 30]" : "+I[1, 10, null, null]"));
         }
     }
 

@@ -214,7 +214,10 @@ public class TableConfig {
 
     /**
      * Gets the optional {@link MergeEngineType#VERSIONED} merge engine version column of the table.
+     *
+     * @deprecated Since 1.1, use a whole-row sequence group with the default merge engine.
      */
+    @Deprecated
     public Optional<String> getMergeEngineVersionColumn() {
         return config.getOptional(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN);
     }

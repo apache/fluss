@@ -20,10 +20,12 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.InvalidTargetColumnException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -126,8 +128,10 @@ class KvTabletSequenceGroupTest {
                 allocator);
     }
 
-    @Test
-    void testSkippedInsertPreservesStateOffsetAndAutoIncrement() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSkippedInsertPreservesStateOffsetAndAutoIncrement(boolean whole) throws Exception {
+        Schema.SequenceGroup.Builder group = Schema.SequenceGroup.builder("g").sequenceBy("ts");
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -136,11 +140,7 @@ class KvTabletSequenceGroupTest {
                         .column("uid", DataTypes.INT())
                         .primaryKey("id")
                         .enableAutoIncrement("uid")
-                        .sequenceGroup(
-                                Schema.SequenceGroup.builder("g")
-                                        .sequenceBy("ts")
-                                        .columns("v")
-                                        .build())
+                        .sequenceGroup((whole ? group.allColumns() : group.columns("v")).build())
                         .build();
         initTablet(schema, Collections.emptyMap());
         RowType type = schema.getRowType();
@@ -161,6 +161,66 @@ class KvTabletSequenceGroupTest {
         KvRecord valid = records.ofRecord(key, new Object[] {1, 9, 10, null});
         kvTablet.putAsLeader(batches.ofRecords(Collections.singletonList(valid), 42L, 1), targets);
         assertChanges(type, 1L, Collections.singletonList(INSERT), new Object[] {1, 9, 10, 1});
+        kvTablet.putAsLeader(
+                batches.ofRecords(records.ofRecord(key, new Object[] {1, 11, 12, null})), targets);
+        assertChanges(
+                type,
+                2L,
+                Arrays.asList(UPDATE_BEFORE, UPDATE_AFTER),
+                new Object[] {1, 9, 10, 1},
+                new Object[] {1, 11, 12, 1});
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testWholeRowAfterAddColumn(boolean remove) throws Exception {
+        Schema original =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .allColumns()
+                                        .removeRecordOnDelete(remove)
+                                        .build())
+                        .build();
+        initTablet(original, Collections.emptyMap());
+        byte[] key = "k1".getBytes();
+        KvRecordFactory old = KvRecordFactory.of(original.getRowType());
+        kvTablet.putAsLeader(batches.ofRecords(old.ofRecord(key, new Object[] {1, 1})), null);
+        assertStored(key, DEFAULT_SCHEMA_ID, original, 1, 1);
+        Schema evolved =
+                Schema.newBuilder().fromSchema(original).column("added", DataTypes.INT()).build();
+        short next = (short) (DEFAULT_SCHEMA_ID + 1);
+        schemaGetter.updateLatestSchemaInfo(new SchemaInfo(evolved, next));
+        KvRecordBatchFactory latest = KvRecordBatchFactory.of(next);
+        KvRecordFactory records = KvRecordFactory.of(evolved.getRowType());
+        KvRecord current = records.ofRecord(key, new Object[] {1, 3, 42});
+        kvTablet.putAsLeader(latest.ofRecords(current), null);
+        kvTablet.putAsLeader(batches.ofRecords(old.ofRecord(key, new Object[] {1, 2})), null);
+        assertStored(key, next, evolved, 1, 3, 42);
+        assertThatThrownBy(() -> kvTablet.putAsLeader(latest.ofRecords(current), new int[] {0, 1}))
+                .isInstanceOf(InvalidTargetColumnException.class);
+        long offset = logTablet.localLogEndOffset();
+        kvTablet.putAsLeader(batches.ofRecords(old.ofRecord(key, new Object[] {1, 4})), null);
+        assertChanges(
+                evolved.getRowType(),
+                offset,
+                Arrays.asList(UPDATE_BEFORE, UPDATE_AFTER),
+                new Object[] {1, 3, 42},
+                new Object[] {1, 4, null});
+        KvRecord newest = records.ofRecord(key, new Object[] {1, 5, 43});
+        kvTablet.putAsLeader(latest.ofRecords(newest), null);
+        kvTablet.putAsLeader(
+                latest.ofRecordsWithMutationType(Collections.singletonList(delete(newest))), null);
+        if (remove) {
+            assertThat(kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key)).get(0))
+                    .isNull();
+        } else {
+            assertStored(key, next, evolved, 1, 5, null);
+        }
     }
 
     private void assertChanges(
@@ -170,7 +230,7 @@ class KvTabletSequenceGroupTest {
         LogRecordBatch batch = readLogRecords(offset).batches().iterator().next();
         try (LogRecordReadContext context =
                         LogRecordReadContext.createArrowReadContext(
-                                type, DEFAULT_SCHEMA_ID, schemaGetter);
+                                type, batch.schemaId(), schemaGetter);
                 CloseableIterator<LogRecord> records = batch.records(context)) {
             for (int i = 0; i < rows.length; i++) {
                 LogRecord record = records.next();
@@ -412,13 +472,18 @@ class KvTabletSequenceGroupTest {
     }
 
     private void assertOrder(byte[] key, Object... fields) throws Exception {
+        assertStored(key, DEFAULT_SCHEMA_ID, ORDERS, fields);
+    }
+
+    private void assertStored(byte[] key, short schemaId, Schema schema, Object... fields)
+            throws Exception {
         assertThat(
                         kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key))
                                 .get(0)
                                 .toByteArray())
                 .containsExactly(
                         ValueEncoder.encodeValue(
-                                DEFAULT_SCHEMA_ID, compactedRow(ORDERS.getRowType(), fields)));
+                                schemaId, compactedRow(schema.getRowType(), fields)));
     }
 
     private void initTablet(Schema schema, Map<String, String> properties) throws Exception {
@@ -433,7 +498,16 @@ class KvTabletSequenceGroupTest {
         TableInfo info = TableInfo.of(path, 1L, DEFAULT_SCHEMA_ID, descriptor, "file://r", 0L, 0L);
         schemaGetter = new TestingSchemaGetter(DEFAULT_SCHEMA_ID, schema);
         logTablet = createLogTablet(tempDir, conf, physicalPath);
-        kvTablet = createKvTablet(tempDir, conf, info, logTablet, flushScheduler, allocator, clock);
+        kvTablet =
+                createKvTablet(
+                        tempDir,
+                        conf,
+                        info,
+                        logTablet,
+                        flushScheduler,
+                        allocator,
+                        clock,
+                        schemaGetter);
     }
 
     private LogRecords readLogRecords(long offset) throws Exception {

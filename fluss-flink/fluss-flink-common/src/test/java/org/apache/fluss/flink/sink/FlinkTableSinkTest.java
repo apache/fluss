@@ -43,6 +43,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -104,7 +105,8 @@ class FlinkTableSinkTest {
                                         false,
                                         true,
                                         MergeEngineType.AGGREGATION,
-                                        nonIdempotentConf))
+                                        nonIdempotentConf,
+                                        Collections.emptySet()))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("client.writer.enable-idempotence");
     }
@@ -160,13 +162,50 @@ class FlinkTableSinkTest {
         copy.getSinkRuntimeProvider(new SinkRuntimeProviderContext(false, new int[][] {{0}, {4}}));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testWholeRowTargets(boolean autoIncrement) {
+        Schema.SequenceGroup group =
+                Schema.SequenceGroup.builder("g").sequenceBy("major").allColumns().build();
+        FlinkTableSink sink =
+                (FlinkTableSink)
+                        createPkTableSink(
+                                        false,
+                                        false,
+                                        null,
+                                        new Configuration(),
+                                        autoIncrement
+                                                ? Collections.singleton("other")
+                                                : Collections.emptySet(),
+                                        group)
+                                .copy();
+        SinkRuntimeProviderContext projection =
+                new SinkRuntimeProviderContext(false, new int[][] {{0}, {1}, {2}, {3}});
+        if (autoIncrement) {
+            assertThat(sink.getSinkRuntimeProvider(projection)).isNotNull();
+        } else {
+            assertThatThrownBy(() -> sink.getSinkRuntimeProvider(projection))
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessageContaining("sequence group 'g'");
+        }
+        assertThatThrownBy(
+                        () ->
+                                sink.applyRowLevelUpdate(
+                                        Collections.singletonList(
+                                                Column.physical("minor", DataTypes.INT())),
+                                        null))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("sequence group 'g'");
+    }
+
     private static FlinkTableSink createCompositeSequenceGroupSink() {
         Schema.SequenceGroup group =
                 Schema.SequenceGroup.builder("g")
                         .sequenceBy("major", "minor")
                         .columns("value")
                         .build();
-        return createPkTableSink(false, false, null, new Configuration(), group);
+        return createPkTableSink(
+                false, false, null, new Configuration(), Collections.emptySet(), group);
     }
 
     private static FlinkTableSink createPkTableSink(
@@ -176,7 +215,12 @@ class FlinkTableSinkTest {
 
     private static FlinkTableSink createPkTableSink(
             boolean sinkIgnoreDelete, boolean enableRetract, MergeEngineType mergeEngine) {
-        return createPkTableSink(sinkIgnoreDelete, enableRetract, mergeEngine, new Configuration());
+        return createPkTableSink(
+                sinkIgnoreDelete,
+                enableRetract,
+                mergeEngine,
+                new Configuration(),
+                Collections.emptySet());
     }
 
     private static FlinkTableSink createPkTableSink(
@@ -184,6 +228,7 @@ class FlinkTableSinkTest {
             boolean enableRetract,
             MergeEngineType mergeEngine,
             Configuration flussConfig,
+            Set<String> autoIncrementColumns,
             Schema.SequenceGroup... sequenceGroups) {
         return new FlinkTableSink(
                 TablePath.of("test_db", "test_table"),
@@ -211,6 +256,7 @@ class FlinkTableSinkTest {
                 null, // rangeDistributionColumns
                 null, // producerId
                 enableRetract,
+                autoIncrementColumns,
                 Arrays.asList(sequenceGroups));
     }
 }

@@ -288,6 +288,31 @@ class DefaultRowMergerTest {
     }
 
     @Test
+    void testWholeRowSequenceGroup() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .allColumns()
+                                        .build())
+                        .build();
+        RowMerger full =
+                new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW)
+                        .configureTargetColumns(null, (short) 1, schema);
+        BinaryValue stored = value(schema, 1, 10, 20, 30);
+        assertThat(full.merge(null, value(schema, 1, null, 2, 3))).isNull();
+        assertThat(full.merge(stored, value(schema, 1, 9, 2, 3))).isEqualTo(stored);
+        BinaryValue correction = value(schema, 1, 10, 2, null);
+        assertThat(full.merge(stored, correction)).isEqualTo(correction);
+    }
+
+    @Test
     void testRejectSplitSequenceGroup() {
         DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
         for (int target : new int[] {1, 2}) {

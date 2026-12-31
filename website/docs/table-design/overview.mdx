@@ -151,7 +151,7 @@ A primary key defines which rows are related; the **merge engine** defines what 
 | --- | --- | --- |
 | [Default (LastRow)](merge-engines/default.md) | Applies the latest write; supports partial updates when configured. | Current order or profile state. |
 | [FirstRow](merge-engines/first-row.md) | Retains the first record for a key. | Deduplicating repeated event identifiers. |
-| [Versioned](merge-engines/versioned.md) | Uses a version column to accept records whose version is at least the stored version. | Handling out-of-order entity updates. |
+| [Versioned](merge-engines/versioned.md) (Deprecated) | Accepts versions at least as high as the stored version. | For new tables, use a [whole-row sequence group](table-types/pk-table.md#whole-row-sequence-group). |
 | [Aggregation](merge-engines/aggregation.md) | Combines values using configured per-column aggregate functions. | Maintaining counters or aggregated results. |
 
 The engines differ in delete, partial-update, and changelog support. Select one using its documented semantics, especially when consuming upstream change events. The default last-write behavior follows write processing order; it does not automatically choose the largest event timestamp.

@@ -13,5 +13,5 @@ The following merge engines are supported:
 
 1. [Default Merge Engine (LastRow)](default.md)
 2. [FirstRow Merge Engine](first-row.md)
-3. [Versioned Merge Engine](versioned.md)
+3. [Versioned Merge Engine](versioned.md) (Deprecated) — use a [whole-row sequence group](../table-types/pk-table.md#whole-row-sequence-group).
 4. [Aggregation Merge Engine](aggregation.md)

@@ -92,7 +92,8 @@ SELECT shop_id, user_id, num_orders FROM source;
 Fluss supports deleting data for primary-key tables in batch mode via `DELETE FROM` statement. The `WHERE` clause can be any condition and does not need to cover all primary key columns.
 
 :::note
-`DELETE FROM` and `UPDATE` are only supported for primary-key tables using the default merge engine. Tables with the `first_row`, `versioned`, or `aggregation` merge engine reject both statements.
+`DELETE FROM` and `UPDATE` are only supported for primary-key tables using the default merge engine. Tables with the `first_row`, `versioned` (Deprecated), or `aggregation` merge engine reject both statements.
+Even with the default merge engine, `UPDATE` cannot change sequence or protected columns. To correct values in a [whole-row sequence group](/table-design/table-types/pk-table.md#whole-row-sequence-group), use `INSERT INTO` with the key, all grouped columns, and an equal or newer sequence.
 :::
 
 ```sql title="Flink SQL"

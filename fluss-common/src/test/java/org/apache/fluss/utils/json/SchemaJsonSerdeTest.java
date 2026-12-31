@@ -244,6 +244,7 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
         JsonNode groups =
                 JsonSerdeUtils.OBJECT_MAPPER_INSTANCE.readTree(json).get("sequence_groups");
         assertThat(groups.get(0).get("name").textValue()).isEqualTo("first");
+        assertThat(groups.get(0).has("all_columns")).isFalse();
         assertThat(groups.get(0).has("remove_record_on_delete")).isFalse();
         assertThat(groups.get(1).path("remove_record_on_delete").booleanValue()).isTrue();
 
@@ -255,11 +256,36 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                 .containsExactly("y", "x");
     }
 
+    @Test
+    void testWholeRowSequenceGroup() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("row")
+                                        .sequenceBy("ts")
+                                        .allColumns()
+                                        .build())
+                        .build();
+        byte[] json = schema.toJsonBytes();
+        JsonNode group =
+                JsonSerdeUtils.OBJECT_MAPPER_INSTANCE.readTree(json).get("sequence_groups").get(0);
+        assertThat(group.path("all_columns").booleanValue()).isTrue();
+        assertThat(group.has("protected_column_names")).isFalse();
+        assertThat(Schema.fromJsonBytes(json)).isEqualTo(schema);
+    }
+
     @ParameterizedTest
     @CsvSource(
             delimiter = '|',
             value = {
                 "{} | sequence_groups",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"all_columns\":null}] | all_columns",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"all_columns\":\"true\"}] | all_columns",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"all_columns\":false}] | protected_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"all_columns\":true,\"protected_column_names\":[]}] | protected_column_names",
                 "[null] | sequence_groups",
                 "[{}] | must be a string",
                 "[{\"name\":null}] | must be a string",

@@ -23,17 +23,53 @@ import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.function.ToIntFunction;
 
 import static org.apache.fluss.row.ProjectedRow.UNEXIST_MAPPING;
 
 /** Schema util. */
 public class SchemaUtil {
+    /** Resolves whole-row protection against the current schema. */
+    public static List<String> resolveProtectedColumnNames(
+            Schema schema, Schema.SequenceGroup group) {
+        if (!group.isAllColumns()) {
+            return group.getProtectedColumnNames();
+        }
+        return resolveProtectedColumnNames(
+                schema.getColumnNames(),
+                new HashSet<>(schema.getPrimaryKeyColumnNames()),
+                new HashSet<>(schema.getAutoIncrementColumnNames()),
+                group);
+    }
+
+    /** Returns explicit names or all business columns in schema order for a whole-row group. */
+    public static List<String> resolveProtectedColumnNames(
+            List<String> allColumnNames,
+            Set<String> primaryKeyColumns,
+            Set<String> autoIncrementColumns,
+            Schema.SequenceGroup group) {
+        if (!group.isAllColumns()) {
+            return group.getProtectedColumnNames();
+        }
+        List<String> names = new ArrayList<>();
+        for (String name : allColumnNames) {
+            if (!primaryKeyColumns.contains(name)
+                    && !autoIncrementColumns.contains(name)
+                    && !group.getSequenceColumnNames().contains(name)) {
+                names.add(name);
+            }
+        }
+        return names;
+    }
 
     /**
      * Returns sequence column indexes for the targeted groups, or all groups for a null projection.
@@ -72,7 +108,10 @@ public class SchemaUtil {
     @Nullable
     public static Schema.SequenceGroup findIncompleteSequenceGroup(Schema schema, BitSet targets) {
         return findIncompleteSequenceGroup(
-                schema.getSequenceGroups(), schema.getRowType()::getFieldIndex, targets);
+                schema.getSequenceGroups(),
+                schema.getRowType()::getFieldIndex,
+                group -> resolveProtectedColumnNames(schema, group),
+                targets);
     }
 
     /**
@@ -83,6 +122,7 @@ public class SchemaUtil {
     public static Schema.SequenceGroup findIncompleteSequenceGroup(
             List<Schema.SequenceGroup> sequenceGroups,
             ToIntFunction<String> fieldIndexLookup,
+            Function<Schema.SequenceGroup, List<String>> protectedColumns,
             BitSet targets) {
         for (Schema.SequenceGroup group : sequenceGroups) {
             List<String> sequenceColumnNames = group.getSequenceColumnNames();
@@ -94,7 +134,7 @@ public class SchemaUtil {
                     return group;
                 }
             }
-            for (String name : group.getProtectedColumnNames()) {
+            for (String name : protectedColumns.apply(group)) {
                 if (targets.get(resolveFieldIndex(fieldIndexLookup, name)) != targeted) {
                     return group;
                 }

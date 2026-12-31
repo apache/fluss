@@ -51,7 +51,14 @@ public enum MergeEngineType {
      *   <li>If the new version is smaller to the old version, then it will ignore the new row.
      *   <li>Null version value is treated as the smallest version (i.e., Long.MIN_VALUE)
      * </ul>
+     *
+     * @deprecated Since 1.1, use the default merge engine with a whole-row sequence group for new
+     *     tables: {@code
+     *     Schema.SequenceGroup.builder("events").sequenceBy("ts").allColumns().build()} or {@code
+     *     'sequence-group.events.columns' = '*'} with {@code 'sequence-group.events.sequence-by' =
+     *     'ts'}. Existing versioned tables remain supported.
      */
+    @Deprecated
     VERSIONED,
 
     /**

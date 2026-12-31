@@ -83,6 +83,9 @@ SELECT * FROM T;
 
 ## Sequence Groups
 
+For version ordering, use a [whole-row sequence group](../table-types/pk-table.md#whole-row-sequence-group)
+with `columns = '*'` instead of the deprecated [Versioned merge engine](versioned.md#migrating-to-a-whole-row-sequence-group).
+
 For both full-row and partial-column writes, the default merge engine compares each sequence group independently.
 A group with an older incoming sequence keeps its stored values while other groups can still advance.
 On delete, each accepted group clears its protected columns and retains the incoming sequence by default, or

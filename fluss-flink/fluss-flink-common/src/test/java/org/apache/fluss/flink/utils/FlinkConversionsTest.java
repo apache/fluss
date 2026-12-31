@@ -46,6 +46,8 @@ import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.utils.ResolvedExpressionMock;
 import org.apache.flink.table.refresh.RefreshHandler;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -449,6 +451,65 @@ public class FlinkConversionsTest {
     }
 
     @Test
+    void testJavaWholeRowWithAutoIncrement() {
+        TableDescriptor table =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("k", DataTypes.INT())
+                                        .column("ts", DataTypes.BIGINT())
+                                        .column("v", DataTypes.INT())
+                                        .column("uid", DataTypes.BIGINT())
+                                        .primaryKey("k")
+                                        .enableAutoIncrement("uid")
+                                        .sequenceGroup(
+                                                SequenceGroup.builder("events")
+                                                        .sequenceBy("ts")
+                                                        .allColumns()
+                                                        .build())
+                                        .build())
+                        .distributedBy(1, "k")
+                        .build();
+        assertThat(toFlinkOptions(table))
+                .containsEntry("auto-increment.fields", "uid")
+                .containsEntry("sequence-group.events.columns", "*");
+    }
+
+    @Test
+    void testLiteralStarSequenceColumnRoundTrip() {
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical("k", INT().notNull()),
+                                Column.physical("*", INT()),
+                                Column.physical("v", INT())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("PK_k", Collections.singletonList("k")));
+        Map<String, String> options = new HashMap<>();
+        options.put("sequence-group.events.sequence-by", "*");
+        options.put("sequence-group.events.columns", "v");
+        TableDescriptor table = toFlussTableWithOptions(schema, options);
+        assertThat(table.getSchema().getSequenceGroups())
+                .containsExactly(
+                        SequenceGroup.builder("events").sequenceBy("*").columns("v").build());
+        assertThat(toFlinkOptions(table)).containsAllEntriesOf(options);
+    }
+
+    @Test
+    void testWholeRowSequenceGroupOptions() {
+        Map<String, String> options = new HashMap<>();
+        options.put("sequence-group.pay.sequence-by", "g1");
+        options.put("sequence-group.pay.columns", " * ");
+        TableDescriptor table = toFlussTableWithOptions(options);
+        assertThat(table.getSchema().getSequenceGroups())
+                .containsExactly(
+                        SequenceGroup.builder("pay").sequenceBy("g1").allColumns().build());
+        assertThat(toFlinkOptions(table)).containsEntry("sequence-group.pay.columns", "*");
+        options.put("sequence-group.pay.columns", " * , a");
+        assertRejected(options, "cannot be combined");
+    }
+
+    @Test
     void testSequenceGroupsRoundTrip() {
         Map<String, String> options = new LinkedHashMap<>();
         options.put("sequence-group.ship.sequence-by", "g1");
@@ -544,27 +605,28 @@ public class FlinkConversionsTest {
         assertThat(FlinkConversions.parseSequenceGroups(options)).isEmpty();
     }
 
-    @Test
-    void testSequenceGroupWithAmbiguousColumnName() {
+    @ParameterizedTest
+    @ValueSource(strings = {"a,b", "*"})
+    void testSequenceGroupWithAmbiguousColumnName(String name) {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
                                 org.apache.fluss.metadata.Schema.newBuilder()
                                         .column("k", DataTypes.INT())
                                         .column("g", DataTypes.INT())
-                                        .column("a,b", DataTypes.INT())
+                                        .column(name, DataTypes.INT())
                                         .primaryKey("k")
                                         .sequenceGroup(
                                                 SequenceGroup.builder("pay")
                                                         .sequenceBy("g")
-                                                        .columns("a,b")
+                                                        .columns(name)
                                                         .build())
                                         .build())
                         .distributedBy(1, "k")
                         .build();
         assertThatThrownBy(() -> toFlinkOptions(descriptor))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("a,b");
+                .hasMessageContaining(name);
     }
 
     private static Map<String, String> toFlinkOptions(TableDescriptor flussTable) {
