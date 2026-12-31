@@ -148,6 +148,13 @@ annotation tracks exactly what the ConfigMap renders.
 
     {{- end }}
 
+    {{- with include "fluss.tls.config" $model }}
+
+    ### TLS
+
+    {{ . | indent 4 | trim }}
+    {{- end }}
+
     {{- if include "fluss.metrics.enabled" . }}
     ### Metrics
 
@@ -164,7 +171,7 @@ annotation tracks exactly what the ConfigMap renders.
     zookeeper.client.config-path: /etc/fluss/conf/zookeeper-client.properties
     {{- end }}
 
-    {{- if include "fluss.secrets.enabled" . }}
+    {{- if or (include "fluss.secrets.enabled" .) $model.tls.env }}
     ### Secrets
 
     {{- include "fluss.secrets.configLines" . | nindent 4 }}

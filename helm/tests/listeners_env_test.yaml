@@ -37,6 +37,17 @@ tests:
             name: FLUSS_ADVERTISED_LISTENER_INTERNAL
             value: $(POD_IP):9123
 
+  - it: should publish the INTERNAL advertised address as the pod FQDN when INTERNAL uses TLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_NAME).coordinator-server-hs.$(POD_NAMESPACE).svc.cluster.local:9123
+
   - it: should follow custom ports, cluster domain and unique resource names
     release:
       name: my-fluss
@@ -79,6 +90,17 @@ tests:
           content:
             name: FLUSS_ADVERTISED_LISTENER_INTERNAL
             value: $(POD_IP):9123
+
+  - it: should publish the INTERNAL advertised address as the pod FQDN when INTERNAL uses TLS
+    set:
+      security.tls.existingSecret.name: fluss-server-tls
+      security.tls.listeners: [INTERNAL]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FLUSS_ADVERTISED_LISTENER_INTERNAL
+            value: $(POD_NAME).tablet-server-hs.$(POD_NAMESPACE).svc.cluster.local:9123
 
   - it: should follow custom ports, cluster domain and unique resource names
     release:

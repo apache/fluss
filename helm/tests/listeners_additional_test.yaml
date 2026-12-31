@@ -378,7 +378,7 @@ tests:
       security.additional.AUTH.protocl: TOKEN
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocl is not a known key; allowed: sasl, protocol"
+          errorMessage: "VALUES VALIDATION:\nsecurity.additional.AUTH.protocl is not a known key; allowed: sasl, mtls, protocol"
 
   - it: fails when both sasl and protocol are set
     set:
@@ -415,7 +415,7 @@ tests:
         security.protocol.map: "INTERNAL:PLAINTEXT,CLIENT:PLAINTEXT"
     asserts:
       - failedTemplate:
-          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set security.protocol.map while the chart writes it (chart-managed SASL or listeners.additional); set each listener's protocol through security.* values instead"
+          errorMessage: "VALUES VALIDATION:\nconfigurationOverrides cannot set security.protocol.map while the chart writes it (chart-managed SASL or mTLS, or listeners.additional); set each listener's protocol through security.* values instead"
 
   - it: allows security.protocol.map in configurationOverrides when the chart does not write it
     set:
