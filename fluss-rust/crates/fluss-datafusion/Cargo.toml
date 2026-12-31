@@ -1,0 +1,45 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "fluss-datafusion"
+version = { workspace = true }
+edition = { workspace = true }
+# Same as fluss-lake, which is above DataFusion's own 1.94.
+rust-version = "1.95"
+license = { workspace = true }
+authors = { workspace = true }
+description = "Apache DataFusion catalog for Apache Fluss"
+homepage = { workspace = true }
+repository = { workspace = true }
+keywords = { workspace = true }
+categories = { workspace = true }
+
+[features]
+integration_tests = ["fluss/integration_tests"]
+
+[dependencies]
+async-trait = "0.1"
+# SQL parsing and function libraries are the embedding application's choice.
+datafusion = { version = "55.3", default-features = false }
+fluss = { package = "fluss-rs", path = "../fluss" }
+fluss-lake = { path = "../fluss-lake" }
+futures = "0.3"
+
+[dev-dependencies]
+datafusion = { version = "55.3", default-features = false, features = ["sql"] }
+fluss-test-cluster = { path = "../fluss-test-cluster" }
+tokio = { workspace = true }

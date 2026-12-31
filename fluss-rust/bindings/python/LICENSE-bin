@@ -224,12 +224,12 @@ anstyle-query@1.1.5
 anstyle-wincon@3.0.11
 anyhow@1.0.102
 arc-swap@1.9.3
-arrow@59.0.0
+arrow@59.3.3
 arrow-arith@59.3.3
 arrow-array@59.3.3
 arrow-buffer@59.3.3
 arrow-cast@59.3.3
-arrow-csv@59.0.0
+arrow-csv@59.3.3
 arrow-data@59.3.3
 arrow-ipc@59.3.3
 arrow-json@59.3.3
@@ -247,7 +247,7 @@ bigdecimal@0.4.10
 bitflags@2.11.0
 block-buffer@0.10.4
 cfg-if@1.0.4
-chrono@0.4.44
+chrono@0.4.46
 clap@4.6.0
 clap_builder@4.6.0
 clap_lex@1.1.0
@@ -280,7 +280,6 @@ getrandom@0.3.4
 getrandom@0.4.2
 half@2.7.1
 hashbrown@0.14.5
-hashbrown@0.16.1
 hashbrown@0.17.1
 hex@0.4.3
 hmac@0.12.1
@@ -291,7 +290,7 @@ hyper-rustls@0.27.7
 iana-time-zone@0.1.65
 idna@1.1.0
 idna_adapter@1.2.1
-indexmap@2.13.1
+indexmap@2.15.0
 ipnet@2.12.0
 iri-string@0.7.12
 is_terminal_polyfill@1.70.2
@@ -302,7 +301,7 @@ lexical-parse-integer@1.0.6
 lexical-util@1.0.7
 lexical-write-float@1.0.6
 lexical-write-integer@1.0.6
-libc@0.2.184
+libc@0.2.192
 linked-hash-map@0.5.6
 linux-raw-sys@0.12.1
 lock_api@0.4.14
@@ -419,7 +418,7 @@ Project URL: https://github.com/BurntSushi/jiff/tree/master/crates/jiff-tzdb-pla
 Declared license: Unlicense OR MIT
 Selected crate license: MIT
 
-The Python wheels use the Rust crate memchr@2.8.0.
+The Python wheels use the Rust crate memchr@2.8.4.
 Project URL: https://github.com/BurntSushi/memchr
 Declared license: Unlicense OR MIT
 Selected crate license: MIT
@@ -577,7 +576,7 @@ License file: LICENSE
 | DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 
-The Python wheels use the Rust crate dashmap@6.1.0.
+The Python wheels use the Rust crate dashmap@6.2.1.
 Project URL: https://github.com/xacrimon/dashmap
 Declared license: MIT
 Selected crate license: MIT

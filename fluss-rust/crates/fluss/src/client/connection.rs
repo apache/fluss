@@ -46,6 +46,14 @@ pub struct FlussConnection {
     snapshot_download_slots: Arc<tokio::sync::Semaphore>,
 }
 
+impl std::fmt::Debug for FlussConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlussConnection")
+            .field("bootstrap_servers", &self.args.bootstrap_servers)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FlussConnection {
     #[cfg(test)]
     pub(crate) fn new_for_test(metadata: Arc<Metadata>) -> Self {

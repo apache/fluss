@@ -16,12 +16,12 @@ anyhow@1.0.102		X									X
 apache-avro@0.21.0		X																
 approx@0.5.1		X																
 arc-swap@1.9.3		X									X							
-arrow@59.0.0		X																
+arrow@59.3.3		X																
 arrow-arith@59.3.3		X																
 arrow-array@59.3.3		X									X							
 arrow-buffer@59.3.3		X																
 arrow-cast@59.3.3		X																
-arrow-csv@59.0.0		X																
+arrow-csv@59.3.3		X																
 arrow-data@59.3.3		X																
 arrow-ipc@59.3.3		X																
 arrow-json@59.3.3		X																
@@ -73,7 +73,7 @@ cedarwood@0.5.0				X
 census@0.4.2											X							
 cexpr@0.6.0		X									X							
 cfg-if@1.0.4		X									X							
-chrono@0.4.44		X									X							
+chrono@0.4.46		X									X							
 chrono-tz@0.10.4		X									X							
 clang-sys@1.9.1		X																
 clap@4.6.0		X									X							
@@ -122,7 +122,7 @@ darling_core@0.24.1											X
 darling_macro@0.23.0											X							
 darling_macro@0.24.1											X							
 dary_heap@0.3.9		X									X							
-dashmap@6.1.0											X							
+dashmap@6.2.1											X							
 datasketches@0.2.0		X																
 delegate@0.13.5		X									X							
 deranged@0.5.8		X									X							
@@ -218,7 +218,7 @@ idna_adapter@1.2.1		X									X
 include-flate@0.3.5		X																
 include-flate-codegen@0.3.5		X																
 include-flate-compress@0.3.5		X																
-indexmap@2.13.1		X									X							
+indexmap@2.15.0		X									X							
 inventory@0.3.24		X									X							
 ipnet@2.12.0		X									X							
 iri-string@0.7.12		X									X							
@@ -247,7 +247,7 @@ lexical-util@1.0.7		X									X
 lexical-write-float@1.0.6		X									X							
 lexical-write-integer@1.0.6		X									X							
 libbz2-rs-sys@0.2.6																	X	
-libc@0.2.184		X									X							
+libc@0.2.192		X									X							
 libflate@2.3.2											X							
 libflate_lz77@2.3.0											X							
 libloading@0.8.9									X									
@@ -276,7 +276,7 @@ matrixmultiply@0.3.11		X									X
 md-5@0.10.6		X									X							
 md-5@0.11.0		X									X							
 measure_time@0.9.0											X							
-memchr@2.8.0											X				X			
+memchr@2.8.4											X				X			
 memmap2@0.9.12		X									X							
 metrics@0.24.5											X							
 mime@0.3.17		X									X							

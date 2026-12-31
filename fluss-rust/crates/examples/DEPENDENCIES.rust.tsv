@@ -9,12 +9,12 @@ anstyle-query@1.1.5	X									X
 anstyle-wincon@3.0.11	X									X			
 anyhow@1.0.102	X									X			
 arc-swap@1.9.3	X									X			
-arrow@59.0.0	X												
+arrow@59.3.3	X												
 arrow-arith@59.3.3	X												
 arrow-array@59.3.3	X									X			
 arrow-buffer@59.3.3	X												
 arrow-cast@59.3.3	X												
-arrow-csv@59.0.0	X												
+arrow-csv@59.3.3	X												
 arrow-data@59.3.3	X												
 arrow-ipc@59.3.3	X												
 arrow-json@59.3.3	X												
@@ -48,7 +48,7 @@ byteorder@1.5.0										X		X
 bytes@1.11.1										X			
 cc@1.2.59	X									X			
 cfg-if@1.0.4	X									X			
-chrono@0.4.44	X									X			
+chrono@0.4.46	X									X			
 clap@4.6.0	X									X			
 clap_builder@4.6.0	X									X			
 clap_derive@4.6.0	X									X			
@@ -70,7 +70,7 @@ csv-core@0.1.13										X		X
 darling@0.23.0										X			
 darling_core@0.23.0										X			
 darling_macro@0.23.0										X			
-dashmap@6.1.0										X			
+dashmap@6.2.1										X			
 delegate@0.13.5	X									X			
 deranged@0.5.8	X									X			
 digest@0.10.7	X									X			
@@ -140,7 +140,7 @@ icu_provider@2.2.0											X
 ident_case@1.0.1	X									X			
 idna@1.1.0	X									X			
 idna_adapter@1.2.1	X									X			
-indexmap@2.13.1	X									X			
+indexmap@2.15.0	X									X			
 ipnet@2.12.0	X									X			
 iri-string@0.7.12	X									X			
 is_terminal_polyfill@1.70.2	X									X			
@@ -158,7 +158,7 @@ lexical-parse-integer@1.0.6	X									X
 lexical-util@1.0.7	X									X			
 lexical-write-float@1.0.6	X									X			
 lexical-write-integer@1.0.6	X									X			
-libc@0.2.184	X									X			
+libc@0.2.192	X									X			
 libm@0.2.16										X			
 libredox@0.1.15										X			
 linked-hash-map@0.5.6	X									X			
@@ -169,7 +169,7 @@ log@0.4.35	X									X
 lz4_flex@0.14.2										X			
 matchit@0.8.4				X						X			
 md-5@0.10.6	X									X			
-memchr@2.8.0										X		X	
+memchr@2.8.4										X		X	
 metrics@0.24.5										X			
 metrics-exporter-prometheus@0.17.2										X			
 metrics-util@0.20.3										X			
