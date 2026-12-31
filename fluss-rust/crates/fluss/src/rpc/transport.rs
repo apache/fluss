@@ -80,7 +80,7 @@ impl Transport {
     pub async fn connect(
         host: &str,
         port: u32,
-        tls: Option<(&Arc<ClientConfig>, ServerName<'static>)>,
+        tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
     ) -> Result<Self, RpcError> {
         let tcp_stream = async {
             let port = u16::try_from(port).map_err(std::io::Error::other)?;
@@ -95,7 +95,7 @@ impl Transport {
         };
         // Handshake errors stay `io::Error`s, which carry the `rustls::Error` that
         // `RpcClient` reports as an authentication failure.
-        let tls_stream = TlsConnector::from(Arc::clone(tls))
+        let tls_stream = TlsConnector::from(tls)
             .connect(server_name, tcp_stream)
             .await?;
         Ok(Transport::Tls {

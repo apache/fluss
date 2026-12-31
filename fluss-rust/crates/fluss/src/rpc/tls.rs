@@ -36,9 +36,68 @@ use tokio_rustls::rustls::{
 
 const PKCS8_LABEL: &str = "PRIVATE KEY";
 
-/// Builds the TLS settings shared by all connections of a client. Reads the certificate and key
-/// files, so that a wrong path or file fails when the connection is created.
-pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
+/// The contents of the configured CA, client certificate and client key files. Not `Debug`, as it
+/// holds the private key.
+#[derive(Default, PartialEq)]
+pub(crate) struct TlsFiles {
+    ca: Option<Vec<u8>>,
+    certificate: Option<Vec<u8>>,
+    key: Option<Vec<u8>>,
+}
+
+impl TlsFiles {
+    fn read(config: &Config) -> Result<Self> {
+        Ok(Self {
+            ca: read_file(&config.security_ssl_ca_path, &ca_description(config))?,
+            certificate: read_file(
+                &config.security_ssl_certificate_path,
+                &certificate_description(config),
+            )?,
+            key: read_file(&config.security_ssl_key_path, &key_description(config))?,
+        })
+    }
+
+    /// No file is configured: the client trusts the system trust store and sends no client
+    /// certificate.
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Builds the TLS settings shared by all connections of a client, and returns them with the
+/// contents of the files they were built from. Reads the certificate and key files, so that a
+/// wrong path or file fails when the connection is created.
+pub(crate) fn client_config(config: &Config) -> Result<(Arc<ClientConfig>, TlsFiles)> {
+    let files = TlsFiles::read(config)?;
+    Ok((build(config, &files)?, files))
+}
+
+/// Reads the configured files again. Returns `None` when their contents equal `previous`, and
+/// new TLS settings when they changed.
+pub(crate) fn reload_if_changed(
+    config: &Config,
+    previous: &TlsFiles,
+) -> Result<Option<(Arc<ClientConfig>, TlsFiles)>> {
+    reload_if_stable(config, previous, || TlsFiles::read(config))
+}
+
+fn reload_if_stable(
+    config: &Config,
+    previous: &TlsFiles,
+    mut read: impl FnMut() -> Result<TlsFiles>,
+) -> Result<Option<(Arc<ClientConfig>, TlsFiles)>> {
+    let files = read()?;
+    if files == *previous {
+        return Ok(None);
+    }
+    if read()? != files {
+        log::debug!("The TLS files changed while they were read. Reloading at the next check.");
+        return Ok(None);
+    }
+    Ok(Some((build(config, &files)?, files)))
+}
+
+fn build(config: &Config, files: &TlsFiles) -> Result<Arc<ClientConfig>> {
     // `ClientConfig::builder()` panics when both the `ring` and `aws-lc-rs` providers are
     // compiled in and no process-wide default is installed.
     let provider = Arc::new(ring::default_provider());
@@ -47,7 +106,7 @@ pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
         (true, false) => &[&version::TLS12][..],
         _ => &[&version::TLS13][..],
     };
-    let roots = Arc::new(root_certificates(config)?);
+    let roots = Arc::new(root_certificates(config, files)?);
     let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
         .build()
         .map_err(|e| illegal_argument(format!("Failed to build the TLS settings: {e}")))?;
@@ -61,16 +120,12 @@ pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
         .map_err(|e| illegal_argument(format!("Failed to build the TLS settings: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    let tls = match (
-        &config.security_ssl_certificate_path,
-        &config.security_ssl_key_path,
-    ) {
-        (Some(certificate_path), Some(key_path)) => {
-            let certificate_file =
-                file_description("client certificate", certificate_path, "certificate");
-            let key_file = file_description("client key", key_path, "key");
-            let chain = read_certificates(certificate_path, &certificate_file)?;
-            let key = read_private_key(key_path, &key_file)?;
+    let tls = match (&files.certificate, &files.key) {
+        (Some(certificate_pem), Some(key_pem)) => {
+            let certificate_file = certificate_description(config);
+            let key_file = key_description(config);
+            let chain = read_certificates(certificate_pem, &certificate_file)?;
+            let key = read_private_key(key_pem, &key_file)?;
             builder
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| match e {
@@ -91,13 +146,13 @@ pub(crate) fn client_config(config: &Config) -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(tls))
 }
 
-fn root_certificates(config: &Config) -> Result<RootCertStore> {
+fn root_certificates(config: &Config, files: &TlsFiles) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
-    match &config.security_ssl_ca_path {
-        Some(path) => {
-            let description = file_description("CA", path, "ca");
+    match &files.ca {
+        Some(pem) => {
+            let description = ca_description(config);
             let (_, ignored) =
-                roots.add_parsable_certificates(read_certificates(path, &description)?);
+                roots.add_parsable_certificates(read_certificates(pem, &description)?);
             if ignored > 0 {
                 log::warn!("Ignored {ignored} invalid certificates of the {description}.");
             }
@@ -129,17 +184,37 @@ fn root_certificates(config: &Config) -> Result<RootCertStore> {
     Ok(roots)
 }
 
-fn file_description(kind: &str, path: &str, option: &str) -> String {
+fn file_description(kind: &str, path: &Option<String>, option: &str) -> String {
+    let path = path.as_deref().unwrap_or_default();
     format!("{kind} file at '{path}', configured by 'security_ssl_{option}_path'")
 }
 
-fn read_file(path: &str, description: &str) -> Result<Vec<u8>> {
-    std::fs::read(path)
+fn ca_description(config: &Config) -> String {
+    file_description("CA", &config.security_ssl_ca_path, "ca")
+}
+
+fn certificate_description(config: &Config) -> String {
+    file_description(
+        "client certificate",
+        &config.security_ssl_certificate_path,
+        "certificate",
+    )
+}
+
+fn key_description(config: &Config) -> String {
+    file_description("client key", &config.security_ssl_key_path, "key")
+}
+
+/// Returns `None` when no path is configured.
+fn read_file(path: &Option<String>, description: &str) -> Result<Option<Vec<u8>>> {
+    path.as_ref()
+        .map(std::fs::read)
+        .transpose()
         .map_err(|e| illegal_argument(format!("Failed to read the {description}: {e}")))
 }
 
-fn read_certificates(path: &str, description: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let certificates = CertificateDer::pem_slice_iter(&read_file(path, description)?)
+fn read_certificates(pem: &[u8], description: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let certificates = CertificateDer::pem_slice_iter(pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| {
             illegal_argument(format!(
@@ -155,11 +230,10 @@ fn read_certificates(path: &str, description: &str) -> Result<Vec<CertificateDer
 }
 
 /// Reads exactly one unencrypted PKCS#8 key, the only key format the Fluss server accepts.
-fn read_private_key(path: &str, description: &str) -> Result<PrivateKeyDer<'static>> {
-    let pem = read_file(path, description)?;
+fn read_private_key(pem: &[u8], description: &str) -> Result<PrivateKeyDer<'static>> {
     // The PEM parser skips sections it does not know, such as `ENCRYPTED PRIVATE KEY`, so the
     // labels are scanned here to name the format that was found.
-    let text = String::from_utf8_lossy(&pem);
+    let text = String::from_utf8_lossy(pem);
     let key_labels: Vec<&str> = text
         .lines()
         .filter_map(|line| {
@@ -170,7 +244,7 @@ fn read_private_key(path: &str, description: &str) -> Result<PrivateKeyDer<'stat
         .filter(|label| label.ends_with(PKCS8_LABEL))
         .collect();
     let key = match key_labels.as_slice() {
-        [PKCS8_LABEL] => PrivatePkcs8KeyDer::from_pem_slice(&pem).ok(),
+        [PKCS8_LABEL] => PrivatePkcs8KeyDer::from_pem_slice(pem).ok(),
         _ => None,
     };
     let Some(key) = key else {
@@ -270,7 +344,7 @@ mod tests {
     }
 
     fn error_of(config: &Config) -> String {
-        match client_config(config) {
+        match client_config(config).map(|(tls, _)| tls) {
             Err(Error::IllegalArgument { message }) => message,
             other => panic!("expected an illegal argument, got {other:?}"),
         }
@@ -280,7 +354,7 @@ mod tests {
     fn builds_from_ca_file_or_system_trust_store() {
         let dir = tempfile::tempdir().unwrap();
         let certificates = TestCertificates::generate(dir.path());
-        let mtls = client_config(&mtls_config(&certificates)).unwrap();
+        let mtls = client_config(&mtls_config(&certificates)).unwrap().0;
         assert!(mtls.client_auth_cert_resolver.has_certs());
         for protocols in ["TLSv1.2", "TLSv1.3", "TLSv1.2,TLSv1.3"] {
             let tls_only = Config {
@@ -293,6 +367,7 @@ mod tests {
             assert!(
                 !client_config(&tls_only)
                     .unwrap()
+                    .0
                     .client_auth_cert_resolver
                     .has_certs()
             );
@@ -441,5 +516,149 @@ mod tests {
                 && error.contains("'security_ssl_certificate_path'"),
             "{error}"
         );
+    }
+
+    /// Copies the mTLS files into `dir`, so that a test can change them, and returns the config
+    /// that points at the copies.
+    fn copied_mtls_config(certificates: &TestCertificates, dir: &Path) -> Config {
+        let copy = |from: std::path::PathBuf, name: &str| {
+            let to = dir.join(name);
+            std::fs::copy(from, &to).unwrap();
+            path(to)
+        };
+        Config {
+            security_ssl_ca_path: copy(certificates.ca(), "reloaded-ca.pem"),
+            security_ssl_certificate_path: copy(certificates.client_certificate(), "reloaded.crt"),
+            security_ssl_key_path: copy(certificates.client_key(), "reloaded.key"),
+            ..mtls_config(certificates)
+        }
+    }
+
+    #[test]
+    fn reloads_changed_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let certificates = TestCertificates::generate(dir.path());
+        let config = copied_mtls_config(&certificates, dir.path());
+        let configured = |option: &Option<String>| option.clone().unwrap();
+        let (_, files) = client_config(&config).unwrap();
+        assert!(!files.is_empty());
+        assert!(reload_if_changed(&config, &files).unwrap().is_none());
+
+        std::fs::copy(
+            certificates.other_ca(),
+            configured(&config.security_ssl_ca_path),
+        )
+        .unwrap();
+        let (_, files) = reload_if_changed(&config, &files)
+            .unwrap()
+            .expect("a changed CA file must reload");
+        assert!(reload_if_changed(&config, &files).unwrap().is_none());
+
+        std::fs::copy(
+            certificates.server_certificate(),
+            configured(&config.security_ssl_certificate_path),
+        )
+        .unwrap();
+        std::fs::copy(
+            certificates.server_key(),
+            configured(&config.security_ssl_key_path),
+        )
+        .unwrap();
+        let (tls, files) = reload_if_changed(&config, &files)
+            .unwrap()
+            .expect("a changed client certificate and key must reload");
+        assert!(tls.client_auth_cert_resolver.has_certs());
+        assert!(reload_if_changed(&config, &files).unwrap().is_none());
+    }
+
+    #[test]
+    fn skips_files_that_change_while_they_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let certificates = TestCertificates::generate(dir.path());
+        let config = copied_mtls_config(&certificates, dir.path());
+        let ca = config.security_ssl_ca_path.clone().unwrap();
+        let (_, previous) = client_config(&config).unwrap();
+        // The CA file is replaced between the two reads of one check.
+        std::fs::copy(certificates.other_ca(), &ca).unwrap();
+        let mut reads = 0;
+        let reloaded = reload_if_stable(&config, &previous, || {
+            reads += 1;
+            if reads == 2 {
+                std::fs::copy(certificates.ca(), &ca).unwrap();
+            }
+            TlsFiles::read(&config)
+        })
+        .unwrap();
+        assert!(reloaded.is_none());
+        assert_eq!(reads, 2);
+
+        // The files are stable now, and the next check reloads them.
+        std::fs::copy(certificates.other_ca(), &ca).unwrap();
+        assert!(reload_if_changed(&config, &previous).unwrap().is_some());
+
+        // The first read returns the new certificate with the old key, which do not match.
+        let certificate = config.security_ssl_certificate_path.clone().unwrap();
+        let key = config.security_ssl_key_path.clone().unwrap();
+        std::fs::copy(certificates.server_certificate(), &certificate).unwrap();
+        let mut reads = 0;
+        let reloaded = reload_if_stable(&config, &previous, || {
+            reads += 1;
+            if reads == 2 {
+                std::fs::copy(certificates.server_key(), &key).unwrap();
+            }
+            TlsFiles::read(&config)
+        })
+        .unwrap();
+        assert!(reloaded.is_none());
+        assert!(reload_if_changed(&config, &previous).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_reload_returns_the_error_until_the_files_are_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let certificates = TestCertificates::generate(dir.path());
+        let config = copied_mtls_config(&certificates, dir.path());
+        let ca = config.security_ssl_ca_path.clone().unwrap();
+        let key = config.security_ssl_key_path.clone().unwrap();
+        let previous = TlsFiles::default();
+        for (break_files, expected) in [
+            (
+                Box::new(|| std::fs::remove_file(&ca).unwrap()) as Box<dyn Fn()>,
+                "Failed to read the CA file at",
+            ),
+            (
+                Box::new(|| std::fs::write(&ca, "").unwrap()),
+                "configured by 'security_ssl_ca_path', holds no certificate.",
+            ),
+            (
+                Box::new(|| {
+                    std::fs::copy(certificates.server_key(), &key)
+                        .map(drop)
+                        .unwrap()
+                }),
+                "does not belong to the first certificate",
+            ),
+        ] {
+            break_files();
+            match reload_if_changed(&config, &previous) {
+                Err(Error::IllegalArgument { message }) => {
+                    assert!(message.contains(expected), "{message}")
+                }
+                Err(other) => panic!("expected an illegal argument, got {other:?}"),
+                Ok(_) => panic!("expected an illegal argument, got new TLS settings"),
+            }
+            std::fs::copy(certificates.ca(), &ca).unwrap();
+            std::fs::copy(certificates.client_key(), &key).unwrap();
+            assert!(reload_if_changed(&config, &previous).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn no_configured_file_is_empty() {
+        let config = Config {
+            security_ssl_enabled: true,
+            ..Config::default()
+        };
+        assert!(TlsFiles::read(&config).unwrap().is_empty());
     }
 }
