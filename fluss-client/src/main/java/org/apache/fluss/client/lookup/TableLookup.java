@@ -159,15 +159,16 @@ public class TableLookup implements Lookup {
                 throw new IllegalArgumentException(
                         "insertIfNotExists cannot be enabled for prefix key lookup, as currently we only support insertIfNotExists for primary key lookup.");
             }
+            // The method name promises a lookup by the given columns. When the columns are the
+            // full primary key in any order, the request is a primary key lookup.
             if (lookupKeysArePrimaryKeys()) {
-                throw new IllegalArgumentException(
-                        "Can not perform prefix lookup on table '"
-                                + tableInfo.getTablePath()
-                                + "', because the lookup columns "
-                                + lookupColumnNames
-                                + " equals the physical primary keys "
-                                + tableInfo.getPrimaryKeys()
-                                + ". Please use primary key lookup (Lookuper without lookupBy) instead.");
+                return new PrimaryKeyLookuper(
+                        tableInfo,
+                        schemaGetter,
+                        metadataUpdater,
+                        lookupClient,
+                        false,
+                        historicalPartitionFallbackEnabled);
             }
             Schema.Index index =
                     findMatchingSecondaryIndex(tableInfo.getSchema(), lookupColumnNames);
