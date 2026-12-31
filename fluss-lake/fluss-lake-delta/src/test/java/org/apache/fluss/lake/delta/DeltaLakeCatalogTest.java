@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -425,6 +426,27 @@ class DeltaLakeCatalogTest {
         assertThat(new File(DeltaConfig.tablePath(configuration, tablePath))).doesNotExist();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"100k", "-100"})
+    void testCreateTableRejectsInvalidWriteBatchSize(String value) {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "invalid_write_batch_size");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .customProperty(DeltaConfig.WRITE_BATCH_SIZE, value)
+                        .build();
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath, descriptor, new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(DeltaConfig.WRITE_BATCH_SIZE);
+        assertThat(new File(DeltaConfig.tablePath(configuration, tablePath))).doesNotExist();
+    }
+
     @Test
     void testConcurrentCreateTable() throws Exception {
         // The checksummed local file system can read a log file before its .crc file is written
@@ -622,6 +644,7 @@ class DeltaLakeCatalogTest {
                         TableChange.dropColumn("a"),
                         TableChange.set(ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key(), "other"),
                         TableChange.reset(ConfigOptions.TABLE_DATALAKE_DATABASE_NAME.key()),
+                        TableChange.set(DeltaConfig.WRITE_BATCH_SIZE, "100k"),
                         TableChange.set(
                                 ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "TRUE"))) {
             assertThatThrownBy(

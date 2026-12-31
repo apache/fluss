@@ -124,6 +124,14 @@ public class DeltaLakeCatalog implements LakeCatalog {
                 .get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION)) {
             throw new InvalidTableException(AUTO_COMPACTION_UNSUPPORTED);
         }
+        try {
+            DeltaConfig.writeBatchSize(options, tableDescriptor.getCustomProperties());
+        } catch (IllegalArgumentException e) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Invalid value for %s: %s",
+                            DeltaConfig.WRITE_BATCH_SIZE, e.getMessage()));
+        }
         RowType rowType = tableDescriptor.getSchema().getRowType();
         List<String> partitionKeys = tableDescriptor.getPartitionKeys();
         // Data files don't contain the partition columns, and Kernel can't write a Parquet file
@@ -197,6 +205,21 @@ public class DeltaLakeCatalog implements LakeCatalog {
             }
             if (enablesAutoCompaction(change)) {
                 throw new InvalidAlterTableException(AUTO_COMPACTION_UNSUPPORTED);
+            }
+            if (change instanceof TableChange.SetOption) {
+                TableChange.SetOption option = (TableChange.SetOption) change;
+                if (option.getKey().equals(DeltaConfig.WRITE_BATCH_SIZE)) {
+                    try {
+                        DeltaConfig.writeBatchSize(
+                                options,
+                                Collections.singletonMap(option.getKey(), option.getValue()));
+                    } catch (IllegalArgumentException e) {
+                        throw new InvalidAlterTableException(
+                                String.format(
+                                        "Invalid value for %s: %s",
+                                        DeltaConfig.WRITE_BATCH_SIZE, e.getMessage()));
+                    }
+                }
             }
         }
 
