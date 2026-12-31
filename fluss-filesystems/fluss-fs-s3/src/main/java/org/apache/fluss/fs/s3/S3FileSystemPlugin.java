@@ -19,6 +19,7 @@ package org.apache.fluss.fs.s3;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigBuilder;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FileSystemPlugin;
@@ -90,7 +91,10 @@ public class S3FileSystemPlugin implements FileSystemPlugin {
         hadoopConfig.setBoolean(
                 S3DelegationTokenProvider.CREDENTIAL_PROVIDER_EXPLICITLY_CONFIGURED,
                 hasCredentialProvider);
-        setCredentialProvider(hadoopConfig);
+        boolean securityTokenEnabled =
+                flussConfig == null
+                        || flussConfig.getBoolean(ConfigOptions.FILESYSTEM_SECURITY_TOKEN_ENABLED);
+        setCredentialProvider(hadoopConfig, securityTokenEnabled);
         mirrorRegionToEndpointRegion(hadoopConfig);
         return hadoopConfig;
     }
@@ -167,7 +171,8 @@ public class S3FileSystemPlugin implements FileSystemPlugin {
         return fsUri;
     }
 
-    private void setCredentialProvider(org.apache.hadoop.conf.Configuration hadoopConfig) {
+    private void setCredentialProvider(
+            org.apache.hadoop.conf.Configuration hadoopConfig, boolean securityTokenEnabled) {
         boolean hasCredentialProvider =
                 hadoopConfig.getBoolean(
                         S3DelegationTokenProvider.CREDENTIAL_PROVIDER_EXPLICITLY_CONFIGURED, false);
@@ -188,6 +193,12 @@ public class S3FileSystemPlugin implements FileSystemPlugin {
                     hasStaticKeys
                             ? "Using provided static credentials."
                             : "Using default AWS credential chain with AssumeRole.");
+            return;
+        }
+
+        if (!securityTokenEnabled) {
+            LOG.info(
+                    "Filesystem security tokens are disabled; using default AWS credential chain for S3 access.");
             return;
         }
 

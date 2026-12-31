@@ -2224,6 +2224,18 @@ public class ConfigOptions {
                     .withDescription(
                             "The number of threads the client uses to download remote files.");
 
+    public static final ConfigOption<Boolean> FILESYSTEM_SECURITY_TOKEN_ENABLED =
+            key("client.filesystem.security.token.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether the client fetches remote filesystem security tokens from "
+                                    + "Fluss servers before reading remote log segments or KV "
+                                    + "snapshots. Set to false when clients authenticate directly "
+                                    + "to remote object storage via ambient or local credentials "
+                                    + "(such as AWS EKS IRSA, EC2 instance profiles, or GCP GKE "
+                                    + "Workload Identity) or explicit 'client.fs.*' credentials.");
+
     public static final ConfigOption<Duration> FILESYSTEM_SECURITY_TOKEN_RENEWAL_RETRY_BACKOFF =
             key("client.filesystem.security.token.renewal.backoff")
                     .durationType()

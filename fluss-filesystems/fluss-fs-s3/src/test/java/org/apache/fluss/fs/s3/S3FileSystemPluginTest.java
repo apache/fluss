@@ -17,6 +17,7 @@
 
 package org.apache.fluss.fs.s3;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.s3.token.DynamicTemporaryAWSCredentialsProvider;
 import org.apache.fluss.fs.s3.token.S3DelegationTokenProvider;
@@ -212,6 +213,26 @@ class S3FileSystemPluginTest {
         assertThat(providers).contains(DynamicTemporaryAWSCredentialsProvider.NAME);
         assertThat(hadoopConfig.get("fs.s3a.region")).isEqualTo("us-east-1");
         assertThat(hadoopConfig.get(Constants.AWS_REGION)).isEqualTo("us-east-1");
+        assertThat(
+                        hadoopConfig.getBoolean(
+                                S3DelegationTokenProvider.CREDENTIAL_PROVIDER_EXPLICITLY_CONFIGURED,
+                                false))
+                .isFalse();
+    }
+
+    @Test
+    void testClientModeWithSecurityTokenDisabledUsesAmbientCredentials() {
+        Configuration flussConfig = new Configuration();
+        flussConfig.set(ConfigOptions.FILESYSTEM_SECURITY_TOKEN_ENABLED, false);
+        flussConfig.setString("s3.region", "eu-west-1");
+
+        org.apache.hadoop.conf.Configuration hadoopConfig =
+                new S3FileSystemPlugin().buildHadoopConfiguration(flussConfig);
+
+        String providers = hadoopConfig.get(PROVIDER_CONFIG, "");
+        assertThat(providers).doesNotContain(DynamicTemporaryAWSCredentialsProvider.NAME);
+        assertThat(hadoopConfig.get("fs.s3a.region")).isEqualTo("eu-west-1");
+        assertThat(hadoopConfig.get(Constants.AWS_REGION)).isEqualTo("eu-west-1");
         assertThat(
                         hadoopConfig.getBoolean(
                                 S3DelegationTokenProvider.CREDENTIAL_PROVIDER_EXPLICITLY_CONFIGURED,
