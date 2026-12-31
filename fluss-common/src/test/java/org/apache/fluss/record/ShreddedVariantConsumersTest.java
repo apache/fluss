@@ -195,8 +195,9 @@ class ShreddedVariantConsumersTest {
                             org.apache.arrow.vector.VectorSchemaRoot output =
                                     UnshadedArrowReadUtils.projectVectorSchemaRoot(
                                             data.getVectorSchemaRoot(),
-                                            reordered,
+                                            ROW_TYPE,
                                             new int[] {2, 1},
+                                            null,
                                             outputAllocator)) {
                         assertArrowRoot(output, reordered, new int[] {2, 1});
                     }

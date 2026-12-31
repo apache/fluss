@@ -46,6 +46,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -179,11 +180,26 @@ class VariantFieldProjectionPushdownTest {
         }
     }
 
-    @Test
-    void testAddedVariantAndRemoteReads() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAddedVariantAndRemoteReads(boolean insertAfterId) throws Exception {
         TestingSchemaGetter getter = new TestingSchemaGetter(1, TYPE);
+        List<Schema.Column> original = getter.getSchema(1).getColumns();
         Schema latest =
-                Schema.newBuilder().fromRowType(TYPE).column("added", DataTypes.VARIANT()).build();
+                insertAfterId
+                        ? Schema.newBuilder()
+                                .fromColumns(
+                                        Arrays.asList(
+                                                original.get(0),
+                                                new Schema.Column(
+                                                        "added", DataTypes.VARIANT(), null, 10),
+                                                original.get(1),
+                                                original.get(2)))
+                                .build()
+                        : Schema.newBuilder()
+                                .fromRowType(TYPE)
+                                .column("added", DataTypes.VARIANT())
+                                .build();
         getter.updateLatestSchemaInfo(new SchemaInfo(latest, 2));
         TableInfo table =
                 TableInfo.of(
@@ -198,7 +214,8 @@ class VariantFieldProjectionPushdownTest {
                         "file:///unused",
                         0,
                         0);
-        Projection requested = Projection.of(new int[] {3, 1, 2});
+        Projection requested =
+                Projection.of(insertAfterId ? new int[] {1, 2, 3} : new int[] {3, 1, 2});
         try (RootAllocator allocator = new RootAllocator();
                 ArrowWriterPool pool = new ArrowWriterPool(allocator);
                 FileLogRecords file =
@@ -208,12 +225,13 @@ class VariantFieldProjectionPushdownTest {
             file.flush();
             FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
             Map<Integer, List<String>> hints = new HashMap<>();
-            hints.put(1, Collections.singletonList("x"));
-            hints.put(3, Collections.singletonList("x"));
+            hints.put(requested.getProjection()[0], Collections.singletonList("other"));
+            hints.put(requested.getProjection()[1], Collections.singletonList("x"));
             projection.setCurrentProjection(
                     1,
                     getter,
                     ArrowCompressionInfo.NO_COMPRESSION,
+                    insertAfterId ? getter.getLatestSchemaInfo() : null,
                     requested.getProjectionInOrder(),
                     hints);
             for (boolean remote : new boolean[] {false, true}) {

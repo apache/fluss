@@ -501,7 +501,8 @@ class FlussAdminITCase extends ClientToServerITCaseBase {
                                                         TableChange.dropColumn("id")),
                                                 false)
                                         .get())
-                .hasMessageContaining("Not support drop column now.");
+                .hasMessageContaining(
+                        "Primary-key and lake tables support only top-level ADD COLUMN LAST");
         assertThatThrownBy(
                         () ->
                                 admin.alterTable(
@@ -510,7 +511,8 @@ class FlussAdminITCase extends ClientToServerITCaseBase {
                                                         TableChange.renameColumn("id", "id2")),
                                                 false)
                                         .get())
-                .hasMessageContaining("Not support rename column now.");
+                .hasMessageContaining(
+                        "Primary-key and lake tables support only top-level ADD COLUMN LAST");
         assertThatThrownBy(
                         () ->
                                 admin.alterTable(
@@ -523,7 +525,8 @@ class FlussAdminITCase extends ClientToServerITCaseBase {
                                                                 null)),
                                                 false)
                                         .get())
-                .hasMessageContaining("Not support modify column now.");
+                .hasMessageContaining(
+                        "Primary-key and lake tables support only top-level ADD COLUMN LAST");
 
         assertThatThrownBy(
                         () ->
@@ -567,7 +570,8 @@ class FlussAdminITCase extends ClientToServerITCaseBase {
                                                                         "name"))),
                                                 false)
                                         .get())
-                .hasMessageContaining("Unsupported ColumnPositionType: AFTER(name)");
+                .hasMessageContaining(
+                        "Primary-key and lake tables support only top-level ADD COLUMN LAST");
 
         admin.alterTable(
                         tablePath,

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.utils;
 
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -90,6 +91,7 @@ import org.apache.fluss.server.authorizer.AclDeleteResult;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
+import org.apache.fluss.server.log.FetchReaderContext;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
@@ -123,6 +125,30 @@ import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link ServerRpcMessageUtils}. */
 class ServerRpcMessageUtilsTest {
+
+    @Test
+    void testRejectIncompleteOrInvalidSchemaChangeOrder() {
+        AlterTableRequest request = new AlterTableRequest();
+        request.addSchemaChangeOrder(5);
+        request.addDropColumn().setColumnName("x");
+        request.addRenameColumn().setOldColumnName("x").setNewColumnName("y");
+        assertThatThrownBy(() -> ServerRpcMessageUtils.toAlterTableSchemaChanges(request))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("Incomplete schema change order");
+        request.addSchemaChangeOrder(5);
+        assertThatThrownBy(() -> ServerRpcMessageUtils.toAlterTableSchemaChanges(request))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("Invalid schema change order");
+    }
+
+    @Test
+    void testLegacyRequestCannotAddNestedField() {
+        AlterTableRequest request = new AlterTableRequest();
+        request.addAddColumn().setColumnName("user.age").setColumnPositionType(0);
+        assertThatThrownBy(() -> ServerRpcMessageUtils.toAlterTableSchemaChanges(request))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("only top-level ADD COLUMN LAST");
+    }
 
     @Test
     void testPartitionTombstonesRemainInternalMetadata() {
@@ -572,6 +598,46 @@ class ServerRpcMessageUtilsTest {
         assertThat(decoded.getVariantFields()).containsEntry(3, Arrays.asList("x", "y", "z"));
         request.getTablesReqAt(0).clearVariantFieldProjections();
         assertThat(decoded.getVariantFields()).containsEntry(3, Arrays.asList("x", "y", "z"));
+    }
+
+    @Test
+    void testFieldIdSelectionIsIndependentOfPhysicalPushdown() {
+        for (boolean pushdown : new boolean[] {false, true}) {
+            FetchLogRequest request = new FetchLogRequest();
+            PbFetchLogReqForTable table =
+                    request.addTablesReq()
+                            .copyFrom(fetchTableRequest(10, 0))
+                            .setReaderSchemaId(2)
+                            .setProjectionPushdownEnabled(pushdown);
+            for (int[] ids : new int[][] {null, {}, {4, 2, 4}}) {
+                if (ids != null) {
+                    table.setProjection().setProjectedFieldIds(ids);
+                }
+                FetchReqInfo decoded =
+                        ServerRpcMessageUtils.getFetchLogData(request).get(new TableBucket(10, 0));
+                assertThat(decoded.getReader()).isEqualTo(new FetchReaderContext(2, ids, pushdown));
+                assertThat(decoded.getProjectFields()).isNull();
+                assertThat(decoded.isProjectionPushdownEnabled()).isEqualTo(pushdown);
+            }
+        }
+    }
+
+    @Test
+    void testRejectAmbiguousFieldIdSelections() {
+        FetchLogRequest request = new FetchLogRequest();
+        PbFetchLogReqForTable table = request.addTablesReq().copyFrom(fetchTableRequest(10, 0));
+        table.setProjection();
+        assertThatThrownBy(() -> ServerRpcMessageUtils.getFetchLogData(request))
+                .isInstanceOf(InvalidColumnProjectionException.class)
+                .hasMessageContaining("requires reader_schema_id");
+        table.setReaderSchemaId(2).setProjectedFields(new int[] {1});
+        assertThatThrownBy(() -> ServerRpcMessageUtils.getFetchLogData(request))
+                .isInstanceOf(InvalidColumnProjectionException.class)
+                .hasMessageContaining("positional projected_fields");
+        table.clearProjectedFields().setReaderSchemaId(-1);
+        assertThatThrownBy(() -> ServerRpcMessageUtils.getFetchLogData(request))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("Invalid reader_schema_id");
     }
 
     @Test

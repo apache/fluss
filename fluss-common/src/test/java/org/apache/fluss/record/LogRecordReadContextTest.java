@@ -19,6 +19,7 @@ package org.apache.fluss.record;
 
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.compression.ArrowCompressionType;
+import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.memory.ManagedPagedOutputView;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
@@ -81,6 +82,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.record.ChangeType.APPEND_ONLY;
@@ -89,6 +91,7 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.types.DataTypeChecks.getPrecision;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link LogRecordReadContext}. */
 class LogRecordReadContextTest {
@@ -369,6 +372,39 @@ class LogRecordReadContextTest {
             ArrowReadPlan serverPlan = serverProjected.getArrowReadPlan(DEFAULT_SCHEMA_ID);
             assertThat(serverPlan.getLoadedRowType().getFieldNames()).containsExactly("b");
             assertThat(serverPlan.createOutputRow()).isNull();
+        }
+    }
+
+    @Test
+    void testFixedReaderReusesSuccessfulResolutionButNotMutableRows() {
+        Schema reader = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        AtomicInteger lookups = new AtomicInteger();
+        TestingSchemaGetter schemas =
+                new TestingSchemaGetter(1, reader) {
+                    @Override
+                    public Schema getSchema(int schemaId) {
+                        lookups.incrementAndGet();
+                        return super.getSchema(schemaId);
+                    }
+                };
+        try (LogRecordReadContext context =
+                LogRecordReadContext.createIndexedReadContext(reader.getRowType(), 1, schemas)) {
+            assertThatThrownBy(() -> context.resolveBatchSchema(2))
+                    .isInstanceOf(SchemaNotExistException.class);
+            Schema appended =
+                    Schema.newBuilder()
+                            .fromColumns(reader.getColumns())
+                            .column("extra", DataTypes.INT())
+                            .build();
+            schemas.updateLatestSchemaInfo(new SchemaInfo(appended, 2));
+            context.resolveBatchSchema(2);
+            ProjectedRow first = context.getOutputProjectedRow(2).replaceRow(GenericRow.of(1, 2));
+            context.resolveBatchSchema(2);
+            ProjectedRow second = context.getOutputProjectedRow(2).replaceRow(GenericRow.of(3, 4));
+            assertThat(lookups.get()).isEqualTo(2);
+            assertThat(first.getFieldCount()).isOne();
+            assertThat(first.getInt(0)).isOne();
+            assertThat(second.getInt(0)).isEqualTo(3);
         }
     }
 

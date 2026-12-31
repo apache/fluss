@@ -24,10 +24,10 @@ import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.server.entity.FetchReqInfo;
 
 import javax.annotation.Nullable;
 
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -69,6 +69,7 @@ public final class FetchParams {
     @Nullable private final Map<Long, FilterInfo> tableFilterInfoMap;
     // the lazily initialized projection util to read and project file logs
     @Nullable private FileLogProjection fileLogProjection;
+    @Nullable private FetchReaderContext reader;
     private final int minFetchBytes;
     private final long maxWaitMs;
     private final FetchLogReadPreference readPreference;
@@ -98,28 +99,40 @@ public final class FetchParams {
         this.readPreference = readPreference;
     }
 
+    /** Binds the reader before either a local read or a remote redirect can advance offsets. */
     public void setCurrentFetch(
-            long tableId,
-            long fetchOffset,
+            FetchReqInfo request,
             int maxFetchBytes,
             SchemaGetter schemaGetter,
             ArrowCompressionInfo compressionInfo,
-            @Nullable int[] projectedFields,
-            ProjectionPushdownCache projectionCache,
-            Map<Integer, List<String>> variantFields) {
-        this.fetchOffset = fetchOffset;
+            ProjectionPushdownCache projectionCache) {
+        long tableId = request.getTableId();
+        this.fetchOffset = request.getFetchOffset();
         this.maxFetchBytes = maxFetchBytes;
-        if (projectedFields != null) {
-            projectionEnabled = true;
+        reader = request.getReader();
+        if (reader != null) {
+            reader.bind(schemaGetter, getFilterInfo(tableId));
+        }
+        projectionEnabled = request.isProjectionPushdownEnabled();
+        if (projectionEnabled) {
             if (fileLogProjection == null) {
                 fileLogProjection = new FileLogProjection(projectionCache);
             }
 
             fileLogProjection.setCurrentProjection(
-                    tableId, schemaGetter, compressionInfo, projectedFields, variantFields);
-        } else {
-            projectionEnabled = false;
+                    tableId,
+                    schemaGetter,
+                    compressionInfo,
+                    reader == null ? null : reader.readerSchema(),
+                    reader == null ? request.getProjectFields() : reader.readerPositions(),
+                    request.getVariantFields());
         }
+    }
+
+    /** Returns the current reader for validating batches before statistics pruning. */
+    @Nullable
+    public FetchReaderContext reader() {
+        return reader;
     }
 
     /**

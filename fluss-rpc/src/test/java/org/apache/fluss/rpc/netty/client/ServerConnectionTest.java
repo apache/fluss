@@ -72,6 +72,7 @@ import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.netty.client.ServerConnection.ConnectionState;
 import org.apache.fluss.rpc.netty.server.NettyServer;
 import org.apache.fluss.rpc.netty.server.RequestsMetrics;
+import org.apache.fluss.rpc.protocol.AlterTableRequestCompat;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.security.auth.AuthenticationFactory;
@@ -588,7 +589,7 @@ public class ServerConnectionTest {
     }
 
     @Test
-    void testRejectBucketCountChangeForOldServer() throws Exception {
+    void testAlterTableVersionCompatibility() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
                         bootstrap,
@@ -602,6 +603,18 @@ public class ServerConnectionTest {
         try {
             connection.validateVersionCompatibility(
                     ApiKeys.ALTER_TABLE, (short) 0, new AlterTableRequest());
+
+            AlterTableRequest append = new AlterTableRequest();
+            append.addSchemaChangeOrder(AlterTableRequestCompat.ADD);
+            append.addAddColumn().setColumnName("x").setColumnPositionType(0);
+            connection.validateVersionCompatibility(ApiKeys.ALTER_TABLE, (short) 0, append);
+            append.getAddColumnAt(0).setAfterColumn("id");
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.ALTER_TABLE, (short) 0, append))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(ApiKeys.ALTER_TABLE, (short) 1, append);
 
             AlterTableRequest bucketCountRequest = new AlterTableRequest();
             bucketCountRequest.setModifyBucketCount().setNewBucketCount(8);

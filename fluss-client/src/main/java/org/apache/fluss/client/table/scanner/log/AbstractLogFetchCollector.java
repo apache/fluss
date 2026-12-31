@@ -23,6 +23,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.ApiError;
@@ -132,7 +133,7 @@ abstract class AbstractLogFetchCollector<T, R> {
                     }
                 }
             }
-        } catch (FetchException e) {
+        } catch (FetchException | SchemaChangeException e) {
             if (fetched.isEmpty()) {
                 throw e;
             }
@@ -236,6 +237,8 @@ abstract class AbstractLogFetchCollector<T, R> {
                             fetchOffset, error.exception(errorMessage)));
         } else if (error == Errors.AUTHORIZATION_EXCEPTION) {
             throw new AuthorizationException(errorMessage);
+        } else if (error == Errors.SCHEMA_CHANGE_EXCEPTION) {
+            throw error.exception(errorMessage);
         } else if (error == Errors.UNKNOWN_SERVER_ERROR) {
             log.warn(
                     "Unknown server error while fetching offset {} for bucket {}: {}",

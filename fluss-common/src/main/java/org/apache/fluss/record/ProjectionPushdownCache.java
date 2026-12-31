@@ -26,11 +26,10 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.Objects;
 
 /**
- * A cache for projection pushdown information. The cache key is composed of table id, schema id,
- * and selected column ids. The cache is designed to be shared across different tables and schemas.
+ * Caches the physical projection for each table, batch schema, reader schema and selection. The
+ * same positions can refer to different fields in different reader schemas.
  */
 @ThreadSafe
 public class ProjectionPushdownCache {
@@ -49,27 +48,25 @@ public class ProjectionPushdownCache {
     }
 
     @Nullable
-    public ProjectionInfo getProjectionInfo(
-            long tableId, short schemaId, int[] selectedFieldPositions) {
-        ProjectionKey key = new ProjectionKey(tableId, schemaId, selectedFieldPositions);
+    ProjectionInfo getProjectionInfo(ProjectionKey key) {
         return projectionCache.getIfPresent(key);
     }
 
-    public void setProjectionInfo(
-            long tableId, short schemaId, int[] selectedColumnIds, ProjectionInfo projectionInfo) {
-        ProjectionKey key = new ProjectionKey(tableId, schemaId, selectedColumnIds);
+    void setProjectionInfo(ProjectionKey key, ProjectionInfo projectionInfo) {
         projectionCache.put(key, projectionInfo);
     }
 
     static final class ProjectionKey {
         private final long tableId;
         private final short schemaId;
-        private final int[] selectedColumnIds;
+        private final int readerSchemaId;
+        private final int[] readerPositions;
 
-        ProjectionKey(long tableId, short schemaId, int[] selectedColumnIds) {
+        ProjectionKey(long tableId, short schemaId, int readerSchemaId, int[] readerPositions) {
             this.tableId = tableId;
             this.schemaId = schemaId;
-            this.selectedColumnIds = selectedColumnIds;
+            this.readerSchemaId = readerSchemaId;
+            this.readerPositions = readerPositions;
         }
 
         @Override
@@ -80,12 +77,15 @@ public class ProjectionPushdownCache {
             ProjectionKey that = (ProjectionKey) o;
             return tableId == that.tableId
                     && schemaId == that.schemaId
-                    && Arrays.equals(selectedColumnIds, that.selectedColumnIds);
+                    && readerSchemaId == that.readerSchemaId
+                    && Arrays.equals(readerPositions, that.readerPositions);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(tableId, schemaId, Arrays.hashCode(selectedColumnIds));
+            int result = 31 * Long.hashCode(tableId) + schemaId;
+            result = 31 * result + readerSchemaId;
+            return 31 * result + Arrays.hashCode(readerPositions);
         }
     }
 }

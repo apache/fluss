@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
+import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyKvSnapshotOffsetData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.PutIndexDataForBucket;
@@ -461,21 +462,19 @@ final class ReplicaTest extends ReplicaTestBase {
                         .build();
         ProjectionPushdownCache projectionCache = new ProjectionPushdownCache();
         fetchParams.setCurrentFetch(
-                DATA1_TABLE_ID,
-                0,
+                new FetchReqInfo(DATA1_TABLE_ID, 0, Integer.MAX_VALUE),
                 Integer.MAX_VALUE,
                 schemaGetter,
                 DEFAULT_COMPRESSION,
-                null,
-                projectionCache,
-                Collections.emptyMap());
+                projectionCache);
         LogReadInfo logReadInfo = logReplica.fetchRecords(fetchParams);
         assertLogRecordsEquals(
                 DATA1_ROW_TYPE, logReadInfo.getFetchedData().getRecords(), DATA1, schemaGetter);
 
-        // schema evolution.
+        // Append c without changing the nullability of a as DATA2_SCHEMA does for its primary key.
         serverMetadataCache.updateLatestSchema(
-                DATA1_TABLE_ID, new SchemaInfo(DATA2_SCHEMA, (short) 2));
+                DATA1_TABLE_ID,
+                new SchemaInfo(Schema.newBuilder().fromRowType(DATA2_ROW_TYPE).build(), 2));
         mr =
                 createRecordsWithoutBaseLogOffset(
                         DATA2_ROW_TYPE,
@@ -488,21 +487,21 @@ final class ReplicaTest extends ReplicaTestBase {
         appendInfo = logReplica.appendRecordsToLeader(mr, 0);
         assertThat(appendInfo.shallowCount()).isEqualTo(1);
         fetchParams.setCurrentFetch(
-                DATA1_TABLE_ID,
-                appendInfo.firstOffset(),
+                new FetchReqInfo(DATA1_TABLE_ID, appendInfo.firstOffset(), Integer.MAX_VALUE),
                 Integer.MAX_VALUE,
                 schemaGetter,
                 DEFAULT_COMPRESSION,
-                null,
-                projectionCache,
-                Collections.emptyMap());
+                projectionCache);
         logReadInfo = logReplica.fetchRecords(fetchParams);
         assertLogRecordsEquals(
                 2, DATA2_ROW_TYPE, logReadInfo.getFetchedData().getRecords(), DATA2, schemaGetter);
 
         // read with old schema id.
         assertLogRecordsEquals(
-                DATA1_ROW_TYPE, logReadInfo.getFetchedData().getRecords(), DATA2, schemaGetter);
+                DATA1_TABLE_INFO.getRowType(),
+                logReadInfo.getFetchedData().getRecords(),
+                DATA2,
+                schemaGetter);
     }
 
     @Test
@@ -1922,14 +1921,11 @@ final class ReplicaTest extends ReplicaTestBase {
             throws IOException {
         FetchParams fetchParams = new FetchParamsBuilder(follower, Integer.MAX_VALUE).build();
         fetchParams.setCurrentFetch(
-                replica.getTableBucket().getTableId(),
-                offset,
+                new FetchReqInfo(replica.getTableBucket().getTableId(), offset, Integer.MAX_VALUE),
                 Integer.MAX_VALUE,
                 replica.getSchemaGetter(),
                 DEFAULT_COMPRESSION,
-                null,
-                new ProjectionPushdownCache(),
-                Collections.emptyMap());
+                new ProjectionPushdownCache());
         LogReadInfo logReadInfo = replica.fetchRecords(fetchParams);
         return logReadInfo.getFetchedData().getRecords();
     }

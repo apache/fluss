@@ -90,7 +90,10 @@ public class DelayedFetchLog extends DelayedOperation {
                 fetchBucketStatusMap.entrySet()) {
             FetchBucketStatus fetchBucketStatus = fetchBucketStatusEntry.getValue();
             TableBucket tb = fetchBucketStatusEntry.getKey();
-            if (fetchBucketStatus.previousFetchLogResultForBucket.fetchFromRemote()) {
+            // Revalidate bound readers even for a remote redirect. A local bucket in the same
+            // request may have held the response while the table schema changed.
+            if (fetchBucketStatus.previousFetchLogResultForBucket.fetchFromRemote()
+                    && fetchBucketStatus.fetchReqInfo.getReader() == null) {
                 result.put(tb, fetchBucketStatus.previousFetchLogResultForBucket);
             } else {
                 reFetchBuckets.put(tb, fetchBucketStatus.fetchReqInfo);

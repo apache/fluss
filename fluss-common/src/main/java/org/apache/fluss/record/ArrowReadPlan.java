@@ -23,6 +23,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionFactory;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.row.ProjectedRow;
+import org.apache.fluss.row.SchemaMapping;
 import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
@@ -42,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * Reads Arrow record batches of one source schema. The loaded vectors, the buffers selected before
@@ -69,43 +71,50 @@ public final class ArrowReadPlan implements AutoCloseable {
     @Nullable private int[] bufferIndexes;
     private int nodeCount;
     private int bufferCount;
-    // null when loaded rows can be returned as-is
-    @Nullable private final int[] outputMapping;
+    private final Supplier<ProjectedRow> outputRow;
 
     /**
      * Creates a plan reading batches of {@code sourceType} into {@code allocator}.
      *
      * @param sourceType the row type of the serialized batch
-     * @param outputToSource maps each output field to its source field (-1 if absent), or null if
-     *     the output fields are the source fields
+     * @param readerType fixed output schema, or null when reading the source schema directly
      * @param selectedFields the output fields read by the caller; unselected ones are never loaded
      */
     ArrowReadPlan(
             RowType sourceType,
-            @Nullable int[] outputToSource,
+            @Nullable RowType readerType,
             int[] selectedFields,
             BufferAllocator allocator) {
         int sourceFieldCount = sourceType.getFieldCount();
-        int[] mapping = outputToSource;
-        if (mapping == null) {
-            mapping = new int[sourceFieldCount];
-            Arrays.setAll(mapping, i -> i);
-        }
-        BitSet sourceFields = new BitSet(sourceFieldCount);
-        for (int selectedField : selectedFields) {
-            if (mapping[selectedField] >= 0) {
-                sourceFields.set(mapping[selectedField]);
+        if (readerType == null) {
+            BitSet sourceFields = new BitSet(sourceFieldCount);
+            for (int selectedField : selectedFields) {
+                sourceFields.set(selectedField);
             }
+            this.selectedSourceFields = sourceFields.stream().toArray();
+        } else {
+            this.selectedSourceFields =
+                    SchemaMapping.physicalProjection(sourceType, readerType, selectedFields);
         }
-        this.selectedSourceFields = sourceFields.stream().toArray();
         boolean pruneBuffers = selectedSourceFields.length < sourceFieldCount;
 
         this.allocator = allocator;
         this.loadedRowType = pruneBuffers ? sourceType.project(selectedSourceFields) : sourceType;
-        this.outputMapping =
-                outputToSource == null && !pruneBuffers
-                        ? null
-                        : toLoadedPositions(mapping, selectedSourceFields, sourceFieldCount);
+        if (readerType != null) {
+            // Source positions change once unselected buffers have been pruned.
+            this.outputRow =
+                    SchemaMapping.create(loadedRowType, readerType, selectedFields)
+                            ::createOutputRow;
+        } else if (pruneBuffers) {
+            int[] positions = new int[sourceFieldCount];
+            Arrays.fill(positions, ProjectedRow.UNEXIST_MAPPING);
+            for (int i = 0; i < selectedSourceFields.length; i++) {
+                positions[selectedSourceFields[i]] = i;
+            }
+            this.outputRow = () -> ProjectedRow.from(positions);
+        } else {
+            this.outputRow = () -> null;
+        }
 
         this.sourceType = sourceType;
         this.logicalSchema = ArrowUtils.toArrowSchema(sourceType);
@@ -205,7 +214,7 @@ public final class ArrowReadPlan implements AutoCloseable {
      */
     @Nullable
     public ProjectedRow createOutputRow() {
-        return outputMapping == null ? null : ProjectedRow.from(outputMapping);
+        return outputRow.get();
     }
 
     /** Releases the buffers of the last loaded batch while keeping the plan reusable. */
@@ -268,21 +277,6 @@ public final class ArrowReadPlan implements AutoCloseable {
             ArrowVariantShredding.validateSchema(sourceType, physicalSchema);
             updateSchema(physicalSchema);
         }
-    }
-
-    private static int[] toLoadedPositions(
-            int[] outputToSource, int[] selectedSourceFields, int sourceFieldCount) {
-        int[] sourceToLoaded = new int[sourceFieldCount];
-        Arrays.fill(sourceToLoaded, -1);
-        for (int i = 0; i < selectedSourceFields.length; i++) {
-            sourceToLoaded[selectedSourceFields[i]] = i;
-        }
-        int[] outputToLoaded = new int[outputToSource.length];
-        for (int i = 0; i < outputToSource.length; i++) {
-            int sourceField = outputToSource[i];
-            outputToLoaded[i] = sourceField < 0 ? -1 : sourceToLoaded[sourceField];
-        }
-        return outputToLoaded;
     }
 
     private static void flattenField(Field field, List<Field> flattenedFields) {

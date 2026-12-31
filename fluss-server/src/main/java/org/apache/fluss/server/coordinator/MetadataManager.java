@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.DatabaseAlreadyExistException;
@@ -629,15 +630,30 @@ public class MetadataManager {
                 target);
     }
 
+    /** Test entry point for table types whose public DDL is still restricted. */
+    @VisibleForTesting
     public void alterTableSchema(
             TablePath tablePath,
             List<TableChange> schemaChanges,
             boolean ignoreIfNotExists,
-            FlussPrincipal flussPrincipal)
-            throws TableNotExistException, TableNotPartitionedException {
-        try {
+            FlussPrincipal flussPrincipal) {
+        alterTableSchema(tablePath, schemaChanges, ignoreIfNotExists, flussPrincipal, false);
+    }
 
+    void alterTableSchema(
+            TablePath tablePath,
+            List<TableChange> schemaChanges,
+            boolean ignoreIfNotExists,
+            FlussPrincipal flussPrincipal,
+            boolean enforcePublicDdl) {
+        try {
             TableInfo table = getTable(tablePath);
+            if (enforcePublicDdl
+                    && (table.hasPrimaryKey() || table.getTableConfig().isDataLakeEnabled())
+                    && !schemaChanges.stream().allMatch(SchemaUpdate::isTopLevelAppend)) {
+                throw new InvalidAlterTableException(
+                        "Primary-key and lake tables support only top-level ADD COLUMN LAST.");
+            }
             TableDescriptor tableDescriptor = table.toTableDescriptor();
 
             // validate the table column changes

@@ -368,14 +368,20 @@ public interface Admin extends AutoCloseable {
     /**
      * Alter a table with the given {@code tableChanges}.
      *
+     * <p>For log tables without lake storage, schema changes are applied in list order to a single
+     * schema version. Use dotted paths such as {@code user.age} for nested ROW fields. The target
+     * of a rename and the anchor of an ADD AFTER are sibling names. Primary-key and lake tables
+     * only support appending top-level columns.
+     *
      * <p>The following exceptions can be anticipated when calling {@code get()} on returned future.
      *
      * <ul>
      *   <li>{@link DatabaseNotExistException} when the database does not exist.
      *   <li>{@link TableNotExistException} when the table does not exist, and ignoreIfNotExists is
      *       false.
-     *   <li>{@link InvalidAlterTableException} if the alter operation is invalid, such as alter set
-     *       a table option which is not supported to modify currently.
+     *   <li>{@link InvalidAlterTableException} if a requested change is invalid.
+     *   <li>{@link UnsupportedVersionException} if the Coordinator cannot represent a requested
+     *       schema change.
      * </ul>
      *
      * @param tablePath The table path of the table.

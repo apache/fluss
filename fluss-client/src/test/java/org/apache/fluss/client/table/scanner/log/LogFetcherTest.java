@@ -28,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -52,6 +53,7 @@ import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.FetchLogRequestCompat;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
@@ -222,6 +224,67 @@ public class LogFetcherTest {
         assertThat(requests.get(2).getTablesReqsList().get(0).getBucketsReqsList())
                 .extracting(PbFetchLogReqForBucket::getBucketId)
                 .containsExactly(2);
+    }
+
+    @Test
+    void testProjectionUsesNegotiatedFetchLogVersion() {
+        Schema schema =
+                Schema.newBuilder()
+                        .fromColumns(
+                                Arrays.asList(
+                                        new Schema.Column("a", DataTypes.INT(), null, 0),
+                                        new Schema.Column("b", DataTypes.INT(), null, 2)))
+                        .build();
+        TableDescriptor table = TableDescriptor.builder().schema(schema).distributedBy(3).build();
+        FetchLogRequest initial = projectedRequest(table, 1, 0, 1);
+        for (short version = 0; version < 3; version++) {
+            FetchLogRequest legacy = FetchLogRequestCompat.forVersion(initial, version);
+            assertThat(legacy).isNotSameAs(initial);
+            PbFetchLogReqForTable positional = legacy.getTablesReqAt(0);
+            assertThat(positional.hasReaderSchemaId()).isFalse();
+            assertThat(positional.hasProjection()).isFalse();
+            assertThat(positional.getProjectedFields()).containsExactly(0, 1);
+            assertThat(FetchLogRequestCompat.forVersion(legacy, version)).isSameAs(legacy);
+        }
+        assertThat(FetchLogRequestCompat.forVersion(initial, (short) 3)).isSameAs(initial);
+        PbFetchLogReqForTable reader = initial.getTablesReqAt(0);
+        assertThat(reader.getReaderSchemaId()).isEqualTo(2);
+        assertThat(reader.getProjectedFields()).isEmpty();
+        assertThat(reader.getProjection().getProjectedFieldIds()).containsExactly(2, 0, 2);
+
+        TableDescriptor lake =
+                TableDescriptor.builder(table)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        FetchLogRequest empty = projectedRequest(lake);
+        assertThatThrownBy(() -> FetchLogRequestCompat.forVersion(empty, (short) 2))
+                .isInstanceOf(UnsupportedVersionException.class);
+        assertThat(
+                        FetchLogRequestCompat.forVersion(empty, (short) 3)
+                                .getTablesReqAt(0)
+                                .hasProjection())
+                .isTrue();
+    }
+
+    private FetchLogRequest projectedRequest(TableDescriptor descriptor, int... fields) {
+        TableInfo table =
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        DATA1_TABLE_ID,
+                        2,
+                        descriptor,
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        0,
+                        0);
+        logFetcher.unregisterTable(DATA1_TABLE_ID);
+        logFetcher.registerTable(
+                new TableScanSpec(table, Projection.of(fields), null, Collections.emptyMap()),
+                new TestingClientSchemaGetter(
+                        DATA1_TABLE_PATH,
+                        table.getSchemaInfo(),
+                        metadataUpdater,
+                        new Configuration()));
+        return logFetcher.prepareFetchLogRequests(Collections.singletonList(tb1)).get(1);
     }
 
     @Test

@@ -19,10 +19,13 @@ package org.apache.fluss.client.admin;
 
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.Scan;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.Schema;
@@ -32,6 +35,9 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.PredicateBuilder;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.metadata.ServerSchemaCache;
 import org.apache.fluss.testutils.TestTableNames;
@@ -41,6 +47,8 @@ import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -55,12 +63,7 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Verifies metadata propagation and read/write behavior across schema versions.
- *
- * <p>TODO: As the new DDL becomes available for each table type, replace the direct call to {@code
- * MetadataManager.alterTableSchema} in {@code alterAndWait} with {@link Admin#alterTable}.
- */
+/** Verifies metadata propagation and read/write behavior across schema versions. */
 class SchemaEvolutionITCase extends ClientToServerITCaseBase {
 
     private static final Schema ORDERS =
@@ -103,14 +106,9 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
         TableChange rename = TableChange.renameColumn("p.b", "amount");
         TableChange widen = TableChange.modifyColumn("p.amount", DataTypes.BIGINT(), null, null);
         SchemaInfo original = admin.getTableSchema(path).get();
-        assertThatThrownBy(
-                        () -> admin.alterTable(path, Collections.singletonList(add), false).get())
-                .hasCauseInstanceOf(InvalidAlterTableException.class)
-                .hasMessageContaining("Only top-level ADD COLUMN LAST");
-
         // The first addition succeeds on the private copy before the duplicate is rejected.
         assertThatThrownBy(() -> alterAndWait(add, add))
-                .isInstanceOf(InvalidAlterTableException.class)
+                .hasCauseInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining("already exists");
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
 
@@ -148,6 +146,200 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
                 amounts.subscribeFromBeginning(0);
                 assertThat(readValues(amounts, 2)).containsExactly(100, 200);
             }
+        }
+    }
+
+    @Test
+    void testReadNestedFieldsAcrossOrderedChanges() throws Exception {
+        createOrders(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "p",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD("a", DataTypes.INT()),
+                                        DataTypes.FIELD("b", DataTypes.INT())))
+                        .build());
+        try (Table table = conn.getTable(path)) {
+            table.newAppend().createWriter().append(row(1, row(10, 100))).get();
+        }
+        alterAndWait(
+                TableChange.addColumn(
+                        "p.x", DataTypes.INT(), null, TableChange.ColumnPosition.after("a")));
+        try (Table table = conn.getTable(path)) {
+            table.newAppend().createWriter().append(row(2, row(20, 9, 200))).get();
+        }
+        alterAndWait(
+                TableChange.modifyColumn("p.b", DataTypes.BIGINT(), null, null),
+                TableChange.renameColumn("p.b", "amount"));
+        Schema updated = alterAndWait(TableChange.dropColumn("p.a"));
+        try (Table current = conn.getTable(path);
+                LogScanner scanner = current.newScan().project("p").createLogScanner()) {
+            current.newAppend().createWriter().append(row(3, row(8, 300L))).get();
+            scanner.subscribeFromBeginning(0);
+            List<ScanRecord> rows = readRecords(scanner, 3);
+            RowType nested = (RowType) updated.getColumn("p").getDataType();
+            assertThat(nested.getFieldNames()).containsExactly("x", "amount");
+            assertThatRow(rows.get(0).getRow().getRow(0, 2))
+                    .withSchema(nested)
+                    .isEqualTo(row(nested, null, 100L));
+            assertThatRow(rows.get(1).getRow().getRow(0, 2))
+                    .withSchema(nested)
+                    .isEqualTo(row(nested, 9, 200L));
+            assertThatRow(rows.get(2).getRow().getRow(0, 2))
+                    .withSchema(nested)
+                    .isEqualTo(row(nested, 8, 300L));
+        }
+    }
+
+    @Test
+    void testMixedBatchesWithProjectionAndFilter() throws Exception {
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(ORDERS)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_STATISTICS_COLUMNS, "*")
+                        .build(),
+                false);
+        try (Table first = conn.getTable(path);
+                LogScanner existing = first.newScan().project("b").createLogScanner()) {
+            first.newAppend().createWriter().append(row(1, 100)).get();
+            Schema schema =
+                    alterAndWait(
+                            TableChange.addColumn(
+                                    "x",
+                                    DataTypes.INT(),
+                                    null,
+                                    TableChange.ColumnPosition.after("id")));
+            try (Table current = conn.getTable(path)) {
+                current.newAppend().createWriter().append(row(2, 9, 200)).get();
+                current.newAppend().createWriter().append(row(3, null, 300)).get();
+                existing.subscribeFromBeginning(0);
+                assertThat(readValues(existing, 3)).containsExactly(100, 200, 300);
+
+                try (LogScanner moved = current.newScan().project("b").createLogScanner()) {
+                    moved.subscribeFromBeginning(0);
+                    assertThat(readValues(moved, 3)).containsExactly(100, 200, 300);
+                }
+                for (boolean project : new boolean[] {false, true}) {
+                    for (boolean filter : new boolean[] {false, true}) {
+                        checkMixedBatches(current, schema, project, filter);
+                    }
+                }
+                try (LogScanner empty = current.newScan().project(new int[0]).createLogScanner()) {
+                    empty.subscribeFromBeginning(0);
+                    List<ScanRecord> rows = readRecords(empty, 3);
+                    assertThat(rows).extracting(ScanRecord::logOffset).containsExactly(0L, 1L, 2L);
+                    assertThat(rows).extracting(ScanRecord::getSchemaId).containsExactly(1, 2, 2);
+                    assertThat(rows)
+                            .allSatisfy(
+                                    record -> {
+                                        assertThat(record.getChangeType())
+                                                .isEqualTo(ChangeType.APPEND_ONLY);
+                                        assertThat(record.getRow().getFieldCount()).isZero();
+                                    });
+                }
+            }
+        }
+    }
+
+    private static void checkMixedBatches(
+            Table current, Schema schema, boolean project, boolean filter) throws Exception {
+        Scan scan = current.newScan();
+        if (project) {
+            scan = scan.project("b", "x", "b");
+        }
+        if (filter) {
+            scan = scan.filter(new PredicateBuilder(schema.getRowType()).isNull(1));
+        }
+        try (LogScanner scanner = scan.createLogScanner()) {
+            scanner.subscribeFromBeginning(0);
+            List<Integer> matching = new ArrayList<>();
+            List<Long> offsets = new ArrayList<>();
+            waitUntil(
+                    () -> {
+                        for (ScanRecord record : scanner.poll(Duration.ofMillis(500))) {
+                            InternalRow row = record.getRow();
+                            assertThat(row.getFieldCount()).isEqualTo(3);
+                            assertThat(row.getInt(0))
+                                    .isEqualTo(
+                                            project ? row.getInt(2) : (int) record.logOffset() + 1);
+                            // Scan.filter prunes whole batches. Apply the residual to
+                            // converted rows.
+                            if (row.isNullAt(1)) {
+                                matching.add(row.getInt(2));
+                                offsets.add(record.logOffset());
+                            }
+                        }
+                        return offsets.contains(2L);
+                    },
+                    Duration.ofSeconds(30),
+                    "Reading the final batch");
+            assertThat(matching).containsExactly(100, 300);
+            assertThat(offsets).containsExactly(0L, 2L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"drop", "rename", "widen", "recreate"})
+    void testIncompatibleReaderAndPredicateOnlyField(String operation) throws Exception {
+        createOrders(ORDERS);
+        try (Table first = conn.getTable(path);
+                LogScanner projected = first.newScan().project("b").createLogScanner();
+                LogScanner filtered =
+                        first.newScan()
+                                .project("id")
+                                .filter(
+                                        new PredicateBuilder(ORDERS.getRowType())
+                                                .greaterThan(1, 500))
+                                .createLogScanner()) {
+            first.newAppend().createWriter().append(row(1, 100)).get();
+            if (operation.equals("rename")) {
+                alterAndWait(TableChange.renameColumn("b", "amount"));
+            } else if (operation.equals("widen")) {
+                alterAndWait(TableChange.modifyColumn("b", DataTypes.BIGINT(), null, null));
+            } else {
+                alterAndWait(TableChange.dropColumn("b"));
+                if (operation.equals("recreate")) {
+                    alterAndWait(
+                            TableChange.addColumn(
+                                    "b", DataTypes.INT(), null, TableChange.ColumnPosition.last()));
+                }
+            }
+            for (LogScanner scanner : Arrays.asList(projected, filtered)) {
+                scanner.subscribeFromBeginning(0);
+                assertThatThrownBy(() -> scanner.poll(Duration.ofSeconds(10)))
+                        .isInstanceOf(SchemaChangeException.class)
+                        .hasMessageContaining("required field 'b'");
+            }
+            if (operation.equals("widen") || operation.equals("recreate")) {
+                try (Table current = conn.getTable(path);
+                        LogScanner scanner =
+                                current.newScan().project(new int[] {1}).createLogScanner()) {
+                    scanner.subscribeFromBeginning(0);
+                    InternalRow historical = readRecords(scanner, 1).get(0).getRow();
+                    if (operation.equals("widen")) {
+                        assertThat(historical.getLong(0)).isEqualTo(100L);
+                    } else {
+                        assertThat(historical.isNullAt(0)).isTrue();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void testEmptyLogProjectionPreservesPrimaryKeyChangeType() throws Exception {
+        createOrders(Schema.newBuilder().fromSchema(ORDERS).primaryKey("id").build());
+        try (Table table = conn.getTable(path);
+                LogScanner scanner = table.newScan().project(new int[0]).createLogScanner()) {
+            table.newUpsert().createWriter().upsert(row(1, 100)).get();
+            scanner.subscribeFromBeginning(0);
+            ScanRecord record = readRecords(scanner, 1).get(0);
+            assertThat(record.getRow().getFieldCount()).isZero();
+            assertThat(record.getChangeType()).isEqualTo(ChangeType.INSERT);
+            assertThat(record.logOffset()).isZero();
         }
     }
 
@@ -208,14 +400,10 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
         SchemaInfo original = admin.getTableSchema(path).get();
         TableChange.ColumnPosition last = TableChange.ColumnPosition.last();
         TableChange addX = TableChange.addColumn("x", DataTypes.INT(), null, last);
-        TableChange addId = TableChange.addColumn("id", DataTypes.INT(), null, last);
         TableChange drop = TableChange.dropColumn("b");
         assertThatThrownBy(() -> admin.alterTable(path, Arrays.asList(addX, drop), false).get())
-                .hasMessageContaining("Not support drop column now.");
-        assertThatThrownBy(
-                        () -> admin.alterTable(path, Arrays.asList(addX, addId, drop), false).get())
                 .hasCauseInstanceOf(InvalidAlterTableException.class)
-                .hasMessageContaining("Column id already exists.");
+                .hasMessageContaining("ADD COLUMN cannot be combined");
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
     }
 
@@ -242,10 +430,15 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
                         .getMetadataCache()
                         .getServerSchemaCache();
 
-        // Bypass only the public DDL restriction. The cluster must propagate the change itself.
-        FLUSS_CLUSTER_EXTENSION
-                .getMetadataManager()
-                .alterTableSchema(path, Arrays.asList(changes), false, FlussPrincipal.ANONYMOUS);
+        if (before.hasPrimaryKey()) {
+            // Public primary-key DDL is enabled in the next phase of FIP-60.
+            FLUSS_CLUSTER_EXTENSION
+                    .getMetadataManager()
+                    .alterTableSchema(
+                            path, Arrays.asList(changes), false, FlussPrincipal.ANONYMOUS);
+        } else {
+            admin.alterTable(path, Arrays.asList(changes), false).get();
+        }
 
         TableInfo after = admin.getTableInfo(path).get();
         assertThat(after.getTableId()).isEqualTo(tableId);
@@ -273,10 +466,18 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
 
     private static List<Integer> readValues(LogScanner scanner, int count) {
         List<Integer> values = new ArrayList<>();
+        for (ScanRecord record : readRecords(scanner, count)) {
+            values.add(record.getRow().getInt(0));
+        }
+        return values;
+    }
+
+    private static List<ScanRecord> readRecords(LogScanner scanner, int count) {
+        List<ScanRecord> values = new ArrayList<>();
         waitUntil(
                 () -> {
                     for (ScanRecord record : scanner.poll(Duration.ofMillis(500))) {
-                        values.add(record.getRow().getInt(0));
+                        values.add(record);
                     }
                     return values.size() >= count;
                 },

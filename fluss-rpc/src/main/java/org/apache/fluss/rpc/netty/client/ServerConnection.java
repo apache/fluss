@@ -45,6 +45,7 @@ import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.metrics.ConnectionMetrics;
 import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
 import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
+import org.apache.fluss.rpc.protocol.AlterTableRequestCompat;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
@@ -555,6 +556,7 @@ final class ServerConnection {
 
         if (apiKey == ApiKeys.ALTER_TABLE && version < ALTER_BUCKET_COUNT_MIN_VERSION) {
             AlterTableRequest alterTableRequest = (AlterTableRequest) rawRequest;
+            AlterTableRequestCompat.validateVersion(alterTableRequest, version);
             if (alterTableRequest.hasModifyBucketCount()) {
                 throw new UnsupportedVersionException(
                         "Modifying the bucket count requires ALTER_TABLE version "

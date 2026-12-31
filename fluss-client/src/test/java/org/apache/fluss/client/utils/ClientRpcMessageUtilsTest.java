@@ -56,6 +56,8 @@ import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.utils.ServerRpcMessageUtils;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
@@ -445,6 +447,38 @@ class ClientRpcMessageUtilsTest {
                 ClientRpcMessageUtils.makePutKvRequest(TABLE_ID, ACKS, TIMEOUT_MS, readyBatches);
 
         assertThat(request.getAggMode()).isEqualTo(MergeMode.OVERWRITE.getProtoValue());
+    }
+
+    @Test
+    void testAlterTablePreservesOrderAndLegacyAddEncoding() {
+        AlterTableRequest request =
+                ClientRpcMessageUtils.makeAlterTableRequest(
+                        DATA1_TABLE_PATH_PK,
+                        Arrays.asList(
+                                TableChange.modifyColumn("p.b", DataTypes.BIGINT(), null, null),
+                                TableChange.renameColumn("p.b", "amount"),
+                                TableChange.modifyColumn("c", DataTypes.DOUBLE(), null, null)),
+                        false);
+        List<TableChange> changes = ServerRpcMessageUtils.toAlterTableSchemaChanges(request);
+        assertThat(((TableChange.ModifyColumn) changes.get(0)).getName()).isEqualTo("p.b");
+        assertThat(((TableChange.RenameColumn) changes.get(1)).getNewColumnName())
+                .isEqualTo("amount");
+        assertThat(((TableChange.ModifyColumn) changes.get(2)).getName()).isEqualTo("c");
+
+        AlterTableRequest add =
+                ClientRpcMessageUtils.makeAlterTableRequest(
+                        DATA1_TABLE_PATH_PK,
+                        Collections.singletonList(
+                                TableChange.addColumn(
+                                        "x",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.after("a"))),
+                        false);
+        assertThat(add.getAddColumnAt(0).getColumnPositionType()).isZero();
+        TableChange.AddColumn decoded =
+                (TableChange.AddColumn) ServerRpcMessageUtils.toAlterTableSchemaChanges(add).get(0);
+        assertThat(((TableChange.After) decoded.getPosition()).columnName()).isEqualTo("a");
     }
 
     @Test

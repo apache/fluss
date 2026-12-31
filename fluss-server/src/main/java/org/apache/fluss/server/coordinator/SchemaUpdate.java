@@ -29,14 +29,11 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeChecks;
-import org.apache.fluss.types.DataTypeRoot;
-import org.apache.fluss.types.DecimalType;
 import org.apache.fluss.types.ReassignFieldId;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.StringUtils;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -44,13 +41,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Applies an ordered list of changes to a private copy of the schema. */
 public final class SchemaUpdate {
-    private static final List<DataTypeRoot> INTEGER_TYPES =
-            Arrays.asList(
-                    DataTypeRoot.TINYINT,
-                    DataTypeRoot.SMALLINT,
-                    DataTypeRoot.INTEGER,
-                    DataTypeRoot.BIGINT);
-
     private final Schema initialSchema;
     private final List<Column> columns;
     private final AtomicInteger highestFieldId;
@@ -225,7 +215,7 @@ public final class SchemaUpdate {
             if (!changesPosition && from.equals(to)) {
                 return;
             }
-            if (changesPosition || !canWiden(from, to)) {
+            if (changesPosition || !DataTypeChecks.canWiden(from, to)) {
                 throw new InvalidAlterTableException(
                         "Unsupported change to '"
                                 + name
@@ -321,22 +311,5 @@ public final class SchemaUpdate {
             }
         }
         throw new InvalidAlterTableException("Column '" + name + "' does not exist.");
-    }
-
-    private static boolean canWiden(DataType from, DataType to) {
-        if (from.isNullable() != to.isNullable()) {
-            return false;
-        }
-        int rank = INTEGER_TYPES.indexOf(from.getTypeRoot());
-        if (rank >= 0) {
-            return INTEGER_TYPES.indexOf(to.getTypeRoot()) > rank;
-        }
-        if (from instanceof DecimalType && to instanceof DecimalType) {
-            DecimalType source = (DecimalType) from;
-            DecimalType target = (DecimalType) to;
-            return source.getScale() == target.getScale()
-                    && source.getPrecision() < target.getPrecision();
-        }
-        return from.getTypeRoot() == DataTypeRoot.FLOAT && to.getTypeRoot() == DataTypeRoot.DOUBLE;
     }
 }

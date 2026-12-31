@@ -17,18 +17,24 @@
 
 package org.apache.fluss.server.replica.delay;
 
+import org.apache.fluss.exception.SchemaChangeException;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.FetchParamsBuilder;
+import org.apache.fluss.server.log.FetchReaderContext;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.replica.delay.DelayedFetchLog.FetchBucketStatus;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
@@ -89,6 +95,41 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
 
         assertThat(response.get().get(first).recordsOrEmpty().sizeInBytes()).isPositive();
         assertThat(response.get().get(second).recordsOrEmpty().sizeInBytes()).isZero();
+    }
+
+    @Test
+    void testDelayedRemoteRedirectRevalidatesReader() throws Exception {
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID, 0);
+        makeLogTableAsLeader(bucket.getBucket());
+        FetchReqInfo request =
+                new FetchReqInfo(
+                        DATA1_TABLE_ID,
+                        0L,
+                        Integer.MAX_VALUE,
+                        null,
+                        Collections.emptyMap(),
+                        new FetchReaderContext(1, null, false));
+        FetchLogResultForBucket previous =
+                FetchLogResultForBucket.remote(
+                        bucket,
+                        new RemoteLogFetchInfo("file:/tmp/log", null, Collections.emptyList(), 0),
+                        10L);
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                new CompletableFuture<>();
+        DelayedFetchLog delayed =
+                createDelayedFetchLogRequest(
+                        bucket,
+                        100,
+                        1000,
+                        new FetchBucketStatus(
+                                request, LogOffsetMetadata.UNKNOWN_OFFSET_METADATA, previous),
+                        response::complete);
+        Schema dropped = Schema.newBuilder().column("a", DataTypes.INT()).build();
+        serverMetadataCache.updateLatestSchema(DATA1_TABLE_ID, new SchemaInfo(dropped, 2));
+        delayed.onComplete();
+
+        assertThat(response.join().get(bucket).getError().exception())
+                .isInstanceOf(SchemaChangeException.class);
     }
 
     @Test

@@ -45,6 +45,9 @@ public interface Scan {
     /**
      * Returns a new scan from this that will read the given data columns.
      *
+     * <p>For log scans, {@code null} reads all reader columns. An empty array preserves record
+     * counts, change types and offsets with zero output columns.
+     *
      * @param projectedColumns the selected column indexes
      */
     Scan project(@Nullable int[] projectedColumns);

@@ -645,6 +645,9 @@ public final class LogSegment {
         while (iter.hasNext()) {
             FileChannelLogRecordBatch batch = iter.next();
 
+            // A batch can arrive before its metadata notification. A binding error must not be
+            // swallowed by the best-effort statistics fallback or advance the filtered offset.
+            filterContext.validateBatch(batch.schemaId());
             lastScannedBatch = batch;
 
             // Apply filter using statistics. On any failure, fall back to including

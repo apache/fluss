@@ -40,7 +40,7 @@ public class ProjectedRow implements InternalRow {
 
     private InternalRow row;
 
-    private ProjectedRow(int[] indexMapping) {
+    ProjectedRow(int[] indexMapping) {
         this.indexMapping = indexMapping;
     }
 
