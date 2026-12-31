@@ -254,7 +254,7 @@ clientPort=2181
 EOF
 
 # — 3. Install Fluss —
-wget -q https://dlcdn.apache.org/incubator/fluss/fluss-0.9.1-incubating/fluss-0.9.1-incubating-bin.tgz
+wget -q https://archive.apache.org/dist/incubator/fluss/fluss-0.9.1-incubating/fluss-0.9.1-incubating-bin.tgz
 tar -xzf fluss-0.9.1-incubating-bin.tgz -C /opt/fluss --strip-components=1
 
 # — 4. Add Glue JARs to Fluss plugins/iceberg/ —
