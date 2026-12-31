@@ -70,6 +70,7 @@ impl AddColumn {
             // client AddColumn API yet; a plain ADD COLUMN carries no aggregation.
             agg_function_type: None,
             agg_function_params: Vec::new(),
+            sequence_group_sequence_columns: Vec::new(),
         }
     }
 

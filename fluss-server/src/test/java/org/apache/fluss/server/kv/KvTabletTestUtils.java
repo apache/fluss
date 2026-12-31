@@ -131,7 +131,27 @@ public class KvTabletTestUtils {
             RootAllocator allocator,
             Clock clock)
             throws Exception {
-        TestingSchemaGetter schemas = new TestingSchemaGetter(DEFAULT_SCHEMA_ID, info.getSchema());
+        return createKvTablet(
+                tempDir,
+                conf,
+                info,
+                log,
+                scheduler,
+                allocator,
+                clock,
+                new TestingSchemaGetter(DEFAULT_SCHEMA_ID, info.getSchema()));
+    }
+
+    static KvTablet createKvTablet(
+            File tempDir,
+            Configuration conf,
+            TableInfo info,
+            LogTablet log,
+            KvFlushScheduler scheduler,
+            RootAllocator allocator,
+            Clock clock,
+            TestingSchemaGetter schemas)
+            throws Exception {
         TableConfig tableConfig = info.getTableConfig();
         return KvTablet.create(
                 PhysicalTablePath.of(info.getTablePath()),

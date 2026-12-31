@@ -31,6 +31,7 @@ import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.TableNotPartitionedException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -90,6 +91,72 @@ import static org.assertj.core.api.Assertions.tuple;
 class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testAddColumnToSequenceGroup() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "sequence_group_add_column");
+        admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        Schema schema =
+                Schema.newBuilder()
+                        .column("order_id", DataTypes.BIGINT())
+                        .column("pay_status", DataTypes.STRING())
+                        .column("pay_time", DataTypes.BIGINT())
+                        .primaryKey("order_id")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("payment")
+                                        .sequenceBy("pay_time")
+                                        .columns("pay_status")
+                                        .build())
+                        .build();
+        admin.createTable(path, TableDescriptor.builder().schema(schema).build(), false).get();
+
+        admin.alterTable(
+                        path,
+                        Arrays.asList(
+                                TableChange.addColumnToSequenceGroup(
+                                        "pay_method",
+                                        DataTypes.STRING(),
+                                        null,
+                                        TableChange.ColumnPosition.last(),
+                                        Collections.singletonList("pay_time")),
+                                TableChange.addColumn(
+                                        "note",
+                                        DataTypes.STRING(),
+                                        null,
+                                        TableChange.ColumnPosition.last())),
+                        false)
+                .get();
+
+        Schema updatedSchema = admin.getTableSchema(path).get().getSchema();
+        assertThat(updatedSchema.getSequenceGroups())
+                .singleElement()
+                .satisfies(
+                        group ->
+                                assertThat(group.getProtectedColumnNames())
+                                        .containsExactly("pay_status", "pay_method"));
+        assertThat(updatedSchema.getColumnNames())
+                .containsExactly("order_id", "pay_status", "pay_time", "pay_method", "note");
+
+        assertThatThrownBy(
+                        () ->
+                                admin.alterTable(
+                                                path,
+                                                Collections.singletonList(
+                                                        TableChange.addColumnToSequenceGroup(
+                                                                "bad_member",
+                                                                DataTypes.STRING(),
+                                                                null,
+                                                                TableChange.ColumnPosition.last(),
+                                                                Collections.singletonList(
+                                                                        "unknown_time"))),
+                                                false)
+                                        .get())
+                .cause()
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("does not exist");
+        assertThat(admin.getTableSchema(path).get().getSchema().getColumnNames())
+                .doesNotContain("bad_member");
+    }
 
     @Test
     void testRejectRawSequenceGroupOptions() throws Exception {

@@ -20,10 +20,12 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.InvalidTargetColumnException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -278,6 +280,35 @@ class KvTabletSequenceGroupTest {
     }
 
     @Test
+    void testOlderSchemaWritersCannotSplitExpandedSequenceGroup() throws Exception {
+        Schema expandedSchema =
+                Schema.newBuilder()
+                        .fromSchema(ORDERS)
+                        .column("pay_method", DataTypes.STRING())
+                        .addColumnToSequenceGroup(
+                                Collections.singletonList("pay_seq"), "pay_method")
+                        .build();
+        initTablet(ORDERS, Collections.emptyMap());
+        schemaGetter.updateLatestSchemaInfo(new SchemaInfo(expandedSchema, 2));
+
+        KvRecordFactory oldRecords = KvRecordFactory.of(ORDERS.getRowType());
+        KvRecordBatch oldSchemaBatch =
+                batches.ofRecords(
+                        Collections.singletonList(
+                                oldRecords.ofRecord(
+                                        "k1".getBytes(), new Object[] {1, 2, 100, 3, 200})));
+
+        assertThatThrownBy(() -> kvTablet.putAsLeader(oldSchemaBatch, null))
+                .isInstanceOf(InvalidTargetColumnException.class)
+                .hasMessageContaining("sequence group ordered by [pay_seq]");
+        assertThatThrownBy(() -> kvTablet.putAsLeader(oldSchemaBatch, new int[] {0, 1, 2}))
+                .isInstanceOf(InvalidTargetColumnException.class)
+                .hasMessageContaining("sequence group ordered by [pay_seq]");
+
+        kvTablet.putAsLeader(oldSchemaBatch, new int[] {0, 3, 4});
+    }
+
+    @Test
     void testOverwriteIgnoresSequenceGroupsOnFullAndPartialWrites() throws Exception {
         initTablet(ORDERS, Collections.emptyMap());
         RowType type = ORDERS.getRowType();
@@ -433,7 +464,16 @@ class KvTabletSequenceGroupTest {
         TableInfo info = TableInfo.of(path, 1L, DEFAULT_SCHEMA_ID, descriptor, "file://r", 0L, 0L);
         schemaGetter = new TestingSchemaGetter(DEFAULT_SCHEMA_ID, schema);
         logTablet = createLogTablet(tempDir, conf, physicalPath);
-        kvTablet = createKvTablet(tempDir, conf, info, logTablet, flushScheduler, allocator, clock);
+        kvTablet =
+                createKvTablet(
+                        tempDir,
+                        conf,
+                        info,
+                        logTablet,
+                        flushScheduler,
+                        allocator,
+                        clock,
+                        schemaGetter);
     }
 
     private LogRecords readLogRecords(long offset) throws Exception {

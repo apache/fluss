@@ -2252,6 +2252,10 @@ pub struct PbAddColumn {
     pub agg_function_type: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "6")]
     pub agg_function_params: ::prost::alloc::vec::Vec<PbKeyValue>,
+    #[prost(string, repeated, tag = "7")]
+    pub sequence_group_sequence_columns: ::prost::alloc::vec::Vec<
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbDropColumn {

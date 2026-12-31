@@ -881,6 +881,9 @@ public class ClientRpcMessageUtils {
                             (key, value) ->
                                     pbAddColumn.addAggFunctionParam().setKey(key).setValue(value));
         }
+        addColumn
+                .getSequenceGroupSequenceColumns()
+                .ifPresent(pbAddColumn::addAllSequenceGroupSequenceColumns);
 
         return pbAddColumn;
     }
