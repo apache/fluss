@@ -22,3 +22,8 @@ version bump under Semantic Versioning.
   `Error::UnexpectedError`. Update scan error handlers to match `LogDecodeError` and use
   its bucket, failure offset and optional verified resume offset.
   See [Undecodable Log Batch](error-handling.md#undecodable-log-batch).
+
+Writes to log and primary key tables now fail with `Error::IllegalArgument` when a value has
+a null in a `NOT NULL` array element, map value or nested row field. Before, log tables stored
+such an array element or map value as a zero value, and primary key tables stored the null.
+Make the element, value or field type nullable if it can be null.

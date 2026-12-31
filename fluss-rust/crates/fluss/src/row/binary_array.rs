@@ -242,6 +242,14 @@ impl FlussArray {
         (self.data[4 + byte_index] & (1u8 << bit)) != 0
     }
 
+    /// Position of the first null element, read from the null bitmap.
+    pub(crate) fn first_null(&self) -> Option<usize> {
+        let bitmap = &self.data[4..4 + self.size.div_ceil(8)];
+        let byte_index = bitmap.iter().position(|byte| *byte != 0)?;
+        let pos = byte_index * 8 + bitmap[byte_index].trailing_zeros() as usize;
+        (pos < self.size).then_some(pos)
+    }
+
     /// Returns the logically occupied bytes of this array, including the variable-length part.
     /// This is used to detect trailing garbage in binary containers.
     pub fn extent(&self, element_type: &DataType) -> Result<usize> {

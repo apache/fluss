@@ -112,7 +112,7 @@ impl<'a> DataGetters for CompactedRow<'a> {
                 ),
             });
         }
-        Ok(fields.as_slice()[pos].data_type.is_nullable() && self.reader.is_null_at(pos))
+        Ok(self.reader.is_null_at(pos))
     }
 
     fn get_boolean(&self, pos: usize) -> Result<bool> {

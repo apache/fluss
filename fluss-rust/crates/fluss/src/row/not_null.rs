@@ -21,7 +21,7 @@
 use crate::error::Error::IllegalArgument;
 use crate::error::Result;
 use crate::metadata::{DataType, MapType, RowType};
-use crate::row::{ArrayView, DataGetters, FlussArray, FlussMap, InternalArray, MapView, RowView};
+use crate::row::{ArrayView, DataGetters, Datum, InternalArray, MapView, RowView};
 
 /// Whether a value of `data_type` contains a NOT NULL element, map value or row field.
 /// Map keys are left out because `FlussMap` never holds a null key.
@@ -52,31 +52,34 @@ pub(crate) fn check_nested_not_null(
     }
 }
 
-pub(crate) fn check_array_not_null(array: &FlussArray, element_type: &DataType) -> Result<()> {
-    check_array(&ArrayView::Binary(array.clone()), element_type, ELEMENT)
-}
-
-pub(crate) fn check_map_not_null(map: &FlussMap, map_type: &MapType) -> Result<()> {
-    check_map(&MapView::Binary(map.clone()), map_type)
+/// Like [`check_nested_not_null`], for a value that was already read from its row.
+pub(crate) fn check_datum_not_null(value: &Datum, data_type: &DataType) -> Result<()> {
+    match (value, data_type) {
+        (Datum::Array(a), DataType::Array(t)) => {
+            check_array(&ArrayView::Binary(a.clone()), t.get_element_type(), ELEMENT)
+        }
+        (Datum::Map(m), DataType::Map(t)) => check_map(&MapView::Binary(m.clone()), t),
+        (Datum::Row(r), DataType::Row(t)) => check_row(r.as_ref(), t),
+        // A null value, or a type mismatch that the value writer reports.
+        _ => Ok(()),
+    }
 }
 
 const ELEMENT: &str = "array element";
 
 fn check_array(array: &ArrayView<'_>, element_type: &DataType, what: &str) -> Result<()> {
-    let nested = has_nested_not_null(element_type);
-    if element_type.is_nullable() && !nested {
+    if !element_type.is_nullable() {
+        if let Some(i) = first_null(array)? {
+            return Err(IllegalArgument {
+                message: format!("{what} {i} is non-nullable but received null"),
+            });
+        }
+    }
+    if !has_nested_not_null(element_type) {
         return Ok(());
     }
     for i in 0..array.size() {
         if array.is_null_at(i)? {
-            if !element_type.is_nullable() {
-                return Err(IllegalArgument {
-                    message: format!("{what} {i} is non-nullable but received null"),
-                });
-            }
-            continue;
-        }
-        if !nested {
             continue;
         }
         // Binary arrays need the element type to read a nested MAP or ROW.
@@ -92,9 +95,24 @@ fn check_array(array: &ArrayView<'_>, element_type: &DataType, what: &str) -> Re
     Ok(())
 }
 
+fn first_null(array: &ArrayView<'_>) -> Result<Option<usize>> {
+    if let ArrayView::Binary(a) = array {
+        return Ok(a.first_null());
+    }
+    for i in 0..array.size() {
+        if array.is_null_at(i)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
 fn check_map(map: &MapView<'_>, map_type: &MapType) -> Result<()> {
     let (keys, values) = map.arrays();
-    check_array(&keys, map_type.key_type(), "map key")?;
+    // `FlussMap` has no null keys, so only what is inside its keys needs a check.
+    if matches!(map, MapView::Columnar(_)) || has_nested_not_null(map_type.key_type()) {
+        check_array(&keys, map_type.key_type(), "map key")?;
+    }
     check_array(&values, map_type.value_type(), "map value")
 }
 
@@ -122,18 +140,20 @@ fn check_row(row: &dyn DataGetters, row_type: &RowType) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::{DataField, DataTypes};
+    use crate::metadata::{DataField, DataTypes, KvFormat};
     use crate::record::RowAppendRecordBatchBuilder;
-    use crate::row::binary::{BinaryRowFormat, ValueWriter};
-    use crate::row::compacted::CompactedRowWriter;
-    use crate::row::{ColumnarRow, Datum, FlussArrayWriter, FlussMapWriter, GenericRow};
+    use crate::row::encode::{RowEncoder, RowEncoderFactory};
+    use crate::row::{
+        ColumnarRow, FlussArray, FlussArrayWriter, FlussMap, FlussMapWriter, GenericRow,
+    };
     use std::sync::Arc;
 
-    /// Runs the log check and the compacted row writer used for primary key tables.
+    /// Runs the log check and the compacted row encoder used for primary key tables.
     /// Both must agree.
     fn check(data_type: &DataType, value: Datum<'static>) -> Result<()> {
-        let kv = ValueWriter::create_value_writer(data_type, Some(&BinaryRowFormat::Compacted))?
-            .write_value(&mut CompactedRowWriter::new(1), 0, &value);
+        let schema = RowType::with_data_types(vec![data_type.clone()]);
+        let kv =
+            RowEncoderFactory::create(KvFormat::COMPACTED, schema)?.encode_field(0, value.clone());
         let log = check_nested_not_null(&GenericRow::from_data(vec![value]), 0, data_type);
         assert_eq!(
             log.as_ref().map_err(|e| e.to_string()),
@@ -292,6 +312,68 @@ mod tests {
             Datum::Map(map_of(&int, 7.into())),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn null_field_in_binary_row() {
+        // `[ROW<[7], null>]`, written with a nullable `g`.
+        let ints = DataTypes::array(DataTypes::int().as_non_nullable());
+        let of = |g: DataType| {
+            DataTypes::row(vec![
+                DataField::new("f", ints.clone(), None),
+                DataField::new("g", g, None),
+            ])
+        };
+        let seven = array_of(&DataTypes::int(), |w| w.write_int(0, 7));
+        let single = array_of(&row_type(DataTypes::int()), |w| {
+            w.write_row(0, &GenericRow::from_data(vec![Datum::Null]))
+                .unwrap()
+        });
+        let pair = array_of(&of(DataTypes::int()), |w| {
+            let row = GenericRow::from_data(vec![Datum::Array(seven), Datum::Null]);
+            w.write_row(0, &row).unwrap()
+        });
+
+        let int = DataTypes::int().as_non_nullable();
+        for (array, nullable, strict, message) in [
+            (
+                single,
+                row_type(DataTypes::int()),
+                row_type(int.clone()),
+                "nested row field 0 is non-nullable but received null",
+            ),
+            (
+                pair,
+                of(DataTypes::int()),
+                of(int),
+                "nested row field 1 is non-nullable but received null",
+            ),
+        ] {
+            check(&DataTypes::array(nullable), array.clone().into()).unwrap();
+            assert_rejected(&DataTypes::array(strict), array.into(), message);
+        }
+    }
+
+    #[test]
+    fn first_null_position() {
+        for size in [0, 1, 7, 8, 9, 40] {
+            let ty = DataTypes::int();
+            let array = |nulls: &[usize]| {
+                let mut writer = FlussArrayWriter::new(size, &ty);
+                for pos in 0..size {
+                    if nulls.contains(&pos) {
+                        writer.set_null_at(pos);
+                    } else {
+                        writer.write_int(pos, 1);
+                    }
+                }
+                writer.complete().unwrap()
+            };
+            assert_eq!(array(&[]).first_null(), None);
+            for pos in 0..size {
+                assert_eq!(array(&[pos, size - 1]).first_null(), Some(pos));
+            }
+        }
     }
 
     /// A scanned row holds Arrow slices instead of binary arrays.

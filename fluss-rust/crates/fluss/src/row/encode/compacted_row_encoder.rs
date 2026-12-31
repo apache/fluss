@@ -17,11 +17,12 @@
 
 use crate::error::Error::IllegalArgument;
 use crate::error::Result;
-use crate::metadata::RowType;
+use crate::metadata::{DataType, RowType};
 use crate::row::Datum;
 use crate::row::binary::{BinaryRowFormat, BinaryWriter, ValueWriter};
 use crate::row::compacted::{CompactedRowDeserializer, CompactedRowWriter};
 use crate::row::encode::RowEncoder;
+use crate::row::not_null::{check_datum_not_null, has_nested_not_null};
 use bytes::Bytes;
 use std::sync::Arc;
 
@@ -30,6 +31,9 @@ pub struct CompactedRowEncoder<'a> {
     arity: usize,
     writer: CompactedRowWriter,
     field_writers: Vec<ValueWriter>,
+    /// Index-parallel to `field_writers`; the type of a column with a NOT NULL
+    /// element, map value or field inside it.
+    nested_not_null_types: Vec<Option<DataType>>,
     compacted_row_deserializer: Arc<CompactedRowDeserializer<'a>>,
 }
 
@@ -39,11 +43,16 @@ impl<'a> CompactedRowEncoder<'a> {
             .field_types()
             .map(|d| ValueWriter::create_value_writer(d, Some(&BinaryRowFormat::Compacted)))
             .collect::<Result<Vec<_>>>()?;
+        let nested_not_null_types = row_type
+            .field_types()
+            .map(|d| has_nested_not_null(d).then(|| d.clone()))
+            .collect();
 
         Ok(Self {
             arity: field_writers.len(),
             writer: CompactedRowWriter::new(field_writers.len()),
             field_writers,
+            nested_not_null_types,
             compacted_row_deserializer: Arc::new(CompactedRowDeserializer::new_from_owned(
                 row_type,
             )),
@@ -58,12 +67,13 @@ impl RowEncoder for CompactedRowEncoder<'_> {
     }
 
     fn encode_field(&mut self, pos: usize, value: Datum) -> Result<()> {
-        self.field_writers
-            .get(pos)
-            .ok_or_else(|| IllegalArgument {
-                message: format!("invalid position {pos} when attempting to encode value {value}"),
-            })?
-            .write_value(&mut self.writer, pos, &value)
+        let field_writer = self.field_writers.get(pos).ok_or_else(|| IllegalArgument {
+            message: format!("invalid position {pos} when attempting to encode value {value}"),
+        })?;
+        if let Some(data_type) = &self.nested_not_null_types[pos] {
+            check_datum_not_null(&value, data_type)?;
+        }
+        field_writer.write_value(&mut self.writer, pos, &value)
     }
 
     fn finish_row(&mut self) -> Result<Bytes> {
