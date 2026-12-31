@@ -20,21 +20,40 @@ package org.apache.fluss.lake.delta.tiering;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.lake.committer.CommitterInitContext;
 import org.apache.fluss.lake.committer.LakeCommitter;
+import org.apache.fluss.lake.delta.DeltaConfig;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeWriter;
+import org.apache.fluss.lake.writer.TieringTableValidator;
 import org.apache.fluss.lake.writer.WriterInitContext;
+import org.apache.fluss.metadata.TableInfo;
+
+import io.delta.kernel.Operation;
+import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
+import io.delta.kernel.engine.Engine;
 
 import java.io.IOException;
 
 /** Implementation of {@link LakeTieringFactory} for Delta Lake. */
 public class DeltaLakeTieringFactory
-        implements LakeTieringFactory<DeltaWriteResult, DeltaCommittable> {
+        implements LakeTieringFactory<DeltaWriteResult, DeltaCommittable>, TieringTableValidator {
 
     private final Configuration config;
 
     public DeltaLakeTieringFactory(Configuration config) {
         this.config = config;
+    }
+
+    @Override
+    public void validateTable(TableInfo tableInfo) throws IOException {
+        Engine engine = DeltaConfig.createEngine(config);
+        String tablePath = DeltaConfig.tablePath(config, tableInfo.getLakeTablePath());
+        Snapshot snapshot = TableManager.loadSnapshot(tablePath).build(engine);
+        // The transaction is never committed, building it fails if Kernel can't write to the table.
+        snapshot.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.WRITE)
+                .build(engine);
+        DeltaLakeCommitter.checkTableMatchesFluss(snapshot, tableInfo);
     }
 
     @Override

@@ -78,7 +78,8 @@ public class DeltaLakeWriter implements LakeWriter<DeltaWriteResult> {
     public DeltaLakeWriter(Configuration options, WriterInitContext writerInitContext)
             throws IOException {
         this.engine = DeltaConfig.createEngine(options);
-        String tablePath = DeltaConfig.tablePath(options, writerInitContext.tablePath());
+        String tablePath =
+                DeltaConfig.tablePath(options, writerInitContext.tableInfo().getLakeTablePath());
         Snapshot snapshot = TableManager.loadSnapshot(tablePath).build(engine);
         // The transaction is never committed, it only tells how to lay out the data files.
         Transaction transaction =

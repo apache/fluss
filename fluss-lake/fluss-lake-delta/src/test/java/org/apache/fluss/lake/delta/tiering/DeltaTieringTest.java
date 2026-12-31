@@ -53,6 +53,7 @@ import io.delta.kernel.Operation;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.KernelException;
 import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.utils.CloseableIterable;
 import org.junit.jupiter.api.BeforeEach;
@@ -366,6 +367,37 @@ class DeltaTieringTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining(
                         "is partitioned by [c], but the Fluss table is partitioned by []");
+    }
+
+    @Test
+    void testValidateTableRejectsChangedTable() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "validate_changed");
+        TableInfo tableInfo = createTable(tablePath, false);
+        tieringFactory.validateTable(tableInfo);
+
+        commitMetadataChange(
+                DeltaConfig.tablePath(configuration, tablePath),
+                metadata -> metadata.putArray("partitionColumns").add("c"));
+
+        assertThatThrownBy(() -> tieringFactory.validateTable(tableInfo))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("is partitioned by [c]");
+    }
+
+    @Test
+    void testValidateTableRejectsUnwritableTable() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "validate_unwritable");
+        TableInfo tableInfo = createTable(tablePath, false);
+        // like ALTER TABLE ... ADD CONSTRAINT positive CHECK (a > 0) of Spark
+        commitMetadataChange(
+                DeltaConfig.tablePath(configuration, tablePath),
+                metadata ->
+                        ((ObjectNode) metadata.get("configuration"))
+                                .put("delta.constraints.positive", "a > 0"));
+
+        assertThatThrownBy(() -> tieringFactory.validateTable(tableInfo))
+                .isInstanceOf(KernelException.class)
+                .hasMessageContaining("checkConstraints");
     }
 
     @ParameterizedTest

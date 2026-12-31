@@ -30,7 +30,6 @@ import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
-import org.apache.fluss.types.RowType;
 
 import io.delta.kernel.DataWriteContext;
 import io.delta.kernel.Operation;
@@ -82,17 +81,13 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
 
     private final Engine engine;
     private final String tablePath;
-    private final RowType rowType;
-    private final StructType expectedSchema;
-    private final List<String> expectedPartitionColumns;
+    private final TableInfo tableInfo;
 
     public DeltaLakeCommitter(Configuration options, CommitterInitContext committerInitContext) {
         this.engine = DeltaConfig.createEngine(options);
-        this.tablePath = DeltaConfig.tablePath(options, committerInitContext.tablePath());
-        TableInfo tableInfo = committerInitContext.tableInfo();
-        this.rowType = tableInfo.getRowType();
-        this.expectedSchema = FlussDataTypeToDeltaDataType.toDeltaSchema(rowType);
-        this.expectedPartitionColumns = tableInfo.getPartitionKeys();
+        this.tablePath =
+                DeltaConfig.tablePath(options, committerInitContext.tableInfo().getLakeTablePath());
+        this.tableInfo = committerInitContext.tableInfo();
     }
 
     @Override
@@ -111,7 +106,7 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
         // A concurrent change of the table fails the Kernel commit below, but a change after the
         // writers loaded the table would go unnoticed without this check.
         try {
-            checkTableMatchesFluss(snapshot);
+            checkTableMatchesFluss(snapshot, tableInfo);
         } catch (IllegalStateException e) {
             // No commit refers to the data files of this round, so nothing would delete them.
             try {
@@ -139,7 +134,7 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
         for (Map.Entry<Map<String, String>, List<DataFileStatus>> entry :
                 filesByPartition.entrySet()) {
             Map<String, Literal> partitionLiterals =
-                    DeltaPartitionLiterals.toLiterals(entry.getKey(), rowType);
+                    DeltaPartitionLiterals.toLiterals(entry.getKey(), tableInfo.getRowType());
             DataWriteContext writeContext =
                     Transaction.getWriteContext(engine, transactionState, partitionLiterals);
             try (CloseableIterator<Row> addActions =
@@ -246,14 +241,17 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
      * table. The data files of the round follow the Fluss table, so adding them would leave files
      * that don't match the table.
      */
-    private void checkTableMatchesFluss(Snapshot snapshot) {
+    static void checkTableMatchesFluss(Snapshot snapshot, TableInfo tableInfo) {
+        StructType expectedSchema =
+                FlussDataTypeToDeltaDataType.toDeltaSchema(tableInfo.getRowType());
+        List<String> expectedPartitionColumns = tableInfo.getPartitionKeys();
         StructType schema = DeltaSchemas.withoutComments(snapshot.getSchema());
         if (!schema.equals(expectedSchema)) {
             throw new IllegalStateException(
                     String.format(
                             "The schema of Delta table %s no longer matches the Fluss table: %s. "
                                     + "Tiering to Delta Lake doesn't support schema changes yet.",
-                            tablePath, schemaDifference(schema, expectedSchema)));
+                            snapshot.getPath(), schemaDifference(schema, expectedSchema)));
         }
         List<String> partitionColumns = snapshot.getPartitionColumnNames();
         if (!partitionColumns.equals(expectedPartitionColumns)) {
@@ -261,7 +259,7 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
                     String.format(
                             "Delta table %s is partitioned by %s, but the Fluss table is "
                                     + "partitioned by %s.",
-                            tablePath, partitionColumns, expectedPartitionColumns));
+                            snapshot.getPath(), partitionColumns, expectedPartitionColumns));
         }
     }
 
