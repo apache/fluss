@@ -26,8 +26,16 @@ defmodule Fluss.Test.Cluster do
 
   def ensure_started do
     case System.get_env("FLUSS_BOOTSTRAP_SERVERS") do
-      nil -> start_cluster()
+      nil -> start_cluster("bootstrap_servers")
       servers -> {:ok, servers}
+    end
+  end
+
+  # The SASL listener of the same cluster, with users `admin` and `alice`.
+  def ensure_started_sasl do
+    case System.get_env("FLUSS_BOOTSTRAP_SERVERS") do
+      nil -> start_cluster("sasl_bootstrap_servers")
+      servers -> {:ok, System.get_env("FLUSS_SASL_BOOTSTRAP_SERVERS", servers)}
     end
   end
 
@@ -68,11 +76,11 @@ defmodule Fluss.Test.Cluster do
     end
   end
 
-  defp start_cluster do
+  defp start_cluster(address_key) do
     with {:ok, cli} <- find_cli_binary(),
          {output, 0} <-
            System.cmd(cli, ["start", "--sasl", "--name", @cluster_name], stderr_to_stdout: true),
-         {:ok, bootstrap} <- parse_cluster_json(output) do
+         {:ok, bootstrap} <- parse_cluster_json(output, address_key) do
       {:ok, bootstrap}
     else
       {output, code} when is_binary(output) ->
@@ -120,19 +128,19 @@ defmodule Fluss.Test.Cluster do
     if File.regular?(path), do: {:ok, path}, else: nil
   end
 
-  defp parse_cluster_json(output) do
+  defp parse_cluster_json(output, address_key) do
     output
     |> String.split("\n", trim: true)
     |> Enum.find_value(
       {:error, "No #{@cluster_json_prefix} token in output:\n#{output}"},
-      &extract_bootstrap/1
+      &extract_bootstrap(&1, address_key)
     )
   end
 
-  defp extract_bootstrap(line) do
+  defp extract_bootstrap(line, address_key) do
     case String.split(line, @cluster_json_prefix, parts: 2) do
       [_, json] ->
-        case decode_bootstrap(json) do
+        case decode_bootstrap(json, address_key) do
           {:ok, bootstrap} -> {:ok, bootstrap}
           _ -> nil
         end
@@ -142,11 +150,11 @@ defmodule Fluss.Test.Cluster do
     end
   end
 
-  # Minimal JSON extractor for `bootstrap_servers`: avoids adding a JSON dep just for tests.
-  defp decode_bootstrap(json) do
-    case Regex.run(~r/"bootstrap_servers"\s*:\s*"([^"]+)"/, json) do
+  # Minimal JSON extractor for one address: avoids adding a JSON dep just for tests.
+  defp decode_bootstrap(json, address_key) do
+    case Regex.run(~r/"#{address_key}"\s*:\s*"([^"]+)"/, json) do
       [_, servers] -> {:ok, servers}
-      _ -> {:error, "no bootstrap_servers in: #{json}"}
+      _ -> {:error, "no #{address_key} in: #{json}"}
     end
   end
 end
