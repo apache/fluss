@@ -110,13 +110,22 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
         Snapshot snapshot = TableManager.loadSnapshot(tablePath).build(engine);
         // A concurrent change of the table fails the Kernel commit below, but a change after the
         // writers loaded the table would go unnoticed without this check.
-        checkTableMatchesFluss(snapshot);
+        try {
+            checkTableMatchesFluss(snapshot);
+        } catch (IllegalStateException e) {
+            // No commit refers to the data files of this round, so nothing would delete them.
+            try {
+                abort(committable);
+            } catch (IOException abortFailure) {
+                e.addSuppressed(abortFailure);
+            }
+            throw e;
+        }
         Transaction transaction =
                 snapshot.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.WRITE)
                         .withMaxRetries(DeltaConfig.MAX_COMMIT_RETRIES)
                         .build(engine);
         Row transactionState = transaction.getTransactionState(engine);
-        StructType schema = transaction.getSchema(engine);
 
         // Kernel generates the add actions per partition, since the write context depends on the
         // partition values.

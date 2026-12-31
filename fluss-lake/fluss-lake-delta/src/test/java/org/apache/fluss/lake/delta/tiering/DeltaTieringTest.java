@@ -68,6 +68,7 @@ import javax.annotation.Nullable;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -274,6 +275,10 @@ class DeltaTieringTest {
         assertThat(commit(tablePath, tableInfo, Collections.emptyList(), "offsets-1"))
                 .isEqualTo(1L);
 
+        DeltaWriteResult writeResult = writeOneRow(tablePath, tableInfo);
+        Path dataFile = Paths.get(URI.create(writeResult.dataFiles().get(0).path()));
+        assertThat(dataFile).exists();
+
         // like ALTER TABLE ... ADD COLUMNS (extra STRING) of Spark, and b becomes an integer
         commitMetadataChange(
                 deltaPath,
@@ -290,11 +295,19 @@ class DeltaTieringTest {
                     metadata.put("schemaString", schema.toString());
                 });
 
-        assertThatThrownBy(() -> commit(tablePath, tableInfo, Collections.emptyList(), "offsets-2"))
+        assertThatThrownBy(
+                        () ->
+                                commit(
+                                        tablePath,
+                                        tableInfo,
+                                        Collections.singletonList(writeResult),
+                                        "offsets-2"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("no longer matches the Fluss table")
                 .hasMessageContaining("column 'b' is integer, expected string")
                 .hasMessageContaining("column 'extra' is unexpected");
+        // no commit refers to the data files of the failed round
+        assertThat(dataFile).doesNotExist();
     }
 
     @Test
