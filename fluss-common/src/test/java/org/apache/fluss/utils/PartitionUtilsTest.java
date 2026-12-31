@@ -431,6 +431,34 @@ class PartitionUtilsTest {
     }
 
     @Test
+    void testNegativeRetentionStillValidatesFormatWithoutRejectingHistoricalPartitions() {
+        Configuration conf = new Configuration();
+        conf.setBoolean(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
+        conf.set(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT, AutoPartitionTimeUnit.DAY);
+        conf.setString(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, "yyyy-MM-dd");
+        conf.setInt(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, -1);
+        AutoPartitionStrategy strategy = AutoPartitionStrategy.from(conf);
+
+        assertThatNoException()
+                .isThrownBy(
+                        () ->
+                                validateAutoPartitionTime(
+                                        new PartitionSpec(
+                                                Collections.singletonMap("dt", "2000-01-01")),
+                                        Collections.singletonList("dt"),
+                                        strategy));
+        assertThatThrownBy(
+                        () ->
+                                validateAutoPartitionTime(
+                                        new PartitionSpec(
+                                                Collections.singletonMap("dt", "20000101")),
+                                        Collections.singletonList("dt"),
+                                        strategy))
+                .isInstanceOf(InvalidPartitionException.class)
+                .hasMessageContaining("yyyy-MM-dd");
+    }
+
+    @Test
     void testValidateAutoPartitionTimeRetentionBoundaryWithConfiguredDayFormat() {
         Configuration dashedDayConf = new Configuration();
         dashedDayConf.setBoolean(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
