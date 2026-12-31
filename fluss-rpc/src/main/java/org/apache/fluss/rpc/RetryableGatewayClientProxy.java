@@ -18,11 +18,15 @@
 package org.apache.fluss.rpc;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -33,9 +37,10 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
+
 /**
- * A proxy that wraps an existing {@link RpcGateway} proxy and adds automatic retry with metadata
- * refresh on retriable (network) errors.
+ * A proxy that adds automatic retry with metadata refresh to {@link RpcGateway} calls.
  *
  * <p>This is designed to solve the stale metadata problem where cached server addresses become
  * invalid (e.g., during rolling upgrades in Kubernetes). When an RPC call fails with a {@link
@@ -51,9 +56,8 @@ import java.util.function.Predicate;
  *   <li>The RPC is retried once with the refreshed server addresses
  * </ol>
  *
- * <p>A single retry is sufficient because {@code metadataRefreshAction} is expected to fully
- * recover the cluster node list on its own; the retry only validates the refreshed addresses and
- * absorbs transient errors right after a server/leader switch.
+ * <p>The metadata refresh handles cluster recovery, and the single retry uses the resulting
+ * addresses and can absorb transient errors right after a server or leader switch.
  *
  * <p>Concurrent retriers share a single in-flight refresh: when many RPCs fail at once (e.g.,
  * during a rolling upgrade), they all piggyback on the first refresh future instead of each
@@ -66,7 +70,8 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(RetryableGatewayClientProxy.class);
 
-    private final Object delegate;
+    private final RpcInvocation rpcInvocation;
+    @Nullable private final NodeSelector nodeSelector;
     private final Runnable metadataRefreshAction;
     private final Executor refreshExecutor;
     private final Predicate<Throwable> refreshPredicate;
@@ -80,13 +85,15 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
     private final AtomicReference<CompletableFuture<Void>> inFlightRefresh =
             new AtomicReference<>();
 
-    RetryableGatewayClientProxy(
-            Object delegate,
+    private RetryableGatewayClientProxy(
+            RpcInvocation rpcInvocation,
+            @Nullable NodeSelector nodeSelector,
             Runnable metadataRefreshAction,
             Executor refreshExecutor,
             Predicate<Throwable> refreshPredicate,
             Predicate<Throwable> retryPredicate) {
-        this.delegate = delegate;
+        this.rpcInvocation = rpcInvocation;
+        this.nodeSelector = nodeSelector;
         this.metadataRefreshAction = metadataRefreshAction;
         this.refreshExecutor = refreshExecutor;
         this.refreshPredicate = refreshPredicate;
@@ -121,6 +128,35 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
     }
 
     /**
+     * Creates a proxy that selects a server for each RPC attempt. If the RPC future fails with a
+     * {@link RetriableException}, the proxy refreshes metadata and retries once. Use only for calls
+     * that are safe to retry.
+     *
+     * @param client the client used to send RPC requests
+     * @param nodeSelector selects the server for each attempt, see {@link NodeSelector}
+     * @param metadataRefreshAction callback to refresh metadata
+     * @param refreshExecutor executor on which metadata refresh runs, outside Netty event loops
+     * @param gatewayClass the gateway interface class
+     * @param <T> the gateway type
+     * @return a retryable gateway proxy
+     */
+    public static <T extends RpcGateway> T createRetryableGatewayProxy(
+            RpcClient client,
+            NodeSelector nodeSelector,
+            Runnable metadataRefreshAction,
+            Executor refreshExecutor,
+            Class<T> gatewayClass) {
+        return createProxy(
+                (node, method, args) -> GatewayClientProxy.invokeRpc(client, node, method, args),
+                checkNotNull(nodeSelector),
+                metadataRefreshAction,
+                refreshExecutor,
+                RetriableException.class::isInstance,
+                RetriableException.class::isInstance,
+                gatewayClass);
+    }
+
+    /**
      * Creates a retryable proxy wrapping an existing gateway proxy. Matching errors refresh
      * metadata, and errors that also match {@code retryPredicate} retry the failed RPC call once.
      *
@@ -140,6 +176,24 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
             Predicate<Throwable> refreshPredicate,
             Predicate<Throwable> retryPredicate,
             Class<T> gatewayClass) {
+        return createProxy(
+                (node, method, args) -> (CompletableFuture<?>) method.invoke(delegate, args),
+                null,
+                metadataRefreshAction,
+                refreshExecutor,
+                refreshPredicate,
+                retryPredicate,
+                gatewayClass);
+    }
+
+    private static <T extends RpcGateway> T createProxy(
+            RpcInvocation rpcInvocation,
+            @Nullable NodeSelector nodeSelector,
+            Runnable metadataRefreshAction,
+            Executor refreshExecutor,
+            Predicate<Throwable> refreshPredicate,
+            Predicate<Throwable> retryPredicate,
+            Class<T> gatewayClass) {
         ClassLoader classLoader = gatewayClass.getClassLoader();
 
         @SuppressWarnings("unchecked")
@@ -149,7 +203,8 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
                                 classLoader,
                                 new Class<?>[] {gatewayClass},
                                 new RetryableGatewayClientProxy(
-                                        delegate,
+                                        rpcInvocation,
+                                        nodeSelector,
                                         metadataRefreshAction,
                                         refreshExecutor,
                                         refreshPredicate,
@@ -159,22 +214,21 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-        return invokeWithRetry(method, args, true);
+        return invokeWithRetry(method, args, true, null);
     }
 
     @SuppressWarnings("unchecked")
-    private <T> CompletableFuture<T> invokeWithRetry(Method method, Object[] args, boolean retry) {
+    private <T> CompletableFuture<T> invokeWithRetry(
+            Method method, Object[] args, boolean retry, @Nullable ServerNode failedNode) {
+        ServerNode selectedNode;
         CompletableFuture<T> future;
         try {
-            future = (CompletableFuture<T>) method.invoke(delegate, args);
+            selectedNode = nodeSelector == null ? null : nodeSelector.select(failedNode);
+            future = (CompletableFuture<T>) rpcInvocation.invoke(selectedNode, method, args);
         } catch (InvocationTargetException e) {
-            CompletableFuture<T> failed = new CompletableFuture<>();
-            failed.completeExceptionally(e.getCause());
-            return failed;
+            return FutureUtils.completedExceptionally(e.getCause());
         } catch (Exception e) {
-            CompletableFuture<T> failed = new CompletableFuture<>();
-            failed.completeExceptionally(e);
-            return failed;
+            return FutureUtils.completedExceptionally(e);
         }
 
         CompletableFuture<T> resultFuture = new CompletableFuture<>();
@@ -207,7 +261,11 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
                                     ignored ->
                                             shouldRetry
                                                     ? RetryableGatewayClientProxy.this
-                                                            .<T>invokeWithRetry(method, args, false)
+                                                            .<T>invokeWithRetry(
+                                                                    method,
+                                                                    args,
+                                                                    false,
+                                                                    selectedNode)
                                                     : future)
                             .whenComplete(
                                     (retryResult, retryError) -> {
@@ -261,5 +319,26 @@ public class RetryableGatewayClientProxy implements InvocationHandler {
                 return mine;
             }
         }
+    }
+
+    /** Selects the server that an RPC attempt is sent to. */
+    @FunctionalInterface
+    public interface NodeSelector {
+
+        /**
+         * Selects the server for the next attempt.
+         *
+         * @param previousFailedNode {@code null} on the first attempt; on retry, the server the
+         *     failed attempt was sent to, so implementations can prefer a different server
+         * @return the server to send the request to, or {@code null} if none is available
+         */
+        @Nullable
+        ServerNode select(@Nullable ServerNode previousFailedNode);
+    }
+
+    @FunctionalInterface
+    private interface RpcInvocation {
+        CompletableFuture<?> invoke(@Nullable ServerNode node, Method method, Object[] args)
+                throws ReflectiveOperationException;
     }
 }

@@ -17,13 +17,18 @@
 
 package org.apache.fluss.rpc;
 
+import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.protocol.ApiKeys;
+import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 
 import org.junit.jupiter.api.Test;
 
@@ -292,6 +297,88 @@ class RetryableGatewayClientProxyTest {
         assertThat(refreshCount.get())
                 .as("concurrent retriers must share a single refresh")
                 .isEqualTo(1);
+    }
+
+    @Test
+    void testConcurrentRetriesUseTheirOwnFailedNodeAndShareRefresh() throws Exception {
+        ServerNode nodeA = new ServerNode(1, "tablet-a", 9123, ServerType.TABLET_SERVER);
+        ServerNode nodeB = new ServerNode(2, "tablet-b", 9123, ServerType.TABLET_SERVER);
+        ApiVersionsRequest requestA = new ApiVersionsRequest();
+        ApiVersionsRequest requestB = new ApiVersionsRequest();
+        List<ServerNode> attemptsA = new ArrayList<>();
+        List<ServerNode> attemptsB = new ArrayList<>();
+        CompletableFuture<ApiMessage> firstAttemptA = new CompletableFuture<>();
+        CompletableFuture<ApiMessage> firstAttemptB = new CompletableFuture<>();
+        RpcClient client =
+                new RpcClient() {
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys apiKey, ApiMessage request) {
+                        assertThat(apiKey).isEqualTo(ApiKeys.API_VERSIONS);
+                        boolean isRequestA = request == requestA;
+                        List<ServerNode> attempts = isRequestA ? attemptsA : attemptsB;
+                        attempts.add(node);
+                        if (attempts.size() == 1) {
+                            return isRequestA ? firstAttemptA : firstAttemptB;
+                        }
+                        return CompletableFuture.completedFuture(new ApiVersionsResponse());
+                    }
+
+                    @Override
+                    public boolean connect(ServerNode node) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> disconnect(ServerNode node) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> disconnect(String serverUid) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public boolean isReady(ServerNode node) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+        AtomicInteger initialSelections = new AtomicInteger();
+        AtomicInteger refreshCount = new AtomicInteger();
+        ManuallyTriggeredScheduledExecutorService executor =
+                new ManuallyTriggeredScheduledExecutorService();
+        RpcGateway proxy =
+                RetryableGatewayClientProxy.createRetryableGatewayProxy(
+                        client,
+                        failedNode -> {
+                            if (failedNode == null) {
+                                return initialSelections.getAndIncrement() == 0 ? nodeA : nodeB;
+                            }
+                            return nodeA.equals(failedNode) ? nodeB : nodeA;
+                        },
+                        refreshCount::incrementAndGet,
+                        executor,
+                        RpcGateway.class);
+
+        CompletableFuture<ApiVersionsResponse> resultA = proxy.apiVersions(requestA);
+        CompletableFuture<ApiVersionsResponse> resultB = proxy.apiVersions(requestB);
+        firstAttemptB.completeExceptionally(new NetworkException("Node B disconnected"));
+        firstAttemptA.completeExceptionally(new NetworkException("Node A disconnected"));
+
+        assertThat(resultA).isNotDone();
+        assertThat(resultB).isNotDone();
+        assertThat(executor.numQueuedRunnables()).isEqualTo(1);
+        executor.trigger();
+
+        assertThat(resultA.get(5, TimeUnit.SECONDS)).isNotNull();
+        assertThat(resultB.get(5, TimeUnit.SECONDS)).isNotNull();
+        assertThat(attemptsA).containsExactly(nodeA, nodeB);
+        assertThat(attemptsB).containsExactly(nodeB, nodeA);
+        assertThat(refreshCount).hasValue(1);
     }
 
     /**

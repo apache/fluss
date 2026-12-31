@@ -150,6 +150,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -166,6 +167,7 @@ import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeListOffset
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makePbPartitionSpec;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeRegisterProducerOffsetsRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.toConfigEntries;
+import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildCluster;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toAclBindings;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclBindingFilters;
@@ -224,15 +226,13 @@ public class FlussAdmin implements Admin {
                                 cause instanceof NotCoordinatorLeaderException
                                         || cause instanceof InvalidServerTypeException,
                         AdminGateway.class);
-        AdminGateway rawReadOnlyGateway =
-                GatewayClientProxy.createGatewayProxy(
-                        metadataUpdater::getRandomTabletServer, client, AdminGateway.class);
         this.readOnlyGateway =
                 RetryableGatewayClientProxy.createRetryableGatewayProxy(
-                        rawReadOnlyGateway,
+                        client,
+                        this::selectReadOnlyNode,
                         metadataUpdater::refreshClusterUntilAvailable,
                         refreshExecutor,
-                        AdminGateway.class);
+                        AdminReadOnlyGateway.class);
         this.retryableCoordinatorGateway =
                 RetryableGatewayClientProxy.createRetryableGatewayProxy(
                         rawGateway,
@@ -240,6 +240,22 @@ public class FlussAdmin implements Admin {
                         refreshExecutor,
                         AdminGateway.class);
         this.metadataUpdater = metadataUpdater;
+    }
+
+    private @Nullable ServerNode selectReadOnlyNode(@Nullable ServerNode failedNode) {
+        if (failedNode == null) {
+            return metadataUpdater.getRandomTabletServer();
+        }
+
+        // Refreshed metadata can still advertise the failed address, possibly under another
+        // server id, so exclude by address rather than by id.
+        ServerNode alternative =
+                getOneAvailableTabletServerNode(
+                        metadataUpdater.getCluster(),
+                        node ->
+                                node.port() == failedNode.port()
+                                        && Objects.equals(node.host(), failedNode.host()));
+        return alternative != null ? alternative : metadataUpdater.getRandomTabletServer();
     }
 
     @Override

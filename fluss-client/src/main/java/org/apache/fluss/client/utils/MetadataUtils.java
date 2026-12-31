@@ -55,6 +55,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
 
 /** Utils for metadata for client. */
 public class MetadataUtils {
@@ -466,20 +467,31 @@ public class MetadataUtils {
         }
     }
 
+    /**
+     * Returns a random live tablet server whose ID is not in {@code unavailableTabletServerIds}, or
+     * {@code null} if none is available.
+     */
     public static @Nullable ServerNode getOneAvailableTabletServerNode(
             Cluster cluster, Set<Integer> unavailableTabletServerIds) {
-        List<ServerNode> aliveTabletServers = new ArrayList<>(cluster.getAliveTabletServerList());
-        if (!unavailableTabletServerIds.isEmpty()) {
-            aliveTabletServers.removeIf(
-                    serverNode -> unavailableTabletServerIds.contains(serverNode.id()));
-        }
+        Predicate<ServerNode> excludePredicate =
+                unavailableTabletServerIds.isEmpty()
+                        ? null
+                        : node -> unavailableTabletServerIds.contains(node.id());
+        return getOneAvailableTabletServerNode(cluster, excludePredicate);
+    }
 
-        if (aliveTabletServers.isEmpty()) {
-            return null;
+    /**
+     * Returns a random live tablet server that does not match {@code excludePredicate}, or {@code
+     * null} if no candidates remain. A {@code null} predicate excludes no nodes.
+     */
+    public static @Nullable ServerNode getOneAvailableTabletServerNode(
+            Cluster cluster, @Nullable Predicate<ServerNode> excludePredicate) {
+        List<ServerNode> candidates = cluster.getAliveTabletServerList();
+        if (excludePredicate != null) {
+            candidates = new ArrayList<>(candidates);
+            candidates.removeIf(excludePredicate);
         }
-        // just pick one random server node
-        int offset = randOffset.nextInt(aliveTabletServers.size());
-        return aliveTabletServers.get(offset);
+        return candidates.isEmpty() ? null : candidates.get(randOffset.nextInt(candidates.size()));
     }
 
     @Nullable
