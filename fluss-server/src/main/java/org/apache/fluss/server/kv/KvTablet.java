@@ -630,9 +630,11 @@ public final class KvTablet {
             compactionFilterFactorySupplier =
                     () -> RowTtlCompactionFilterFactory.create(kvValueLayout, rowTtl.get(), clock);
         }
+        Configuration rocksDBConf =
+                RocksDBResourceContainer.mergeTableBlobConfig(serverConf, tableConfig);
         RocksDBKv kv =
                 buildRocksDBKv(
-                        serverConf,
+                        rocksDBConf,
                         kvTabletDir,
                         sharedRateLimiter,
                         sharedBlockCache,
@@ -878,6 +880,11 @@ public final class KvTablet {
     /** Returns the total size in bytes of the live RocksDB SST files. */
     public long liveSstFilesSize() {
         return rocksDBKv.liveSstFilesSize();
+    }
+
+    /** Returns the total size in bytes of the live RocksDB blob files. */
+    public long liveBlobFilesSize() {
+        return rocksDBKv.liveBlobFilesSize();
     }
 
     /**

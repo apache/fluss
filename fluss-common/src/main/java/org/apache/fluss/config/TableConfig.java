@@ -68,6 +68,58 @@ public class TableConfig {
                 ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA);
     }
 
+    /** Gets the RocksDB BlobDB enabled override, or empty to inherit the server default. */
+    public Optional<Boolean> getRocksDBBlobEnabled() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED);
+    }
+
+    /** Gets the RocksDB BlobDB minimum value size override, or empty to inherit server default. */
+    public Optional<MemorySize> getRocksDBBlobMinSize() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE);
+    }
+
+    /** Gets the RocksDB BlobDB file size override, or empty to inherit the server default. */
+    public Optional<MemorySize> getRocksDBBlobFileSize() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE);
+    }
+
+    /**
+     * Gets the RocksDB BlobDB compression type override, or empty to inherit the server default.
+     */
+    public Optional<ConfigOptions.KvCompressionType> getRocksDBBlobCompressionType() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPRESSION_TYPE);
+    }
+
+    /** Gets the RocksDB BlobDB GC enabled override, or empty to inherit the server default. */
+    public Optional<Boolean> getRocksDBBlobGcEnabled() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_ENABLED);
+    }
+
+    /** Gets the RocksDB BlobDB GC age cutoff override, or empty to inherit the server default. */
+    public Optional<Double> getRocksDBBlobGcAgeCutoff() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF);
+    }
+
+    /**
+     * Gets the RocksDB BlobDB GC force threshold override, or empty to inherit the server default.
+     */
+    public Optional<Double> getRocksDBBlobGcForceThreshold() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD);
+    }
+
+    /**
+     * Gets the RocksDB BlobDB compaction readahead size override, or empty to inherit the server
+     * default.
+     */
+    public Optional<MemorySize> getRocksDBBlobCompactionReadaheadSize() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE);
+    }
+
+    /** Gets the RocksDB BlobDB starting level override, or empty to inherit the server default. */
+    public Optional<Integer> getRocksDBBlobFileStartingLevel() {
+        return config.getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL);
+    }
+
     /** Gets the minimum ISR override, or empty to inherit the current server configuration. */
     public Optional<Integer> getMinInSyncReplicas() {
         return config.getOptional(ConfigOptions.TABLE_MIN_IN_SYNC_REPLICAS);

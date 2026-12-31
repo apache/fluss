@@ -514,6 +514,33 @@ public class TableMetricGroup extends AbstractMetricGroup {
         gauge(
                 MetricNames.ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL,
                 () -> tickerValues(TickerType.BLOCK_CACHE_FILTER_MISS).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOB_FILE_BYTES_WRITTEN_TOTAL,
+                () -> tickerValues(TickerType.BLOB_DB_BLOB_FILE_BYTES_WRITTEN).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOB_FILE_BYTES_READ_TOTAL,
+                () -> tickerValues(TickerType.BLOB_DB_BLOB_FILE_BYTES_READ).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOB_GC_BYTES_RELOCATED_TOTAL,
+                () -> tickerValues(TickerType.BLOB_DB_GC_BYTES_RELOCATED).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOB_GC_NUM_KEYS_RELOCATED_TOTAL,
+                () -> tickerValues(TickerType.BLOB_DB_GC_NUM_KEYS_RELOCATED).sum());
+        gauge(
+                MetricNames.ROCKSDB_BLOB_GC_NUM_FILES_TOTAL,
+                () -> tickerValues(TickerType.BLOB_DB_GC_NUM_FILES).sum());
+        gauge(
+                MetricNames.ROCKSDB_TOTAL_BLOB_FILE_SIZE_TOTAL,
+                () ->
+                        allRocksDBStatistics()
+                                .mapToLong(RocksDBStatistics::getTotalBlobFileSize)
+                                .sum());
+        gauge(
+                MetricNames.ROCKSDB_LIVE_BLOB_FILE_SIZE_TOTAL,
+                () ->
+                        allRocksDBStatistics()
+                                .mapToLong(RocksDBStatistics::getLiveBlobFileSize)
+                                .sum());
 
         // Fine-grained memory metrics - track memory usage by component type
         gauge(

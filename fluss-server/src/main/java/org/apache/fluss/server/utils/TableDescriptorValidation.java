@@ -148,6 +148,7 @@ public class TableDescriptorValidation {
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
         checkRocksDBMemory(tableConf, hasPrimaryKey);
+        checkRocksDBBlob(tableConf, hasPrimaryKey);
         checkKvValueLayout(tableConf, hasPrimaryKey);
         checkKvValueEncoding(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
@@ -377,6 +378,16 @@ public class TableDescriptorValidation {
                                     .key()));
         }
 
+        if (!currentTable.hasPrimaryKey()) {
+            for (String blobKey : ROCKSDB_BLOB_TABLE_OPTION_KEYS) {
+                if (tableKeysToChange.contains(blobKey)) {
+                    throw new InvalidAlterTableException(
+                            String.format(
+                                    "'%s' can only be altered on primary key tables.", blobKey));
+                }
+            }
+        }
+
         // Standby replica is only applicable to primary key tables
         if (tableKeysToChange.contains(ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED.key())
                 && !currentTable.hasPrimaryKey()) {
@@ -419,6 +430,19 @@ public class TableDescriptorValidation {
         }
     }
 
+    private static final List<String> ROCKSDB_BLOB_TABLE_OPTION_KEYS =
+            Collections.unmodifiableList(
+                    Arrays.asList(
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPRESSION_TYPE.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_ENABLED.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE.key(),
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL.key()));
+
     private static void checkRocksDBMemory(Configuration tableConf, boolean hasPrimaryKey) {
         tableConf
                 .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
@@ -430,6 +454,95 @@ public class TableDescriptorValidation {
                                                 "'%s' must be positive and is only supported for primary key tables.",
                                                 ConfigOptions
                                                         .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
+                                                        .key()));
+                            }
+                        });
+    }
+
+    private static void checkRocksDBBlob(Configuration tableConf, boolean hasPrimaryKey) {
+        if (!hasPrimaryKey) {
+            for (String blobKey : ROCKSDB_BLOB_TABLE_OPTION_KEYS) {
+                if (tableConf.containsKey(blobKey)) {
+                    throw new InvalidConfigException(
+                            String.format(
+                                    "'%s' is only supported for primary key tables.", blobKey));
+                }
+            }
+            return;
+        }
+
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE)
+                .ifPresent(
+                        value -> {
+                            if (value.getBytes() < 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be non-negative.",
+                                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE
+                                                        .key()));
+                            }
+                        });
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE)
+                .ifPresent(
+                        value -> {
+                            if (value.getBytes() <= 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be positive.",
+                                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE
+                                                        .key()));
+                            }
+                        });
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF)
+                .ifPresent(
+                        value -> {
+                            if (!Double.isFinite(value) || value < 0.0 || value > 1.0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be finite and in [0.0, 1.0].",
+                                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF
+                                                        .key()));
+                            }
+                        });
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD)
+                .ifPresent(
+                        value -> {
+                            if (!Double.isFinite(value) || value < 0.0 || value > 1.0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be finite and in [0.0, 1.0].",
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD
+                                                        .key()));
+                            }
+                        });
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE)
+                .ifPresent(
+                        value -> {
+                            if (value.getBytes() < 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be non-negative.",
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE
+                                                        .key()));
+                            }
+                        });
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL)
+                .ifPresent(
+                        value -> {
+                            if (value < 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be non-negative.",
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL
                                                         .key()));
                             }
                         });
