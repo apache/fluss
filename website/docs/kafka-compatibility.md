@@ -163,7 +163,7 @@ are not stored in row fields. `_kafka_value` is the conversion target described 
 | `_kafka_key` | `BYTES` | Kafka record key. |
 | `_kafka_headers` | `MAP<STRING, BYTES>` | Kafka headers; the last value wins for duplicate names. |
 | `_kafka_metadata` | `ROW<timestamp TIMESTAMP_LTZ(3), timestamp_type INT, partition INT>` | Input timestamp, timestamp type, and requested partition. |
-| `_kafka_rescue` | Nullable `STRING` | Compact JSON for unknown or unconvertible fields and flat-layout system-name conflicts. |
+| `_kafka_rescue` | Nullable `STRING` or nullable `VARIANT` | Rescued fields as compact JSON (`STRING`) or a binary Parquet Variant object (`VARIANT`). |
 
 The metadata ROW must use the field names, order, and types shown above; the ROW and its fields
 must be nullable. Timestamp type is `-1` when absent, `0` for CreateTime, or `1` for LogAppendTime.
@@ -172,8 +172,14 @@ this ROW.
 
 Use the optional `_kafka_rescue` column to retain JSON fields that cannot be mapped to the table
 schema for later inspection. It stores unknown fields, values that cannot be converted to the
-declared type, and fields whose names conflict with system columns in the flat layout as compact
-JSON. When a value cannot be converted, the corresponding table field is set to null while valid
+declared type, and fields whose names conflict with system columns in the flat layout.
+When a value cannot be converted, the corresponding table field is set to null while valid
 fields are preserved. Without `_kafka_rescue`, these errors cause conversion to fail. Invalid JSON
 and non-object roots always fail conversion. The column is null for binary/string conversion or
 when there is nothing to rescue.
+
+With `_kafka_rescue VARIANT`, object keys are sorted by their UTF-8 bytes. Field names and string
+values must be valid UTF-8. Numbers that do not fit in an integer or a decimal with up to 38 digits
+of precision and a scale from 0 to 38 must fit in a finite double and may lose precision. The
+encoded metadata and value are each limited to 16 MiB, including their headers. If the rescued
+fields violate these constraints, conversion of the record fails.

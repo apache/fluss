@@ -27,9 +27,14 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.variant.Variant;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -134,10 +139,13 @@ class KafkaCompiledWritePlanCacheTest {
         assertThat(compileCount).hasValue(4);
     }
 
-    @Test
-    void testConcurrentColdCompileReusesDecoderWithoutSharingRecordState() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConcurrentColdCompileReusesDecoderWithoutSharingRecordState(boolean variantRescue)
+            throws Exception {
         KafkaCompiledWritePlanCache cache = new KafkaCompiledWritePlanCache(10);
-        TableInfo tableInfo = tableInfo("orders", 1L, 1, "v1");
+        DataType rescueType = variantRescue ? DataTypes.VARIANT() : DataTypes.STRING();
+        TableInfo tableInfo = tableInfo("orders", 1L, 1, "v1", rescueType);
         AtomicInteger compileCount = new AtomicInteger();
         CountDownLatch compilerStarted = new CountDownLatch(1);
         CountDownLatch releaseCompiler = new CountDownLatch(1);
@@ -167,8 +175,12 @@ class KafkaCompiledWritePlanCacheTest {
                                                                             StandardCharsets
                                                                                     .UTF_8)));
                                     assertThat(decoded.valueFields()).containsExactly(id);
+                                    String rescued = "{\"extra\":" + id + "}";
                                     assertThat(decoded.rescue())
-                                            .isEqualTo("{\"extra\":" + id + "}");
+                                            .isEqualTo(
+                                                    variantRescue
+                                                            ? Variant.fromJson(rescued)
+                                                            : BinaryString.fromString(rescued));
                                     return plan;
                                 }));
             }
@@ -229,12 +241,21 @@ class KafkaCompiledWritePlanCacheTest {
 
     private static TableInfo tableInfo(
             String tableName, long tableId, int schemaId, String propertyValue) {
+        return tableInfo(tableName, tableId, schemaId, propertyValue, DataTypes.STRING());
+    }
+
+    private static TableInfo tableInfo(
+            String tableName,
+            long tableId,
+            int schemaId,
+            String propertyValue,
+            DataType rescueType) {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
                                 Schema.newBuilder()
                                         .column("id", DataTypes.INT())
-                                        .column("_kafka_rescue", DataTypes.STRING())
+                                        .column("_kafka_rescue", rescueType)
                                         .column("_kafka_key", DataTypes.BYTES())
                                         .build())
                         .distributedBy(1)

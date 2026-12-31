@@ -68,7 +68,8 @@ public final class KafkaTableSchema {
                     DataTypes.FIELD("timestamp", DataTypes.TIMESTAMP_LTZ(3)),
                     DataTypes.FIELD("timestamp_type", DataTypes.INT()),
                     DataTypes.FIELD("partition", DataTypes.INT()));
-    private static final DataType RESCUE_TYPE = DataTypes.STRING();
+    private static final DataType RESCUE_STRING_TYPE = DataTypes.STRING();
+    private static final DataType RESCUE_VARIANT_TYPE = DataTypes.VARIANT();
     private static final DataType BINARY_VALUE_TYPE = DataTypes.BYTES();
     private static final DataType STRING_VALUE_TYPE = DataTypes.STRING();
 
@@ -186,7 +187,7 @@ public final class KafkaTableSchema {
             throw invalid("table.kafka.convert.key.type requires _kafka_key BYTES.");
         }
         int headersPosition = validateSystemColumnType(rowType, HEADERS_COLUMN, HEADERS_TYPE);
-        int rescuePosition = validateSystemColumnType(rowType, RESCUE_COLUMN, RESCUE_TYPE);
+        int rescuePosition = validateRescueColumnType(rowType);
         int metadataPosition = validateSystemColumnType(rowType, METADATA_COLUMN, METADATA_TYPE);
 
         List<Integer> valuePositions = new ArrayList<>();
@@ -345,6 +346,24 @@ public final class KafkaTableSchema {
         }
     }
 
+    private static int validateRescueColumnType(RowType rowType) {
+        int position = rowType.getFieldIndex(RESCUE_COLUMN);
+        if (position >= 0) {
+            DataType type = rowType.getTypeAt(position);
+            // Leave NOT NULL diagnostics to the shared nullable-field check.
+            DataType nullableType = type.isNullable() ? type : type.copy(true);
+            if (!equalsIgnoreFieldDescriptionsAndIds(RESCUE_STRING_TYPE, nullableType)
+                    && !equalsIgnoreFieldDescriptionsAndIds(RESCUE_VARIANT_TYPE, nullableType)) {
+                throw invalid(
+                        RESCUE_COLUMN
+                                + " must be STRING or VARIANT, but was "
+                                + type.asSummaryString()
+                                + ".");
+            }
+        }
+        return position;
+    }
+
     private static int validateSystemColumnType(
             RowType rowType, String columnName, DataType expectedType) {
         int position = rowType.getFieldIndex(columnName);
@@ -411,6 +430,12 @@ public final class KafkaTableSchema {
      */
     public int rescuePosition() {
         return rescuePosition;
+    }
+
+    /** Returns the declared rescue column type, or null when the column is absent. */
+    @Nullable
+    public DataType rescueType() {
+        return rescuePosition >= 0 ? rowType.getTypeAt(rescuePosition) : null;
     }
 
     @Override

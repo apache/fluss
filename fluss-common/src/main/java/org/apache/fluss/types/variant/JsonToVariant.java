@@ -21,12 +21,14 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonFactory;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonParser;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonToken;
+import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.utils.ByteArraySlice;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,22 +38,43 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Parses strict JSON into the Parquet Variant binary representation. */
 @Internal
-final class JsonToVariant {
+public final class JsonToVariant {
 
     private static final JsonFactory JSON_FACTORY =
             new JsonFactory().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
-    private JsonToVariant() {}
+    private final byte[] metadata;
+    private final Map<String, Integer> ids = new HashMap<>();
+
+    private JsonToVariant(FieldNames fieldNames) {
+        List<String> dictionary = new ArrayList<>(fieldNames.sortedNames);
+        metadata = VariantUtil.buildMetadata(dictionary);
+        for (int i = 0; i < dictionary.size(); i++) {
+            ids.put(dictionary.get(i), i);
+        }
+    }
+
+    /**
+     * Encodes a JSON tree directly, sharing one sorted field-name dictionary across all objects.
+     *
+     * @throws IllegalArgumentException if a node is not a JSON value or exceeds Variant limits
+     */
+    public static Variant fromJsonNode(JsonNode root) {
+        checkArgument(root != null && !root.isMissingNode(), "Expected a JSON value.");
+        FieldNames names = new FieldNames();
+        names.collect(root);
+        JsonToVariant encoder = new JsonToVariant(names);
+        return new Variant(encoder.metadata, encoder.encodeValue(root));
+    }
 
     /**
      * Parses one JSON value, pre-registering names so nested values share stable dictionary IDs.
      */
     static Variant parse(String json) {
-        Set<String> names = new TreeSet<>(VariantUtil::compareFieldNames);
+        FieldNames names = new FieldNames();
         try {
             try (JsonParser parser = JSON_FACTORY.createParser(json)) {
                 int depth = 0;
-                int nameBytes = 0;
                 boolean hasRoot = false;
                 JsonToken token;
                 while ((token = parser.nextToken()) != null) {
@@ -64,35 +87,60 @@ final class JsonToVariant {
                     } else if (token.isStructEnd()) {
                         depth--;
                     } else if (token == JsonToken.FIELD_NAME) {
-                        String name = parser.currentName();
-                        byte[] encodedName = VariantUtil.encodeUtf8(name);
-                        if (names.add(name)) {
-                            nameBytes =
-                                    VariantUtil.checkComponentSize(
-                                            (long) nameBytes + encodedName.length);
-                            VariantUtil.checkComponentSize(3L + names.size() + nameBytes);
-                        }
+                        names.add(parser.currentName());
                     }
                 }
                 checkArgument(hasRoot, "Expected a JSON value.");
             }
-            List<String> dictionary = new ArrayList<>(names);
-            byte[] metadata = VariantUtil.buildMetadata(dictionary);
-            Map<String, Integer> ids = new HashMap<>();
-            for (int i = 0; i < dictionary.size(); i++) {
-                ids.put(dictionary.get(i), i);
-            }
+            JsonToVariant encoder = new JsonToVariant(names);
             try (JsonParser parser = JSON_FACTORY.createParser(json)) {
                 parser.nextToken();
-                return new Variant(metadata, parseValue(parser, metadata, ids));
+                return new Variant(encoder.metadata, encoder.parseValue(parser));
             }
         } catch (IOException e) {
             throw new IllegalArgumentException("Invalid JSON value", e);
         }
     }
 
-    private static byte[] parseValue(JsonParser parser, byte[] metadata, Map<String, Integer> ids)
-            throws IOException {
+    private byte[] encodeValue(JsonNode node) {
+        if (node.isObject()) {
+            List<Integer> fieldIds = new ArrayList<>(node.size());
+            List<ByteArraySlice> fields = new ArrayList<>(node.size());
+            int fieldBytes = 0;
+            Iterator<Map.Entry<String, JsonNode>> entries = node.fields();
+            while (entries.hasNext()) {
+                Map.Entry<String, JsonNode> entry = entries.next();
+                fieldIds.add(ids.get(entry.getKey()));
+                fieldBytes = addField(fields, fieldBytes, encodeValue(entry.getValue()));
+            }
+            return VariantUtil.encodeObject(metadata, fieldIds, fields);
+        } else if (node.isArray()) {
+            List<byte[]> elements = new ArrayList<>(node.size());
+            int elementBytes = 0;
+            for (JsonNode element : node) {
+                elementBytes = addElement(elements, elementBytes, encodeValue(element));
+            }
+            return VariantUtil.encodeArray(elements);
+        } else if (node.isTextual()) {
+            return VariantUtil.encodeString(VariantUtil.encodeUtf8(node.textValue()));
+        } else if (node.isNull()) {
+            return VariantUtil.encodeNull();
+        } else if (node.isBoolean()) {
+            return VariantUtil.encodeBoolean(node.booleanValue());
+        } else if (node.isNumber()) {
+            if (node.isIntegralNumber()) {
+                return node.canConvertToLong()
+                        ? encodeInteger(node.longValue())
+                        : encodeDecimalOrDouble(new BigDecimal(node.bigIntegerValue()));
+            }
+            return node.isBigDecimal()
+                    ? encodeDecimalOrDouble(node.decimalValue())
+                    : encodeFiniteDouble(node.doubleValue());
+        }
+        throw new IllegalArgumentException("Unsupported JSON node type: " + node.getNodeType());
+    }
+
+    private byte[] parseValue(JsonParser parser) throws IOException {
         switch (parser.currentToken()) {
             case START_OBJECT:
                 List<Integer> fieldIds = new ArrayList<>();
@@ -101,22 +149,14 @@ final class JsonToVariant {
                 while (parser.nextToken() != JsonToken.END_OBJECT) {
                     fieldIds.add(ids.get(parser.currentName()));
                     parser.nextToken();
-                    fields.add(ByteArraySlice.wrap(parseValue(parser, metadata, ids)));
-                    fieldBytes =
-                            VariantUtil.checkComponentSize(
-                                    (long) fieldBytes + fields.get(fields.size() - 1).length());
-                    VariantUtil.checkComponentSize(3L + 2L * fields.size() + fieldBytes);
+                    fieldBytes = addField(fields, fieldBytes, parseValue(parser));
                 }
                 return VariantUtil.encodeObject(metadata, fieldIds, fields);
             case START_ARRAY:
                 List<byte[]> elements = new ArrayList<>();
                 int elementBytes = 0;
                 while (parser.nextToken() != JsonToken.END_ARRAY) {
-                    elements.add(parseValue(parser, metadata, ids));
-                    elementBytes =
-                            VariantUtil.checkComponentSize(
-                                    (long) elementBytes + elements.get(elements.size() - 1).length);
-                    VariantUtil.checkComponentSize(3L + elements.size() + elementBytes);
+                    elementBytes = addElement(elements, elementBytes, parseValue(parser));
                 }
                 return VariantUtil.encodeArray(elements);
             case VALUE_STRING:
@@ -135,30 +175,89 @@ final class JsonToVariant {
         }
     }
 
+    private static int addField(List<ByteArraySlice> fields, int fieldBytes, byte[] value) {
+        fields.add(ByteArraySlice.wrap(value));
+        int size = VariantUtil.checkComponentSize((long) fieldBytes + value.length);
+        VariantUtil.checkComponentSize(3L + 2L * fields.size() + size);
+        return size;
+    }
+
+    private static int addElement(List<byte[]> elements, int elementBytes, byte[] value) {
+        elements.add(value);
+        int size = VariantUtil.checkComponentSize((long) elementBytes + value.length);
+        VariantUtil.checkComponentSize(3L + elements.size() + size);
+        return size;
+    }
+
     private static byte[] encodeNumber(String text) {
         if (text.indexOf('e') < 0 && text.indexOf('E') < 0) {
             if (text.indexOf('.') < 0) {
                 try {
-                    long value = Long.parseLong(text);
-                    if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
-                        return VariantUtil.encodeByte((byte) value);
-                    } else if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
-                        return VariantUtil.encodeShort((short) value);
-                    } else if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
-                        return VariantUtil.encodeInt((int) value);
-                    }
-                    return VariantUtil.encodeLong(value);
+                    return encodeInteger(Long.parseLong(text));
                 } catch (NumberFormatException ignored) {
                     // Larger JSON integers can still be represented exactly as Variant decimals.
                 }
             }
             BigDecimal decimal = new BigDecimal(text);
-            if (decimal.precision() <= 38 && decimal.scale() <= 38) {
+            if (fitsDecimal(decimal)) {
                 return VariantUtil.encodeDecimal(decimal);
             }
         }
-        double value = Double.parseDouble(text);
+        return encodeFiniteDouble(Double.parseDouble(text));
+    }
+
+    private static byte[] encodeInteger(long value) {
+        if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
+            return VariantUtil.encodeByte((byte) value);
+        } else if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
+            return VariantUtil.encodeShort((short) value);
+        } else if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+            return VariantUtil.encodeInt((int) value);
+        }
+        return VariantUtil.encodeLong(value);
+    }
+
+    private static byte[] encodeDecimalOrDouble(BigDecimal decimal) {
+        return fitsDecimal(decimal)
+                ? VariantUtil.encodeDecimal(decimal)
+                : encodeFiniteDouble(decimal.doubleValue());
+    }
+
+    private static boolean fitsDecimal(BigDecimal decimal) {
+        // A negative scale would require expanding the exponent to store a Variant decimal.
+        return decimal.scale() >= 0 && decimal.precision() <= 38 && decimal.scale() <= 38;
+    }
+
+    private static byte[] encodeFiniteDouble(double value) {
         checkArgument(Double.isFinite(value), "JSON number is outside the Variant numeric range.");
         return VariantUtil.encodeDouble(value);
+    }
+
+    private static final class FieldNames {
+        private final Set<String> sortedNames = new TreeSet<>(VariantUtil::compareFieldNames);
+        private int nameBytes;
+
+        private void collect(JsonNode node) {
+            if (node.isObject()) {
+                Iterator<Map.Entry<String, JsonNode>> entries = node.fields();
+                while (entries.hasNext()) {
+                    Map.Entry<String, JsonNode> entry = entries.next();
+                    add(entry.getKey());
+                    collect(entry.getValue());
+                }
+            } else if (node.isArray()) {
+                for (JsonNode element : node) {
+                    collect(element);
+                }
+            }
+        }
+
+        private void add(String name) {
+            byte[] encodedName = VariantUtil.encodeUtf8(name);
+            if (sortedNames.add(name)) {
+                nameBytes = VariantUtil.checkComponentSize((long) nameBytes + encodedName.length);
+                VariantUtil.checkComponentSize(3L + sortedNames.size() + nameBytes);
+            }
+        }
     }
 }

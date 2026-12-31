@@ -40,8 +40,10 @@ import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -65,7 +67,10 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import javax.annotation.Nullable;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -80,9 +85,11 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 /** Verifies DDL-discovered JSON writes and native Arrow readback. */
 class KafkaJsonProduceITCase {
@@ -113,14 +120,25 @@ class KafkaJsonProduceITCase {
                     .setTabletServerListeners("FLUSS://localhost:0,KAFKA://localhost:0")
                     .build();
 
+    private static Stream<Arguments> layoutsAndRescueTypes() {
+        return Stream.of(
+                arguments("flat", null),
+                arguments("flat", DataTypes.STRING()),
+                arguments("flat", DataTypes.VARIANT()),
+                arguments("nested", null),
+                arguments("nested", DataTypes.STRING()),
+                arguments("nested", DataTypes.VARIANT()));
+    }
+
     @ParameterizedTest
-    @CsvSource({"flat,false", "flat,true", "nested,false", "nested,true"})
-    void testScalarComplexAndNullValuesRoundTripThroughBothTopicNames(String layout, boolean rescue)
-            throws Exception {
-        TablePath path = TablePath.of(DATABASE, "json_round_trip_" + layout + "_" + rescue);
+    @MethodSource("layoutsAndRescueTypes")
+    void testScalarComplexAndNullValuesRoundTripThroughBothTopicNames(
+            String layout, @Nullable DataType rescueType) throws Exception {
+        boolean rescue = rescueType != null;
+        TablePath path = TablePath.of(DATABASE, "json_round_trip_" + layout + "_" + rescueType);
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
-            create(admin, path, descriptor(layout, rescue));
+            create(admin, path, descriptor(layout, rescueType));
             try (KafkaProducer<byte[], byte[]> producer = producer()) {
                 for (int i = 0; i < 3; i++) {
                     String topic = i == 0 ? path.toString() : path.getTableName();
@@ -191,13 +209,9 @@ class KafkaJsonProduceITCase {
                             assertThat(row.getBytes(0)).isEqualTo(KEY);
                             int headersPosition =
                                     layout.equals("nested") ? 2 : 1 + VALUE_TYPE.getFieldCount();
-                            if (rescue) {
+                            if (rescueType != null) {
                                 if (index == 0) {
-                                    assertThat(row.getString(headersPosition).toString())
-                                            .isEqualTo(
-                                                    "{\"extra\":null,\"_kafka_key\":42,"
-                                                            + "\"amount\":\"bad\","
-                                                            + "\"items\":[{\"extra\":[1,null,2],\"quantity\":\"bad\"},null]}");
+                                    assertRescuedFields(row, headersPosition, rescueType);
                                 } else {
                                     assertThat(row.isNullAt(headersPosition)).isTrue();
                                 }
@@ -221,13 +235,21 @@ class KafkaJsonProduceITCase {
     }
 
     @ParameterizedTest
-    @CsvSource({"flat,false", "flat,true", "nested,false", "nested,true"})
-    void testInvalidBatchIsAtomicAndOtherPartitionsStillAppend(String layout, boolean rescue)
-            throws Exception {
-        TablePath path = TablePath.of(DATABASE, "json_atomicity_" + layout + "_" + rescue);
+    @MethodSource("layoutsAndRescueTypes")
+    void testInvalidBatchIsAtomicAndOtherPartitionsStillAppend(
+            String layout, @Nullable DataType rescueType) throws Exception {
+        TablePath path = TablePath.of(DATABASE, "json_atomicity_" + layout + "_" + rescueType);
+        String invalid;
+        if (rescueType == null) {
+            invalid = "{\"items\":[{\"quantity\":\"bad\"}]}";
+        } else if (rescueType.equals(DataTypes.VARIANT())) {
+            invalid = "{\"extra\":1e400}";
+        } else {
+            invalid = "{\"extra\":[";
+        }
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Admin admin = connection.getAdmin()) {
-            create(admin, path, descriptor(layout, rescue));
+            create(admin, path, descriptor(layout, rescueType));
             ServerNode node = CLUSTER.getTabletServerNodes("KAFKA").get(0);
             try (Socket socket = new Socket(node.host(), node.port());
                     KafkaProducer<byte[], byte[]> producer = producer()) {
@@ -236,12 +258,7 @@ class KafkaJsonProduceITCase {
                                 socket,
                                 path.toString(),
                                 MemoryRecords.withRecords(
-                                        Compression.NONE,
-                                        record(json(1000)),
-                                        record(
-                                                rescue
-                                                        ? "{\"extra\":["
-                                                        : "{\"items\":[{\"quantity\":\"bad\"}]}")),
+                                        Compression.NONE, record(json(1000)), record(invalid)),
                                 MemoryRecords.withRecords(
                                         Compression.NONE,
                                         record(json(7)),
@@ -293,7 +310,7 @@ class KafkaJsonProduceITCase {
     void testNestedBusinessKeyIsDistinctFromKafkaRecordKey() throws Exception {
         TablePath path = TablePath.of(DATABASE, "json_nested_business_key");
         TableDescriptor descriptor =
-                TableDescriptor.builder(descriptor("nested", true))
+                TableDescriptor.builder(descriptor("nested", DataTypes.STRING()))
                         .schema(
                                 Schema.newBuilder()
                                         .column(KafkaTableSchema.KEY_COLUMN, DataTypes.BYTES())
@@ -341,7 +358,7 @@ class KafkaJsonProduceITCase {
         byte[] value = bytes("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":\"five\"}");
         String rescued = "{\"d\":4,\"e\":\"five\"}";
         TableDescriptor descriptor =
-                TableDescriptor.builder(descriptor("flat", true))
+                TableDescriptor.builder(descriptor("flat", DataTypes.STRING()))
                         .schema(
                                 Schema.newBuilder()
                                         .column("a", DataTypes.INT())
@@ -430,6 +447,17 @@ class KafkaJsonProduceITCase {
         }
     }
 
+    private static void assertRescuedFields(InternalRow row, int position, DataType rescueType) {
+        String expected =
+                "{\"extra\":null,\"_kafka_key\":42,\"amount\":\"bad\","
+                        + "\"items\":[{\"extra\":[1,null,2],\"quantity\":\"bad\"},null]}";
+        if (rescueType.equals(DataTypes.VARIANT())) {
+            assertThat(row.getVariant(position)).isEqualTo(Variant.fromJson(expected));
+        } else {
+            assertThat(row.getString(position).toString()).isEqualTo(expected);
+        }
+    }
+
     private static int valueId(InternalRow row, String layout) {
         return layout.equals("nested")
                 ? row.getRow(1, VALUE_TYPE.getFieldCount()).getInt(0)
@@ -454,7 +482,7 @@ class KafkaJsonProduceITCase {
                 + "}";
     }
 
-    private static TableDescriptor descriptor(String layout, boolean rescue) {
+    private static TableDescriptor descriptor(String layout, @Nullable DataType rescueType) {
         Schema.Builder schema =
                 Schema.newBuilder().column(KafkaTableSchema.KEY_COLUMN, DataTypes.BYTES());
         if (layout.equals("nested")) {
@@ -464,8 +492,8 @@ class KafkaJsonProduceITCase {
                 schema.column(VALUE_TYPE.getFieldNames().get(i), VALUE_TYPE.getTypeAt(i));
             }
         }
-        if (rescue) {
-            schema.column(KafkaTableSchema.RESCUE_COLUMN, DataTypes.STRING());
+        if (rescueType != null) {
+            schema.column(KafkaTableSchema.RESCUE_COLUMN, rescueType);
         }
         schema.column(
                 KafkaTableSchema.HEADERS_COLUMN,

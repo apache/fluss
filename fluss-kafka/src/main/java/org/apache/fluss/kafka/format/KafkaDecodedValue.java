@@ -32,10 +32,10 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @NotThreadSafe
 public final class KafkaDecodedValue {
     private final Object[] valueFields;
-    @Nullable private final String rescue;
+    @Nullable private final Object rescue;
 
     /** Wraps the projected fields without copying their potentially borrowed storage. */
-    public KafkaDecodedValue(Object[] valueFields, @Nullable String rescue) {
+    public KafkaDecodedValue(Object[] valueFields, @Nullable Object rescue) {
         this.valueFields = checkNotNull(valueFields);
         this.rescue = rescue;
     }
@@ -45,9 +45,12 @@ public final class KafkaDecodedValue {
         return valueFields;
     }
 
-    /** Returns rescued JSON, or null when no fields were rescued. */
+    /**
+     * Returns the internal rescue value, a {@code BinaryString} for STRING or a {@code Variant} for
+     * VARIANT, or null when no fields were rescued.
+     */
     @Nullable
-    public String rescue() {
+    public Object rescue() {
         return rescue;
     }
 
