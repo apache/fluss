@@ -19,11 +19,12 @@ package org.apache.fluss.spark
 
 import org.apache.fluss.client.table.writer.{AppendResult, TableWriter}
 import org.apache.fluss.config.Configuration
+import org.apache.fluss.exception.InvalidPartitionException
 import org.apache.fluss.metadata.{Schema, TableDescriptor, TablePath}
 import org.apache.fluss.row.{BinaryString, GenericRow, InternalRow}
 import org.apache.fluss.spark.row.SparkAsFlussRow
 import org.apache.fluss.spark.util.TestUtils.{createGenericRow, FLUSS_ROWTYPE}
-import org.apache.fluss.spark.write.{FlussDataWriter, FlussWriterCommitMessage}
+import org.apache.fluss.spark.write.{FlussAppendDataWriter, FlussDataWriter, FlussWriterCommitMessage}
 import org.apache.fluss.types.DataTypes
 
 import org.apache.spark.sql.catalyst.{InternalRow => SparkInternalRow}
@@ -90,6 +91,37 @@ class SparkWriteTest extends FlussSparkTestBase {
     assertThat(nestedRow.getFieldCount).isEqualTo(2)
     assertThat(nestedRow.getLong(0)).isEqualTo(123L)
     assertThat(nestedRow.getString(1).toString).isEqualTo("apache fluss")
+  }
+
+  test("Fluss Write: timestamp partition names must represent the stored value exactly") {
+    val name = scopedTableName("timestamp_precision")
+    val path = createTablePath(name)
+    val schema =
+      Schema.newBuilder().column("id", DataTypes.INT()).column("pt", DataTypes.TIMESTAMP(3)).build()
+    withTable(name) {
+      createFlussTable(
+        path,
+        TableDescriptor.builder().schema(schema).partitionedBy("pt").distributedBy(1).build())
+      intercept[InvalidPartitionException] {
+        sql(s"ALTER TABLE $name ADD PARTITION (pt='1970-01-01 00:00:00.123456')")
+      }
+      Seq(123456L, -62167219200000000L).foreach {
+        micros =>
+          val writer = FlussAppendDataWriter(
+            path,
+            SparkConversions.toSparkDataType(schema.getRowType),
+            conn.getConfiguration)
+          try {
+            intercept[InvalidPartitionException](writer.write(SparkInternalRow(1, micros)))
+          } finally {
+            writer.abort()
+          }
+      }
+      assert(admin.listPartitionInfos(path).get().isEmpty)
+      sql(s"INSERT INTO $name VALUES (1, TIMESTAMP_NTZ '1969-12-31 23:59:59.999')")
+      assert(
+        admin.listPartitionInfos(path).get().get(0).getPartitionName == "1969-12-31-23-59-59_999")
+    }
   }
 
   test("Fluss Write: log table") {

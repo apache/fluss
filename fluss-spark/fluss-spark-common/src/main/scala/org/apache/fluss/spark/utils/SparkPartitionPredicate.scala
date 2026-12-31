@@ -17,13 +17,22 @@
 
 package org.apache.fluss.spark.utils
 
-import org.apache.fluss.metadata.TableInfo
+import org.apache.fluss.client.admin.Admin
+import org.apache.fluss.exception.{InvalidPartitionException, UnknownServerException}
+import org.apache.fluss.metadata.{PartitionInfo, TableInfo}
 import org.apache.fluss.predicate.{PartitionPredicateVisitor, Predicate => FlussPredicate, PredicateBuilder}
+import org.apache.fluss.row.GenericRow
+import org.apache.fluss.spark.catalog.SparkPartitionCodec
+import org.apache.fluss.types.{DataTypeFamily, RowType}
 import org.apache.fluss.utils.PartitionUtils
 
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 
+import java.time.DateTimeException
+import java.util.concurrent.ExecutionException
+
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 /** Extracts a partition-key predicate and prunes the partition list at planning time. */
 object SparkPartitionPredicate {
@@ -38,10 +47,11 @@ object SparkPartitionPredicate {
 
     val rowType = PartitionUtils.partitionRowType(tableInfo)
     val onlyPartitionKeys = new PartitionPredicateVisitor(partitionKeys)
+    val converter =
+      new SparkPredicateConverter(rowType, Some(tableInfo.getTableConfig.getLogFormat))
 
-    val flussPredicates = predicates.map {
-      sparkPredicate => (sparkPredicate, SparkPredicateConverter.convert(rowType, sparkPredicate))
-    }
+    val flussPredicates =
+      predicates.map(sparkPredicate => (sparkPredicate, converter.convert(sparkPredicate)))
 
     val (partitionPairs, nonPartitionPairs) = flussPredicates.partition {
       case (_, predicateOpt) =>
@@ -58,6 +68,67 @@ object SparkPartitionPredicate {
     (nonPartitionPredicates, partitionPredicate)
   }
 
+  // A server that evaluates the predicate parses every key, including old Spark numeric
+  // dates. With an older server the same parsing happens in the Java client instead.
+  private[spark] def tryList(
+      admin: Admin,
+      tableInfo: TableInfo,
+      predicate: FlussPredicate): Either[ExecutionException, Seq[PartitionInfo]] = {
+    try {
+      Right(admin.listPartitionInfosByPredicate(tableInfo, predicate, false).get().asScala.toSeq)
+    } catch {
+      case e: ExecutionException if isPartitionParseFailure(e.getCause) => Left(e)
+    }
+  }
+
+  private def isPartitionParseFailure(cause: Throwable): Boolean = cause match {
+    case e: UnknownServerException =>
+      Option(e.getMessage).exists(_.contains("Failed to parse partition '"))
+    case _: NumberFormatException | _: DateTimeException | _: IndexOutOfBoundsException => true
+    case e: IllegalArgumentException =>
+      Option(e.getMessage).exists(_.startsWith("Invalid boolean partition value"))
+    case _ => false
+  }
+
+  private[spark] def listMatching(
+      admin: Admin,
+      tableInfo: TableInfo,
+      predicate: FlussPredicate): Seq[PartitionInfo] = {
+    tryList(admin, tableInfo, predicate) match {
+      case Right(partitions) => partitions
+      case Left(error) =>
+        val rowType = PartitionUtils.partitionRowType(tableInfo)
+        // Only temporal keys can have a legacy Spark encoding that Fluss cannot parse.
+        if (!rowType.getFields.asScala.exists(_.getType.is(DataTypeFamily.DATETIME))) throw error
+        val partitions = admin.listPartitionInfos(tableInfo.getTablePath).get().asScala
+        partitions.filter {
+          partition =>
+            val values = partition.getResolvedPartitionSpec.getPartitionValues
+            val row =
+              try {
+                partitionRow(values.asScala.toSeq, rowType)
+              } catch {
+                case NonFatal(e) =>
+                  throw new InvalidPartitionException(
+                    s"Failed to parse partition '${partition.getPartitionName}' of table '${tableInfo.getTablePath}': ${e.getMessage}")
+                    .initCause(e)
+              }
+            predicate.test(row)
+        }.toSeq
+    }
+  }
+
+  private def partitionRow(values: Seq[String], rowType: RowType): GenericRow = {
+    val row = new GenericRow(values.size)
+    values.indices.foreach {
+      i =>
+        row.setField(
+          i,
+          SparkPartitionCodec.parsePartitionValue(values(i), rowType.getTypeAt(i).getTypeRoot))
+    }
+    row
+  }
+
   /**
    * Tests whether a partition (described by its ordered partition values) matches the given
    * predicate. Returns true when no predicate is provided.
@@ -71,6 +142,6 @@ object SparkPartitionPredicate {
       case Some(_) if partitionValues.isEmpty => true
       case Some(predicate) =>
         val rowType = PartitionUtils.partitionRowType(tableInfo)
-        predicate.test(PartitionUtils.toPartitionRow(partitionValues.asJava, rowType))
+        predicate.test(partitionRow(partitionValues, rowType))
     }
 }

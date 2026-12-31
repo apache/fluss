@@ -17,32 +17,44 @@
 
 package org.apache.fluss.spark.catalog
 
-import org.apache.fluss.metadata.PartitionSpec
+import org.apache.fluss.exception.InvalidPartitionException
+import org.apache.fluss.metadata.{PartitionInfo, PartitionSpec}
+import org.apache.fluss.predicate.PredicateBuilder
+import org.apache.fluss.spark.utils.{SparkPartitionPredicate, SparkPredicateConverter}
+import org.apache.fluss.utils.PartitionUtils
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, SpecificInternalRow}
-import org.apache.spark.sql.catalyst.types._
 import org.apache.spark.sql.connector.catalog.SupportsPartitionManagement
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.unsafe.types.UTF8String
 
 import java.util
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
 
 trait SupportsFlussPartitionManagement extends AbstractSparkTable with SupportsPartitionManagement {
-  import SupportsFlussPartitionManagement._
 
   override def partitionSchema(): StructType = _partitionSchema
 
-  override def createPartition(ident: InternalRow, properties: util.Map[String, String]): Unit = {
-    val partitionSpec = toPartitionSpec(ident, partitionSchema())
-    admin.createPartition(tableInfo.getTablePath, partitionSpec, false).get()
-  }
+  private lazy val codec = new SparkPartitionCodec(tableInfo, partitionSchema())
+
+  override def createPartition(ident: InternalRow, properties: util.Map[String, String]): Unit =
+    admin.createPartition(tableInfo.getTablePath, codec.encode(ident), false).get()
+
+  override def partitionExists(ident: InternalRow): Boolean =
+    matchingPartitions(partitionSchema().fieldNames, ident).hasNext
 
   override def dropPartition(ident: InternalRow): Boolean = {
-    val partitionSpec = toPartitionSpec(ident, partitionSchema())
-    admin.dropPartition(tableInfo.getTablePath, partitionSpec, false).get()
+    val matches = matchingPartitions(partitionSchema().fieldNames, ident)
+    if (!matches.hasNext) {
+      return false
+    }
+    val target = matches.next()
+    if (matches.hasNext) {
+      ambiguousPartition(target, matches.next())
+    }
+    codec.validateDrop(target.getPartitionSpec)
+    admin.dropPartition(tableInfo.getTablePath, target.getPartitionSpec, false).get()
     true
   }
 
@@ -59,67 +71,84 @@ trait SupportsFlussPartitionManagement extends AbstractSparkTable with SupportsP
   override def listPartitionIdentifiers(
       names: Array[String],
       ident: InternalRow): Array[InternalRow] = {
-    assert(
-      names.length == ident.numFields,
-      s"Number of partition names (${names.length}) must be equal to " +
-        s"the number of partition values (${ident.numFields})."
-    )
-    val schema = partitionSchema()
-    assert(
-      names.forall(fieldName => schema.fieldNames.contains(fieldName)),
-      s"Some partition names ${names.mkString("[", ", ", "]")} don't belong to " +
-        s"the partition schema '${schema.sql}'."
-    )
-
-    val flussPartitionRows = admin
-      .listPartitionInfos(tableInfo.getTablePath)
-      .get()
-      .asScala
-      .map(p => toInternalRow(p.getPartitionSpec, schema))
-
-    val indexes = names.map(schema.fieldIndex)
-    val dataTypes = names.map(schema(_).dataType)
-    val currentRow = new GenericInternalRow(new Array[Any](names.length))
-    flussPartitionRows.filter {
-      partRow =>
-        for (i <- names.indices) {
-          currentRow.values(i) = partRow.get(indexes(i), dataTypes(i))
-        }
-        currentRow == ident
-    }.toArray
-  }
-}
-
-object SupportsFlussPartitionManagement {
-  private def toInternalRow(
-      partitionSpec: PartitionSpec,
-      partitionSchema: StructType): InternalRow = {
-    val row = new SpecificInternalRow(partitionSchema)
-    for ((field, i) <- partitionSchema.fields.zipWithIndex) {
-      val partValue = partitionSpec.getSpecMap.get(field.name)
-      val value = field.dataType match {
-        case dt =>
-          // TODO Support more types when needed.
-          PhysicalDataType(field.dataType) match {
-            case PhysicalBooleanType => partValue.toBoolean
-            case PhysicalIntegerType => partValue.toInt
-            case PhysicalDoubleType => partValue.toDouble
-            case PhysicalFloatType => partValue.toFloat
-            case PhysicalLongType => partValue.toLong
-            case PhysicalShortType => partValue.toShort
-            case _: PhysicalStringType => UTF8String.fromString(partValue)
-          }
-      }
-      row.update(i, value)
+    val matches = mutable.LinkedHashMap.empty[InternalRow, PartitionInfo]
+    matchingPartitions(names, ident).foreach {
+      partition =>
+        val row = codec.decode(partition.getPartitionSpec)
+        matches.put(row, partition).foreach(previous => ambiguousPartition(previous, partition))
     }
-    row
+    matches.keys.toArray
   }
 
-  private def toPartitionSpec(row: InternalRow, partitionSchema: StructType): PartitionSpec = {
-    val map = partitionSchema.fields.zipWithIndex.map {
-      case (field, idx) =>
-        (field.name, row.get(idx, field.dataType).toString)
-    }.toMap
-    new PartitionSpec(map.asJava)
+  private def ambiguousPartition(first: PartitionInfo, second: PartitionInfo): Nothing =
+    throw new InvalidPartitionException(
+      s"Partitions '${first.getPartitionName}' and '${second.getPartitionName}' " +
+        s"of ${tableInfo.getTablePath} have the same Spark partition identifier.")
+
+  private def matchingPartitions(
+      names: Array[String],
+      ident: InternalRow): Iterator[PartitionInfo] = {
+    val path = tableInfo.getTablePath
+    val values = codec.lookupValues(names, ident)
+    if (values.isEmpty) {
+      return admin.listPartitionInfos(path).get().asScala.iterator
+    }
+
+    // Use one typed request for non-enumerable encodings or several multi-valued keys.
+    // Recheck the physical values before a destructive operation, as parsing can be lossy.
+    val candidates =
+      if (
+        values.values.exists(_.names.isEmpty) ||
+        values.values.count(_.names.size > 1) > 1
+      ) {
+        val rowType = PartitionUtils.partitionRowType(tableInfo)
+        val converter =
+          new SparkPredicateConverter(rowType, Some(tableInfo.getTableConfig.getLogFormat))
+        val predicates = values.iterator.map {
+          case (name, value) => converter.compare(rowType.getFieldIndex(name), "=", value.literal)
+        }.toList
+        SparkPartitionPredicate
+          .tryList(admin, tableInfo, PredicateBuilder.and(predicates.asJava))
+          .toOption
+      } else None
+
+    candidates.map(_.iterator).getOrElse(listBySpec(values)).filter {
+      partition =>
+        val raw = partition.getPartitionSpec.getSpecMap
+        values.forall { case (name, value) => value.matches(raw.get(name)) }
+    }
+  }
+
+  private def listBySpec(
+      values: Map[String, SparkPartitionCodec.PartitionValue]): Iterator[PartitionInfo] = {
+    val path = tableInfo.getTablePath
+    val fixed = values.collect {
+      case (name, value) if value.names.size == 1 => name -> value.names.head
+    }
+    // A legacy temporal key can prevent predicate evaluation. Keep the remaining exact filters
+    // and expand only one set of aliases to avoid a Cartesian product of requests.
+    val aliases = values.filter(_._2.names.size > 1)
+    val filters = if (aliases.isEmpty) {
+      Iterator.single(fixed)
+    } else {
+      val (name, value) = aliases.minBy(_._2.names.size)
+      value.names.iterator.map(raw => fixed + (name -> raw))
+    }
+    filters.flatMap {
+      filter =>
+        if (filter.isEmpty) admin.listPartitionInfos(path).get().asScala.iterator
+        else {
+          admin
+            .listPartitionInfos(path, new PartitionSpec(filter.asJava))
+            .get()
+            .asScala
+            .iterator
+            .filter {
+              partition =>
+                val raw = partition.getPartitionSpec.getSpecMap
+                filter.forall { case (key, value) => raw.get(key) == value }
+            }
+        }
+    }
   }
 }

@@ -135,10 +135,10 @@ abstract class AbstractSplitPlanner(
   }
 
   protected lazy val partitionInfos: Seq[PartitionInfo] = {
-    val infos = (partitionPruningPredicate match {
-      case Some(predicate) => admin.listPartitionInfosByPredicate(tableInfo, predicate, false).get()
-      case None => admin.listPartitionInfos(tablePath).get()
-    }).asScala.toSeq
+    val infos = partitionPruningPredicate match {
+      case Some(predicate) => SparkPartitionPredicate.listMatching(admin, tableInfo, predicate)
+      case None => admin.listPartitionInfos(tablePath).get().asScala.toSeq
+    }
     // Fail fast if any partition's bucket count differs from the table-level count.
     // Per-partition bucket count rescale (ALTER bucket.num) is not yet supported in Spark.
     val tableBucketCount = tableInfo.getNumBuckets

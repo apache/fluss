@@ -17,8 +17,11 @@
 
 package org.apache.fluss.spark
 
-import org.apache.fluss.metadata.{TableChange, TablePath}
+import org.apache.fluss.exception.InvalidPartitionException
+import org.apache.fluss.metadata.{PartitionSpec, Schema, TableChange, TableDescriptor, TablePath}
+import org.apache.fluss.row.{GenericRow, TimestampLtz, TimestampNtz}
 import org.apache.fluss.spark.read.{FlussAppendScan, FlussMetrics, FlussScan}
+import org.apache.fluss.types.{DataType, DataTypeChecks, DataTypes}
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -28,6 +31,8 @@ import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV
 import org.assertj.core.api.Assertions.assertThat
 
 import java.util.Collections
+
+import scala.collection.JavaConverters._
 
 class SparkLogTableReadTest extends FlussSparkTestBase {
 
@@ -114,6 +119,123 @@ class SparkLogTableReadTest extends FlussSparkTestBase {
         sql(s"SELECT COUNT(address) FROM $DEFAULT_DATABASE.$testTableName"),
         Row(8L) :: Nil
       )
+    }
+  }
+
+  test("Spark Read: both signs of zero match on a table with legacy date partitions") {
+    val table = scopedTableName("signed_zero")
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, dt DATE, v DOUBLE) PARTITIONED BY (dt, v)")
+      val legacy = new PartitionSpec(Map("dt" -> "20454", "v" -> "1_0").asJava)
+      admin.createPartition(createTablePath(table), legacy, false).get()
+      sql(s"""INSERT INTO $table VALUES
+             |(1, DATE '2026-01-02', CAST('-0.0' AS DOUBLE)),
+             |(2, DATE '2026-01-03', CAST('0.0' AS DOUBLE))""".stripMargin)
+      val query = sql(s"SELECT id FROM $table WHERE v = 0D")
+      checkAnswer(query, Seq(Row(1), Row(2)))
+      assert(partitionPredicate(query).isDefined)
+      checkAnswer(sql(s"SELECT id FROM $table WHERE v < 0D"), Nil)
+      checkAnswer(sql(s"SELECT id FROM $table WHERE v IN (0D, 2D)"), Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("Spark Read: timestamp partition pruning uses the value visible to Spark") {
+    Seq(
+      (9, TimestampNtz.fromMillis(123L, 456789), "123456"),
+      (3, TimestampNtz.fromMicros(123456L), "123")
+    ).foreach {
+      case (precision, timestamp, fraction) =>
+        withTimestampPartition(DataTypes.TIMESTAMP(precision), timestamp) {
+          table =>
+            val literal = s"TIMESTAMP_NTZ '1970-01-01 00:00:00.$fraction'"
+            val query = sql(s"SELECT id FROM $table WHERE pt = $literal")
+            checkAnswer(query, Seq(Row(1)))
+            assert(partitionPredicate(query).isDefined)
+            checkAnswer(sql(s"SELECT id FROM $table WHERE pt > $literal"), Nil)
+            if (precision == 3) {
+              val original = "'1970-01-01 00:00:00.123456'"
+              checkAnswer(sql(s"SELECT id FROM $table WHERE pt = TIMESTAMP_NTZ $original"), Nil)
+              intercept[InvalidPartitionException](
+                sql(s"ALTER TABLE $table DROP PARTITION (pt=$original)"))
+            }
+        }
+    }
+  }
+
+  test("Spark DDL: a legacy millisecond partition shares its identifier with a new write") {
+    withTimestampPartition(DataTypes.TIMESTAMP(3), TimestampNtz.fromMicros(123456L)) {
+      table =>
+        val path = createTablePath(table)
+        val literal = "'1970-01-01 00:00:00.123'"
+        val spec = s"PARTITION (pt=$literal)"
+        sql(s"ALTER TABLE $table ADD IF NOT EXISTS $spec")
+        assert(admin.listPartitionInfos(path).get().size() == 1)
+        assert(sql(s"SHOW PARTITIONS $table $spec").collect().length == 1)
+        sql(s"INSERT INTO $table VALUES (2, TIMESTAMP_NTZ $literal)")
+        intercept[InvalidPartitionException](sql(s"SHOW PARTITIONS $table"))
+        intercept[InvalidPartitionException](sql(s"ALTER TABLE $table DROP $spec"))
+        assert(admin.listPartitionInfos(path).get().size() == 2)
+        checkAnswer(
+          sql(s"SELECT id FROM $table WHERE pt = TIMESTAMP_NTZ $literal"),
+          Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("Spark Read: old year-zero rows cannot be filtered by their year-one partition name") {
+    withTimestampPartition(DataTypes.TIMESTAMP(6), TimestampNtz.fromMicros(-62167219200000000L)) {
+      table =>
+        checkAnswer(
+          sql(s"SELECT id FROM $table WHERE pt = TIMESTAMP_NTZ '0000-01-01 00:00:00'"),
+          Seq(Row(1)))
+        checkAnswer(
+          sql(s"SELECT id FROM $table WHERE pt = TIMESTAMP_NTZ '0001-01-01 00:00:00'"),
+          Nil)
+    }
+  }
+
+  test("Spark Read: an LTZ year-of-era alias must not select or delete an earlier instant") {
+    withSQLConf("spark.sql.session.timeZone" -> "UTC") {
+      withTimestampPartition(
+        DataTypes.TIMESTAMP_LTZ(6),
+        TimestampLtz.fromEpochMicros(-62167219200000001L)) {
+        table =>
+          val alias = "'0002-12-31 23:59:59.999999'"
+          checkAnswer(sql(s"SELECT id FROM $table WHERE pt = TIMESTAMP $alias"), Nil)
+          checkAnswer(
+            sql(s"SELECT id FROM $table WHERE pt < TIMESTAMP '0002-01-01 00:00:00'"),
+            Seq(Row(1)))
+          intercept[InvalidPartitionException](
+            sql(s"ALTER TABLE $table DROP PARTITION (pt=$alias)"))
+          checkAnswer(sql(s"SELECT id FROM $table"), Seq(Row(1)))
+      }
+    }
+  }
+
+  // Use the native writer to reproduce existing registrations independently of Spark's checks.
+  private def withTimestampPartition(
+      tpe: DataType,
+      timestamp: AnyRef)(body: String => Unit): Unit = {
+    val table = scopedTableName(s"timestamp_read_${DataTypeChecks.getPrecision(tpe)}")
+    val path = createTablePath(table)
+    withTable(table) {
+      val schema = Schema
+        .newBuilder()
+        .column("id", DataTypes.INT())
+        .column("pt", tpe)
+        .build()
+      createFlussTable(
+        path,
+        TableDescriptor.builder().schema(schema).partitionedBy("pt").distributedBy(1).build())
+      val source = loadFlussTable(path)
+      try {
+        val writer = source.newAppend().createWriter()
+        val result = writer.append(GenericRow.of(Int.box(1), timestamp))
+        writer.flush()
+        result.get()
+      } finally {
+        source.close()
+      }
+      body(table)
     }
   }
 
@@ -573,6 +695,33 @@ class SparkLogTableReadTest extends FlussSparkTestBase {
         scan.toBatch.planInputPartitions()
       }
       assert(error.getMessage.contains("has bucket count 1 but the table-level count is 2"))
+    }
+  }
+
+  test("Spark Read: IN and second precision prune old bucket counts before validation") {
+    val first = "TIMESTAMP_NTZ '2026-01-01 00:00:00'"
+    val next = "TIMESTAMP_NTZ '2026-01-02 00:00:00'"
+    val last = "TIMESTAMP_NTZ '2026-01-03 00:00:00'"
+    Seq(
+      (DataTypes.DOUBLE(), "9D", "1D", "pt IN (0D, 1D)"),
+      (DataTypes.TIMESTAMP(3), first, next, s"pt IN ($next, $last)"),
+      (DataTypes.TIMESTAMP(0), first, next, s"pt = $next")
+    ).zipWithIndex.foreach {
+      case ((tpe, oldValue, newValue, filter), i) =>
+        val table = scopedTableName(s"bucket_pruning_$i")
+        val path = createTablePath(table)
+        withTable(table) {
+          val schema = Schema.newBuilder().column("id", DataTypes.INT()).column("pt", tpe).build()
+          createFlussTable(
+            path,
+            TableDescriptor.builder().schema(schema).partitionedBy("pt").distributedBy(1).build())
+          sql(s"INSERT INTO $table VALUES (1, $oldValue)")
+          admin
+            .alterTable(path, Collections.singletonList(TableChange.modifyBucketCount(2)), false)
+            .get()
+          sql(s"INSERT INTO $table VALUES (2, $newValue)")
+          checkAnswer(sql(s"SELECT id FROM $table WHERE $filter"), Seq(Row(2)))
+        }
     }
   }
 
