@@ -366,7 +366,8 @@ impl Cluster {
                 table_metadata.created_time,
                 table_metadata.modified_time,
             )
-            .with_bucket_count_epoch(table_metadata.bucket_count_epoch.unwrap_or(0));
+            .with_bucket_count_epoch(table_metadata.bucket_count_epoch.unwrap_or(0))
+            .with_remote_data_dir(table_metadata.remote_data_dir);
             // A bucket is listed only once it has had a leader, but a non-partitioned table
             // never changes `bucket.num`.
             if !table_info.is_partitioned() && table_info.num_buckets > 0 {

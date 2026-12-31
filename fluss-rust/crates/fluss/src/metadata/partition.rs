@@ -288,6 +288,7 @@ pub struct PartitionInfo {
     partition_id: PartitionId,
     partition_spec: ResolvedPartitionSpec,
     bucket_count: i32,
+    remote_data_dir: Option<String>,
 }
 
 impl PartitionInfo {
@@ -296,6 +297,7 @@ impl PartitionInfo {
             partition_id,
             partition_spec,
             bucket_count: 0,
+            remote_data_dir: None,
         }
     }
 
@@ -308,6 +310,11 @@ impl PartitionInfo {
     /// built with [`Self::new`] has 0 until [`Self::with_bucket_count`].
     pub fn get_bucket_count(&self) -> i32 {
         self.bucket_count
+    }
+
+    /// The server-assigned data directory for this partition, if reported.
+    pub fn get_remote_data_dir(&self) -> Option<&str> {
+        self.remote_data_dir.as_deref()
     }
 
     /// Get the partition id. The id is globally unique in the Fluss cluster.
@@ -332,7 +339,7 @@ impl PartitionInfo {
         PbPartitionInfo {
             partition_id: self.partition_id,
             partition_spec: self.partition_spec.to_pb(),
-            remote_data_dir: None,
+            remote_data_dir: self.remote_data_dir.clone(),
             bucket_count: (self.bucket_count > 0).then_some(self.bucket_count),
         }
     }
@@ -341,6 +348,7 @@ impl PartitionInfo {
         Self {
             partition_id: pb.partition_id,
             partition_spec: ResolvedPartitionSpec::from_pb(&pb.partition_spec),
+            remote_data_dir: pb.remote_data_dir.clone(),
             bucket_count: pb.bucket_count.filter(|count| *count > 0).unwrap_or(0),
         }
     }
@@ -497,9 +505,13 @@ mod tests {
         .unwrap();
         let info = PartitionInfo::new(42, spec);
 
-        let pb = info.to_pb();
+        let mut pb = info.to_pb();
+        assert_eq!(PartitionInfo::from_pb(&pb).get_remote_data_dir(), None);
+        pb.remote_data_dir = Some("s3://bucket-b/path".to_string());
         let restored = PartitionInfo::from_pb(&pb);
 
+        assert_eq!(restored.get_remote_data_dir(), Some("s3://bucket-b/path"));
+        assert_eq!(restored.to_pb().remote_data_dir, pb.remote_data_dir);
         assert_eq!(info.get_partition_id(), restored.get_partition_id());
         assert_eq!(info.get_partition_name(), restored.get_partition_name());
     }
