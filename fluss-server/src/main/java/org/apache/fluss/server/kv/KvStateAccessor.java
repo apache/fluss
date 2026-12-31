@@ -34,6 +34,11 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -48,6 +53,7 @@ public final class KvStateAccessor {
     private final boolean historicalPartition;
     private final KvKeyLayout keyLayout;
     @Nullable private final KvVisibilityFilter visibilityFilter;
+    @Nullable private final Map<Key, byte[]> prefetchedValues;
 
     KvStateAccessor(
             KvPreWriteBuffer preWriteBuffer,
@@ -55,6 +61,17 @@ public final class KvStateAccessor {
             boolean historicalPartition,
             KvKeyLayout keyLayout,
             @Nullable KvVisibilityFilter visibilityFilter) {
+        this(preWriteBuffer, rocksDBKv, historicalPartition, keyLayout, visibilityFilter, null);
+    }
+
+    private KvStateAccessor(
+            KvPreWriteBuffer preWriteBuffer,
+            RocksDBKv rocksDBKv,
+            boolean historicalPartition,
+            KvKeyLayout keyLayout,
+            @Nullable KvVisibilityFilter visibilityFilter,
+            @Nullable Map<Key, byte[]> prefetchedValues) {
+        this.prefetchedValues = prefetchedValues;
         this.keyLayout = keyLayout;
         this.preWriteBuffer = preWriteBuffer;
         this.rocksDBKv = rocksDBKv;
@@ -152,6 +169,41 @@ public final class KvStateAccessor {
                 : null;
     }
 
+    /** Returns whether a buffered value or delete already determines the local state. */
+    boolean containsBufferedKey(Key key) {
+        return preWriteBuffer.get(key) != null;
+    }
+
+    /**
+     * Loads distinct RocksDB misses for a write batch. Buffered values and deletes are excluded.
+     * Callers must hold the KV write lock through prefetch and application, and recheck the buffer
+     * before using a saved result so earlier mutations in the batch remain visible.
+     */
+    KvStateAccessor prefetchRocksDBValues(Set<Key> keys) throws IOException {
+        List<Key> missingKeys = new ArrayList<>();
+        List<byte[]> encodedKeys = new ArrayList<>();
+        for (Key key : keys) {
+            if (preWriteBuffer.get(key) == null) {
+                missingKeys.add(key);
+                encodedKeys.add(key.get());
+            }
+        }
+        Map<Key, byte[]> values = new HashMap<>();
+        if (!missingKeys.isEmpty()) {
+            List<byte[]> results = rocksDBKv.multiGet(encodedKeys);
+            for (int i = 0; i < missingKeys.size(); i++) {
+                values.put(missingKeys.get(i), results.get(i));
+            }
+        }
+        return new KvStateAccessor(
+                preWriteBuffer,
+                rocksDBKv,
+                historicalPartition,
+                keyLayout,
+                visibilityFilter,
+                values);
+    }
+
     /** Adds an insert mutation to the prewrite buffer. */
     public void insert(Key key, byte[] value, long logOffset) {
         if (historicalPartition) {
@@ -201,7 +253,10 @@ public final class KvStateAccessor {
     }
 
     private KvStateLookupResult lookupRocksDB(Key key) throws IOException {
-        byte[] value = rocksDBKv.get(key.get());
+        byte[] value =
+                prefetchedValues != null && prefetchedValues.containsKey(key)
+                        ? prefetchedValues.get(key)
+                        : rocksDBKv.get(key.get());
         if (value == null) {
             return KvStateLookupResult.notFound();
         }

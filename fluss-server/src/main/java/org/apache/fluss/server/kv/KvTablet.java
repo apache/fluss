@@ -114,6 +114,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
@@ -255,7 +256,8 @@ public final class KvTablet {
             boolean skipUnchangedUpsert,
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             @Nullable KvVisibilityFilter visibilityFilter,
-            @Nullable DeletionVectorManager deletionVectorManager) {
+            @Nullable DeletionVectorManager deletionVectorManager,
+            BooleanSupplier batchOldValueLookupEnabled) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -327,7 +329,8 @@ public final class KvTablet {
                         skipUnchangedUpsert,
                         keyLayout,
                         kvValueLayout,
-                        deletionVectorManager != null);
+                        deletionVectorManager != null,
+                        batchOldValueLookupEnabled);
         this.rocksDBStatistics = rocksDBStatistics;
         this.deletionVectorManager = deletionVectorManager;
         this.autoIncrementManager = autoIncrementManager;
@@ -391,6 +394,64 @@ public final class KvTablet {
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
                 null,
+                null,
+                null);
+    }
+
+    @VisibleForTesting
+    static KvTablet create(
+            PhysicalTablePath tablePath,
+            TableBucket tableBucket,
+            LogTablet logTablet,
+            File kvTabletDir,
+            Configuration serverConf,
+            TabletServerMetricGroup serverMetricGroup,
+            BufferAllocator arrowBufferAllocator,
+            MemorySegmentPool memorySegmentPool,
+            KvFormat kvFormat,
+            RowMerger rowMerger,
+            ArrowCompressionInfo arrowCompressionInfo,
+            SchemaGetter schemaGetter,
+            ChangelogImage changelogImage,
+            RateLimiter sharedRateLimiter,
+            @Nullable Cache sharedBlockCache,
+            @Nullable WriteBufferManager sharedWriteBufferManager,
+            RocksDBStatisticsRegistry statisticsRegistry,
+            @Nullable RocksDBMemoryManager managedMemory,
+            KvFlushScheduler kvFlushScheduler,
+            Scheduler deletionVectorScheduler,
+            @Nullable Runnable flushCompleteListener,
+            AutoIncrementManager autoIncrementManager,
+            Clock clock,
+            TableInfo tableInfo,
+            @Nullable KvValueTagSpec valueTagSpec)
+            throws IOException {
+        return create(
+                tablePath,
+                tableBucket,
+                logTablet,
+                kvTabletDir,
+                serverConf,
+                serverMetricGroup,
+                arrowBufferAllocator,
+                memorySegmentPool,
+                kvFormat,
+                rowMerger,
+                arrowCompressionInfo,
+                schemaGetter,
+                changelogImage,
+                sharedRateLimiter,
+                sharedBlockCache,
+                sharedWriteBufferManager,
+                statisticsRegistry,
+                managedMemory,
+                kvFlushScheduler,
+                deletionVectorScheduler,
+                flushCompleteListener,
+                autoIncrementManager,
+                clock,
+                tableInfo,
+                valueTagSpec,
                 null);
     }
 
@@ -419,7 +480,8 @@ public final class KvTablet {
             AutoIncrementManager autoIncrementManager,
             Clock clock,
             TableInfo tableInfo,
-            @Nullable KvValueTagSpec valueTagSpec)
+            @Nullable KvValueTagSpec valueTagSpec,
+            @Nullable BooleanSupplier batchOldValueLookupEnabled)
             throws IOException {
         TableConfig tableConfig = tableInfo.getTableConfig();
         PrefixLayout prefixLayout = null;
@@ -463,7 +525,8 @@ public final class KvTablet {
                 clock,
                 tableConfig,
                 prefixLayout,
-                valueTagSpec);
+                valueTagSpec,
+                batchOldValueLookupEnabled);
     }
 
     @VisibleForTesting
@@ -517,6 +580,7 @@ public final class KvTablet {
                 clock,
                 tableConfig,
                 null,
+                null,
                 null);
     }
 
@@ -548,9 +612,12 @@ public final class KvTablet {
             Clock clock,
             TableConfig tableConfig,
             @Nullable PrefixLayout prefixLayout,
-            @Nullable KvValueTagSpec valueTagSpec)
+            @Nullable KvValueTagSpec valueTagSpec,
+            @Nullable BooleanSupplier batchOldValueLookupEnabled)
             throws IOException {
         checkNotNull(tableConfig, "tableConfig must not be null.");
+        boolean initialBatchOldValueLookupEnabled =
+                serverConf.get(ConfigOptions.KV_WRITE_BATCH_OLD_VALUE_LOOKUP_ENABLED);
         boolean historicalPartition =
                 HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName());
         checkArgument(
@@ -707,7 +774,10 @@ public final class KvTablet {
                     tableConfig.isUpsertSkipUnchanged(),
                     projectedValueCodec,
                     valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter(),
-                    deletionVectorManager);
+                    deletionVectorManager,
+                    batchOldValueLookupEnabled == null
+                            ? () -> initialBatchOldValueLookupEnabled
+                            : batchOldValueLookupEnabled);
         } catch (RuntimeException | Error e) {
             IOUtils.closeQuietly(deletionVectorManager);
             IOUtils.closeQuietly(kv);
@@ -763,6 +833,7 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
+                null,
                 null,
                 null);
     }

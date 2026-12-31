@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
@@ -29,11 +30,21 @@ import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.Key;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 
+import io.github.fluss_contrib.rocksdb.RocksDB;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -41,14 +52,14 @@ import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link KvStateAccessor}. */
 class KvStateAccessorTest {
 
-    private final RocksDBKv rocksDBKv = mock(RocksDBKv.class);
+    private final RocksDBResourceContainer options =
+            new RocksDBResourceContainer(new Configuration(), null);
+    private final TestingRocksDBKv rocksDBKv = new TestingRocksDBKv(options);
     private final KvStateAccessor stateAccessor =
             new KvStateAccessor(
                     new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
@@ -65,6 +76,16 @@ class KvStateAccessorTest {
             (key, value) -> valueDecoder.decodeValue(value);
     private final Key key = stateAccessor.encodeKey(new byte[] {1}, "20240107");
 
+    @BeforeAll
+    static void loadLibrary() {
+        RocksDB.loadLibrary();
+    }
+
+    @AfterEach
+    void closeOptions() throws Exception {
+        options.close();
+    }
+
     @Test
     void testReusesSavedValueWithoutRocksDBLookup() throws Exception {
         BinaryValue savedValue = binaryValue("saved");
@@ -72,7 +93,8 @@ class KvStateAccessorTest {
         assertThat(stateAccessor.lookup(key, localValueDecoder, () -> savedValue))
                 .isSameAs(savedValue);
         assertThat(stateAccessor.lookup(key, localValueDecoder, () -> null)).isNull();
-        verifyNoInteractions(rocksDBKv);
+        assertThat(rocksDBKv.pointReads).isEmpty();
+        assertThat(rocksDBKv.batchReads).isEmpty();
     }
 
     @Test
@@ -96,7 +118,8 @@ class KvStateAccessorTest {
         stateAccessor.delete(key, 1L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
         assertThat(stateAccessor.lookup(key, localValueDecoder, savedLookup)).isNull();
         assertThat(stateAccessor.lookup(key, localValueDecoder, null)).isNull();
-        verifyNoInteractions(rocksDBKv);
+        assertThat(rocksDBKv.pointReads).isEmpty();
+        assertThat(rocksDBKv.batchReads).isEmpty();
     }
 
     @Test
@@ -123,13 +146,14 @@ class KvStateAccessorTest {
     void testLocalLookupPreservesMissingAndDeletedStates() throws Exception {
         BinaryValue value = binaryValue("local");
         byte[] encodedValue = ValueEncoder.forLayout(KvValueLayout.TAGGED).encodeValue(value, 1L);
-        when(rocksDBKv.get(key.get()))
-                .thenReturn(null, HistoricalKvTombstone.encode(0L), encodedValue);
 
         // The local probe must schedule lake lookup only for a true miss, not a tombstone.
         assertThat(stateAccessor.lookupLocal(key)).isEqualTo(KvStateLookupResult.notFound());
+        rocksDBKv.pointResult = HistoricalKvTombstone.encode(0L);
         assertThat(stateAccessor.lookupLocal(key)).isEqualTo(KvStateLookupResult.deleted());
+        rocksDBKv.pointResult = encodedValue;
         assertThat(stateAccessor.lookup(key, localValueDecoder, null)).isEqualTo(value);
+        assertThat(rocksDBKv.pointReads).containsExactly(key, key, key);
     }
 
     @Test
@@ -160,6 +184,69 @@ class KvStateAccessorTest {
                 .containsExactly(KvNamespace.DATA.id(), (byte) 7);
         assertThat(primaryKey.position()).isEqualTo(1);
         assertThat(primaryKey.limit()).isEqualTo(2);
+    }
+
+    @Test
+    void testPrefetchExcludesBufferedValuesAndDeletesAndPreservesMisses() throws Exception {
+        Key buffered = Key.of(new byte[] {2});
+        Key deleted = Key.of(new byte[] {3});
+        Key missing = Key.of(new byte[] {4});
+        byte[] stored = new byte[] {10};
+        stateAccessor.update(buffered, new byte[] {20}, 0L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
+        stateAccessor.delete(deleted, 1L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
+        rocksDBKv.batchResults = Arrays.asList(stored, null);
+        KvStateAccessor batch =
+                stateAccessor.prefetchRocksDBValues(
+                        new LinkedHashSet<>(Arrays.asList(key, buffered, deleted, missing, key)));
+        assertThat(batch.lookupLocal(key).value()).isSameAs(stored);
+        assertThat(batch.lookupLocal(missing)).isEqualTo(KvStateLookupResult.notFound());
+        assertThat(batch.lookupLocal(buffered).value()).containsExactly((byte) 20);
+        assertThat(batch.lookupLocal(deleted).isDeleted()).isTrue();
+        stateAccessor.delete(key, 2L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
+        assertThat(batch.lookupLocal(key).isDeleted()).isTrue();
+        assertThat(rocksDBKv.batchReads).containsExactly(Arrays.asList(key, missing));
+        assertThat(rocksDBKv.pointReads).isEmpty();
+    }
+
+    @Test
+    void testPrefetchPropagatesReadErrors() {
+        rocksDBKv.failMultiGet = true;
+        assertThatThrownBy(() -> stateAccessor.prefetchRocksDBValues(Collections.singleton(key)))
+                .isInstanceOf(IOException.class)
+                .hasMessage("read failed");
+        assertThat(rocksDBKv.batchReads).containsExactly(Collections.singletonList(key));
+        assertThat(rocksDBKv.pointReads).isEmpty();
+    }
+
+    private static final class TestingRocksDBKv extends RocksDBKv {
+        private final List<Key> pointReads = new ArrayList<>();
+        private final List<List<Key>> batchReads = new ArrayList<>();
+        private byte[] pointResult;
+        private List<byte[]> batchResults = Collections.emptyList();
+        private boolean failMultiGet;
+
+        private TestingRocksDBKv(RocksDBResourceContainer options) {
+            super(options, null, null, null, null, 0, 0, 0, 0L, Integer.MAX_VALUE);
+        }
+
+        @Override
+        public byte[] get(byte[] key) {
+            pointReads.add(Key.of(key));
+            return pointResult;
+        }
+
+        @Override
+        public List<byte[]> multiGet(List<byte[]> keys) throws IOException {
+            List<Key> batch = new ArrayList<>();
+            for (byte[] key : keys) {
+                batch.add(Key.of(key));
+            }
+            batchReads.add(batch);
+            if (failMultiGet) {
+                throw new IOException("read failed");
+            }
+            return batchResults;
+        }
     }
 
     private static BinaryValue binaryValue(String value) {
