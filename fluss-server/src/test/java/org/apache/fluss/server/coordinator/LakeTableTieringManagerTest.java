@@ -453,6 +453,56 @@ class LakeTableTieringManagerTest {
         assertThat(tableTieringManager.requestTable()).isNull();
     }
 
+    @Test
+    void testStaleRoundIsFencedAfterDisableAndEnable() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        TableInfo tableInfo = createTableInfo(tableId, tablePath, Duration.ofSeconds(10));
+        tableTieringManager.addNewLakeTable(tableInfo);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 1);
+
+        tableTieringManager.removeLakeTable(tableId);
+        tableTieringManager.addNewLakeTable(tableInfo);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 2);
+
+        // the round started before disabling must be fenced by the new epoch
+        assertThatThrownBy(
+                        () ->
+                                tableTieringManager.finishTableTiering(
+                                        tableId, 1, false, TieringStats.UNKNOWN))
+                .isInstanceOf(FencedTieringEpochException.class)
+                .hasMessage(
+                        "The tiering epoch %d is not match current epoch %d in coordinator for table %d.",
+                        1, 2, tableId);
+    }
+
+    @Test
+    void testTableReEnabledWhilePendingIsHandedOutOnce() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        TableInfo tableInfo = createTableInfo(tableId, tablePath, Duration.ofSeconds(10));
+        tableTieringManager.addNewLakeTable(tableInfo);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitValue(
+                () ->
+                        tableTieringManager.getPendingTablesCount() == 1
+                                ? Optional.of(true)
+                                : Optional.empty(),
+                Duration.ofSeconds(10),
+                "pending");
+
+        tableTieringManager.removeLakeTable(tableId);
+        assertThat(tableTieringManager.getPendingTablesCount()).isEqualTo(0);
+        tableTieringManager.addNewLakeTable(tableInfo);
+        assertThat(tableTieringManager.requestTable()).isNull();
+
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 2);
+        assertThat(tableTieringManager.requestTable()).isNull();
+    }
+
     private TableInfo createTableInfo(long tableId, TablePath tablePath, Duration freshness) {
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()

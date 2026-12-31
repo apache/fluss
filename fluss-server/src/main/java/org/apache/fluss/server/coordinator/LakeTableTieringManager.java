@@ -132,6 +132,10 @@ public class LakeTableTieringManager implements AutoCloseable {
     // cache table_id -> table tiering epoch
     private final Map<Long, Long> tableTierEpoch;
 
+    // table_id -> last tiering epoch, retained across datalake disable/enable so that rounds
+    // started before disabling cannot be accepted after the table is re-enabled
+    private final Map<Long, Long> lastTieringEpoch;
+
     // table_id -> result snapshot of the last completed tiering round
     private final Map<Long, LastTieringResult> lastTieringResult;
 
@@ -185,6 +189,7 @@ public class LakeTableTieringManager implements AutoCloseable {
         this.lakeTieringServiceTimeoutChecker.scheduleWithFixedDelay(
                 this::checkTieringServiceTimeout, 0, 15, TimeUnit.SECONDS);
         this.tableTierEpoch = new HashMap<>();
+        this.lastTieringEpoch = new HashMap<>();
         this.lastTieringResult = new HashMap<>();
         this.delayedTieringByTableId = new HashMap<>();
         this.tableFailureCounters = new HashMap<>();
@@ -237,7 +242,7 @@ public class LakeTableTieringManager implements AutoCloseable {
         tableLakeFreshness.put(
                 tableId, tableInfo.getTableConfig().getDataLakeFreshness().toMillis());
         lastTieringResult.put(tableId, LastTieringResult.initial(lastTieredTime));
-        tableTierEpoch.put(tableId, 0L);
+        tableTierEpoch.put(tableId, lastTieringEpoch.getOrDefault(tableId, 0L));
 
         // register table-level metrics
         registerTableMetrics(tableId, tableInfo.getTablePath());
@@ -342,7 +347,12 @@ public class LakeTableTieringManager implements AutoCloseable {
                     tieringMetricGroup.removeTableLakeTieringMetricGroup(tableId);
                     tieringStates.remove(tableId);
                     liveTieringTableIds.remove(tableId);
-                    tableTierEpoch.remove(tableId);
+                    Long epoch = tableTierEpoch.remove(tableId);
+                    if (epoch != null) {
+                        lastTieringEpoch.put(tableId, epoch);
+                    }
+                    // Drop any stale pending entry so re-enabling cannot hand out the table twice
+                    pendingTieringTables.remove(tableId);
                     // Remove and cancel the delayed tiering task if present
                     DelayedTiering delayedTiering = delayedTieringByTableId.remove(tableId);
                     if (delayedTiering != null) {
@@ -425,19 +435,19 @@ public class LakeTableTieringManager implements AutoCloseable {
         return inWriteLock(
                 lock,
                 () -> {
-                    Long tableId = pendingTieringTables.poll();
-                    // now no any pending table, return directly
-                    if (tableId == null) {
-                        return null;
+                    Long tableId;
+                    while ((tableId = pendingTieringTables.poll()) != null) {
+                        TablePath tablePath = tablePaths.get(tableId);
+                        // skip tables that were dropped or are no longer pending
+                        if (tablePath == null
+                                || tieringStates.get(tableId) != TieringState.Pending) {
+                            continue;
+                        }
+                        doHandleStateChange(tableId, TieringState.Tiering);
+                        long tieringEpoch = tableTierEpoch.get(tableId);
+                        return new LakeTieringTableInfo(tableId, tablePath, tieringEpoch);
                     }
-                    TablePath tablePath = tablePaths.get(tableId);
-                    // the table has been dropped, request again
-                    if (tablePath == null) {
-                        return requestTable();
-                    }
-                    doHandleStateChange(tableId, TieringState.Tiering);
-                    long tieringEpoch = tableTierEpoch.get(tableId);
-                    return new LakeTieringTableInfo(tableId, tablePath, tieringEpoch);
+                    return null;
                 });
     }
 
