@@ -125,6 +125,73 @@ CALL sys.set_cluster_configs(config_pairs => ARRAY('kv.rocksdb.shared-rate-limit
 Not all configurations support dynamic changes. The server will validate the change and reject it if the configuration cannot be modified dynamically or if the new value is invalid.
 :::
 
+### append_cluster_configs
+
+Append values to list-type or map-type cluster configurations dynamically. The changes are validated, persisted, and applied to all servers without requiring a restart.
+
+**Syntax:**
+
+```sql
+CALL [catalog_name.]sys.append_cluster_configs(config_pairs => ARRAY('key1', 'value1', 'key2', 'value2'));
+```
+
+**Parameters:**
+
+- `config_pairs` (required): Array of configuration key-value pairs. Keys and values must alternate (key1, value1, key2, value2, ...). The array must be non-null, non-empty, and even in length. Null elements are rejected. Each key is trimmed and must be non-empty. Each value must be non-null and is not trimmed; an empty value is sent to the server, which rejects a value it cannot parse.
+
+**Returns:** One row with a single column:
+
+- `result`: A summary of the whole call, for example `Successfully appended 1 configuration: key1=value1.` One configuration uses the singular noun.
+
+**Important Notes:**
+
+- APPEND operations are only supported for list-type or map-type configuration keys
+- For map-type configurations, values must use the `map-key:map-value` format
+- Appending a map entry whose key already exists is rejected
+
+**Example:**
+
+```sql title="Spark SQL"
+-- Add a SASL Plain credential
+CALL sys.append_cluster_configs(config_pairs => ARRAY('security.sasl.plain.credentials', 'bob:bob-secret'));
+
+-- Append multiple key-value pairs at once
+CALL sys.append_cluster_configs(config_pairs => ARRAY('security.sasl.plain.credentials', 'bob:bob-secret', 'security.sasl.plain.credentials', 'alice:alice-secret'));
+```
+
+### subtract_cluster_configs
+
+Subtract values from list-type or map-type cluster configurations dynamically. The changes are validated, persisted, and applied to all servers without requiring a restart.
+
+**Syntax:**
+
+```sql
+CALL [catalog_name.]sys.subtract_cluster_configs(config_pairs => ARRAY('key1', 'value1', 'key2', 'value2'));
+```
+
+**Parameters:**
+
+- `config_pairs` (required): Array of configuration key-value pairs. Keys and values must alternate (key1, value1, key2, value2, ...). The array must be non-null, non-empty, and even in length. Null elements are rejected. Each key is trimmed and must be non-empty. Each value must be non-null and is not trimmed; an empty value is sent to the server, which rejects a value it cannot parse.
+
+**Returns:** One row with a single column:
+
+- `result`: A summary of the whole call, for example `Successfully subtracted 1 configuration: key1=value1.` One configuration uses the singular noun.
+
+**Important Notes:**
+
+- SUBTRACT operations are only supported for list-type or map-type configuration keys
+- For list-type configurations, SUBTRACT removes the exact list value
+- For map-type configurations, values must use the `map-key:map-value` format, but removal is matched only by `map-key`; the supplied `map-value` is ignored for matching
+- Subtracting a list value or map key that does not exist is a no-op
+
+**Example:**
+
+```sql title="Spark SQL"
+-- Remove user "bob" from the SASL Plain credentials map.
+-- This removes the "bob" entry even if the stored secret is different.
+CALL sys.subtract_cluster_configs(config_pairs => ARRAY('security.sasl.plain.credentials', 'bob:any-secret'));
+```
+
 ### reset_cluster_configs
 
 Reset cluster configurations to their default values. The changes are validated, persisted, and applied to all servers without requiring a restart.
