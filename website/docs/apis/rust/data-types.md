@@ -51,7 +51,7 @@ let ts_ltz = TimestampLtz::new(1704067200000);
 let decimal = Decimal::from_unscaled_long(12345, 10, 2)?; // represents 123.45
 ```
 
-A `Decimal` is written with the precision and scale of its column. Extra fraction digits are rounded half up, and a value with too many digits for the column returns an error.
+A `Decimal` is written with the precision and scale of its column. Extra fraction digits are rounded half up. In primary key and bucket key columns, a value that would have to be rounded returns an error instead, because the rounded value is a different key. A value with too many digits for the column is always an error.
 
 ## Creating Rows from Data
 

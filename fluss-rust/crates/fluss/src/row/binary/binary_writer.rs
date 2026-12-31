@@ -121,6 +121,21 @@ impl ValueWriter {
     }
 }
 
+impl ValueWriter {
+    /// Like [`write_value`](Self::write_value), for a key column. A decimal that would
+    /// lose digits is an error, because the rounded value is the key of another row.
+    pub(crate) fn write_key_value<W: BinaryWriter>(
+        &self,
+        writer: &mut W,
+        pos: usize,
+        value: &Datum,
+    ) -> Result<()> {
+        let (Self::Nullable(inner) | Self::NonNullable(inner)) = self;
+        inner.check_key_digits(value)?;
+        self.write_value(writer, pos, value)
+    }
+}
+
 #[derive(Debug)]
 pub enum InnerValueWriter {
     Char,
@@ -177,6 +192,28 @@ impl NestedRowWriter {
 /// Accessor for writing the fields/elements of a binary writer during runtime, the
 /// fields/elements must be written in the order.
 impl InnerValueWriter {
+    fn check_key_digits(&self, value: &Datum) -> Result<()> {
+        match (self, value) {
+            (Self::Decimal(p, s), Datum::Decimal(v)) if v.scale() > *s => {
+                let digits = v.to_big_decimal();
+                if v.rescale(*p, *s)?.to_big_decimal() != digits {
+                    return Err(IllegalArgument {
+                        message: format!(
+                            "key value {digits} does not fit DECIMAL({p}, {s}) without rounding"
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            (Self::Row(nested), Datum::Row(row)) => nested
+                .field_writers
+                .iter()
+                .zip(&row.values)
+                .try_for_each(|(writer, value)| writer.check_key_digits(value)),
+            _ => Ok(()),
+        }
+    }
+
     pub fn create_inner_value_writer(
         data_type: &DataType,
         _: Option<&BinaryRowFormat>,

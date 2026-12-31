@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn decimal_keys_do_not_depend_on_the_scale_of_the_value() {
+    fn decimal_keys_are_rescaled_but_never_rounded() {
         for precision in [10, 25] {
             let row_type = RowType::with_data_types_and_field_names(
                 vec![DataTypes::decimal(precision, 2)],
@@ -276,24 +276,46 @@ mod tests {
                 Box::new(IcebergKeyEncoder::new(&row_type, &keys).unwrap()),
             ];
             for mut encoder in encoders {
-                let mut encode = |value: Decimal| {
-                    let row = GenericRow::from_data(vec![Datum::Decimal(value)]);
-                    encoder.encode_key(&row)
+                let mut encode = |unscaled: i64, scale: u32| {
+                    let value = Datum::Decimal(decimal(unscaled, scale));
+                    encoder.encode_key(&GenericRow::from_data(vec![value]))
                 };
-                for (unscaled, value_scale) in VALUES {
-                    let value = decimal(unscaled, value_scale);
-                    let stored = stored_in_log_table(&value, precision, 2).unwrap();
-                    let in_column_scale = decimal(stored as i64, 2);
+                for (unscaled, scale, in_column_scale) in [
+                    (125, 1, 1_250),
+                    (-125, 1, -1_250),
+                    (7, 0, 700),
+                    (0, 0, 0),
+                    // Only zeros are cut off.
+                    (12_340, 3, 1_234),
+                ] {
                     assert_eq!(
-                        encode(value).unwrap(),
-                        encode(in_column_scale).unwrap(),
-                        "{unscaled} scale {value_scale}"
+                        encode(unscaled, scale).unwrap(),
+                        encode(in_column_scale, 2).unwrap(),
+                        "{unscaled} scale {scale}"
                     );
                 }
+                for unscaled in [12_345, -12_345, 12_344, 1] {
+                    let error = encode(unscaled, 3).unwrap_err().to_string();
+                    assert!(error.contains("without rounding"), "{error}");
+                }
                 if precision == 10 {
-                    assert!(encode(decimal(1_234_567_890_125, 1)).is_err());
+                    assert!(encode(1_234_567_890_125, 1).is_err());
                 }
             }
         }
+    }
+
+    #[test]
+    fn decimal_in_a_row_key_is_not_rounded() {
+        let inner = DataTypes::row(vec![DataField::new("d", DataTypes::decimal(10, 2), None)]);
+        let row_type = RowType::with_data_types_and_field_names(vec![inner], vec!["k"]);
+        let mut encoder =
+            CompactedKeyEncoder::create_key_encoder(&row_type, &["k".to_string()]).unwrap();
+        let mut encode = |unscaled: i64, scale: u32| {
+            let inner = GenericRow::from_data(vec![Datum::Decimal(decimal(unscaled, scale))]);
+            encoder.encode_key(&GenericRow::from_data(vec![Datum::Row(Box::new(inner))]))
+        };
+        assert_eq!(encode(125, 1).unwrap(), encode(1_250, 2).unwrap());
+        assert!(encode(12_345, 3).is_err());
     }
 }

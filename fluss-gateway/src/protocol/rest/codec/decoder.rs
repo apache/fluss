@@ -1509,7 +1509,9 @@ fn write_element(
         Datum::Blob(value) => writer.write_binary_bytes(index, value.as_ref()),
         Datum::Decimal(value) => match element_type {
             DataType::Decimal(data_type) => {
-                writer.write_decimal(index, &value, data_type.precision());
+                writer
+                    .write_decimal(index, &value, data_type.precision())
+                    .map_err(|error| error.to_string())?;
             }
             _ => return Err("is a DECIMAL that does not match its declared element type".into()),
         },

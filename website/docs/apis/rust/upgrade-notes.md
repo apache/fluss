@@ -22,3 +22,7 @@ version bump under Semantic Versioning.
   `Error::UnexpectedError`. Update scan error handlers to match `LogDecodeError` and use
   its bucket, failure offset and optional verified resume offset.
   See [Undecodable Log Batch](error-handling.md#undecodable-log-batch).
+
+`FlussArrayWriter::write_decimal` now returns a `Result`. It rescales the value to the scale
+of the element type and returns an error if the value has too many digits. Handle the result
+with `?`.

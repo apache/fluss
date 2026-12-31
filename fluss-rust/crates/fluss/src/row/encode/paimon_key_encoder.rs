@@ -79,7 +79,7 @@ impl KeyEncoder for PaimonKeyEncoder {
             .enumerate()
         {
             let datum: Datum = getter.get_field(row)?;
-            encoder.write_value(&mut self.writer, proj_pos, &datum)?;
+            encoder.write_key_value(&mut self.writer, proj_pos, &datum)?;
         }
 
         Ok(self.writer.to_bytes())
