@@ -42,8 +42,10 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.testutils.common.CommonTestUtils;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.AfterAll;
@@ -51,7 +53,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -61,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -987,6 +994,125 @@ public class UndoRecoveryManagerITCase {
         public void close() throws Exception {
             delegate.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPartitionDroppedAfterScanningUndoRecords(
+            boolean readDroppedBucket, @TempDir Path temporaryRoot) throws Exception {
+        TablePath path = createTestTablePath("drop_during_undo_" + readDroppedBucket);
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(PARTITIONED_SCHEMA)
+                        .partitionedBy("pt")
+                        .distributedBy(2, "id")
+                        .property(ConfigOptions.TABLE_MERGE_ENGINE, MergeEngineType.AGGREGATION)
+                        .build());
+        PartitionSpec droppedSpec = newPartitionSpec("pt", "p1");
+        admin.createPartition(path, droppedSpec, false).get();
+        admin.createPartition(path, newPartitionSpec("pt", "p2"), false).get();
+        Configuration config = new Configuration(FLUSS_CLUSTER_EXTENSION.getClientConfig());
+        config.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, false);
+        try (Connection recovery = ConnectionFactory.createConnection(config);
+                Table table = recovery.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            Map<TableBucket, Long> baseline = new HashMap<>();
+            Set<TableBucket> dropped = new HashSet<>();
+            Set<TableBucket> live = new HashSet<>();
+            for (int id = 1; id <= 8; id++) {
+                UpsertResult first = writer.upsert(row(id, "old", 10, "p1")).get();
+                UpsertResult second = writer.upsert(row(id, "old", 20, "p2")).get();
+                dropped.add(first.getBucket());
+                live.add(second.getBucket());
+                baseline.put(first.getBucket(), first.getLogEndOffset());
+                baseline.put(second.getBucket(), second.getLogEndOffset());
+            }
+            assertThat(dropped).hasSize(2);
+            assertThat(live).hasSize(2);
+            for (int id = 1; id <= 8; id++) {
+                writer.upsert(row(id, "changed", 30, "p1")).get();
+                writer.upsert(row(id, "changed", 40, "p2")).get();
+            }
+            writer.upsert(row(9, "new", 50, "p2")).get();
+            writer.flush();
+            TableBucket trigger = (readDroppedBucket ? dropped : live).iterator().next();
+            UndoRecoveryManager manager =
+                    new UndoRecoveryManager(
+                            table,
+                            null,
+                            temporaryRoot,
+                            () ->
+                                    admin.listPartitionInfos(path).get().stream()
+                                            .map(PartitionInfo::getPartitionId)
+                                            .collect(Collectors.toSet())) {
+                        @Override
+                        protected LogScanner createLogScanner() {
+                            return new FaultInjectingLogScanner(super.createLogScanner(), null) {
+                                private boolean deleted;
+
+                                @Override
+                                public void subscribe(long partitionId, int bucket, long offset) {
+                                    if (partitionId == trigger.getPartitionId()
+                                            && bucket == trigger.getBucket()) {
+                                        super.subscribe(partitionId, bucket, offset);
+                                    }
+                                }
+
+                                @Override
+                                public ScanRecords poll(Duration timeout) {
+                                    ScanRecords records = super.poll(timeout);
+                                    if (!deleted && !records.records(trigger).isEmpty()) {
+                                        for (TableBucket bucket : baseline.keySet()) {
+                                            if (!bucket.equals(trigger)) {
+                                                super.subscribe(
+                                                        bucket.getPartitionId(),
+                                                        bucket.getBucket(),
+                                                        baseline.get(bucket));
+                                            }
+                                        }
+                                        admin.dropPartition(path, droppedSpec, false).join();
+                                        waitForStoppedReplicas(dropped);
+                                        deleted = true;
+                                    }
+                                    return records;
+                                }
+                            };
+                        }
+                    };
+            Map<TableBucket, Long> result =
+                    manager.performUndoRecovery(buildUndoOffsets(baseline, path, admin), 0, 1);
+            assertThat(result).containsOnlyKeys(live);
+            assertThat(admin.listPartitionInfos(path).get())
+                    .extracting(PartitionInfo::getPartitionId)
+                    .containsExactly(live.iterator().next().getPartitionId());
+            Lookuper lookup = table.newLookup().createLookuper();
+            for (int id = 1; id <= 8; id++) {
+                InternalRow restored = lookup.lookup(row(id, "p2")).get().getSingletonRow();
+                assertThat(restored.getString(1).toString()).isEqualTo("old");
+                assertThat(restored.getInt(2)).isEqualTo(20);
+            }
+            assertThat(lookup.lookup(row(9, "p2")).get().getSingletonRow()).isNull();
+        }
+    }
+
+    private static void waitForStoppedReplicas(Set<TableBucket> buckets) {
+        CommonTestUtils.waitUntil(
+                () ->
+                        FLUSS_CLUSTER_EXTENSION.getTabletServers().stream()
+                                .allMatch(
+                                        server ->
+                                                buckets.stream()
+                                                        .noneMatch(
+                                                                bucket ->
+                                                                        server.getReplicaManager()
+                                                                                        .getReplica(
+                                                                                                bucket)
+                                                                                instanceof
+                                                                                ReplicaManager
+                                                                                        .OnlineReplica)),
+                Duration.ofSeconds(30),
+                "Timed out waiting for replicas to stop for " + buckets);
     }
 
     // ==================== Helper Methods ====================

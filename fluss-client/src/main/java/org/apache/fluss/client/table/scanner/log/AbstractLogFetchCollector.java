@@ -23,6 +23,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.ApiError;
@@ -210,6 +211,17 @@ abstract class AbstractLogFetchCollector<T, R> {
         return completedFetch;
     }
 
+    private void refreshMetadata(TablePath tablePath, TableBucket bucket) {
+        try {
+            metadataUpdater.checkAndUpdateMetadata(tablePath, bucket);
+        } catch (PartitionNotExistException failure) {
+            log.debug(
+                    "Ignoring missing partition while refreshing metadata for bucket {}",
+                    bucket,
+                    failure);
+        }
+    }
+
     private void handleInitializeErrors(
             CompletedFetch completedFetch, Errors error, String errorMessage, TablePath tablePath) {
         TableBucket tb = completedFetch.tableBucket;
@@ -225,10 +237,10 @@ abstract class AbstractLogFetchCollector<T, R> {
                     tb,
                     error.exceptionName(),
                     error.exception(errorMessage));
-            metadataUpdater.checkAndUpdateMetadata(tablePath, tb);
+            refreshMetadata(tablePath, tb);
         } else if (error == Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION) {
             log.warn("Received unknown table or bucket error in fetch for bucket {}", tb);
-            metadataUpdater.checkAndUpdateMetadata(tablePath, tb);
+            refreshMetadata(tablePath, tb);
         } else if (error == Errors.LOG_OFFSET_OUT_OF_RANGE_EXCEPTION) {
             throw new FetchException(
                     String.format(

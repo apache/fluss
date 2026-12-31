@@ -586,6 +586,7 @@ final class SenderWriterIdRecoveryTest {
                 maxRequestSize,
                 ACKS_ALL,
                 retries,
+                true,
                 metadataUpdater,
                 idempotenceManager,
                 writerMetricGroup,

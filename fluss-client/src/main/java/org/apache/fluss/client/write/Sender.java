@@ -106,6 +106,8 @@ public class Sender implements Runnable {
     /** the number of times to retry a failed write batch before giving up. */
     private final int retries;
 
+    private final boolean dynamicPartitionEnabled;
+
     /** true while the sender thread is still running. */
     private volatile boolean running;
 
@@ -151,6 +153,7 @@ public class Sender implements Runnable {
             int maxRequestSize,
             short acks,
             int retries,
+            boolean dynamicPartitionEnabled,
             MetadataUpdater metadataUpdater,
             IdempotenceManager idempotenceManager,
             WriterMetricGroup writerMetricGroup,
@@ -161,6 +164,7 @@ public class Sender implements Runnable {
         this.running = true;
         this.acks = acks;
         this.retries = retries;
+        this.dynamicPartitionEnabled = dynamicPartitionEnabled;
         this.inFlightBatches = new HashMap<>();
 
         this.metadataUpdater = metadataUpdater;
@@ -1052,12 +1056,16 @@ public class Sender implements Runnable {
 
     /**
      * Rechecks unknown-leader partitions after a bulk metadata update reports {@link
-     * PartitionNotExistException}, and handles missing partitions for tables with historical
-     * partition support.
+     * PartitionNotExistException}, unless asynchronous creation can still resolve them.
      */
     private void handlePartitionNotExistException(Set<PhysicalTablePath> unknownLeaderTables) {
         for (PhysicalTablePath targetPath : unknownLeaderTables) {
-            if (!accumulator.isHistoricalPartitionEnabled(targetPath.getTablePath())) {
+            if (targetPath.getPartitionName() == null) {
+                continue;
+            }
+            boolean historicalEnabled =
+                    accumulator.isHistoricalPartitionEnabled(targetPath.getTablePath());
+            if (!historicalEnabled && dynamicPartitionEnabled) {
                 continue;
             }
             metadataUpdater.invalidPhysicalTableBucketAndPartitionMeta(
@@ -1067,7 +1075,7 @@ public class Sender implements Runnable {
             } catch (Exception e) {
                 Throwable t = ExceptionUtils.stripExecutionException(e);
                 if (t instanceof PartitionNotExistException) {
-                    handleMissingPartition(targetPath, t);
+                    handleMissingPartition(targetPath, t, historicalEnabled);
                     continue;
                 }
                 throw e;
@@ -1078,12 +1086,23 @@ public class Sender implements Runnable {
     /**
      * Handles a write target after refreshed metadata confirms that it no longer exists.
      *
-     * <p>A missing historical target has no further fallback and is aborted. An original target is
-     * rerouted only after all requests to it have left the in-flight set, so no response from the
-     * old physical target can race with resetting its queued batches to the historical target.
+     * <p>Without historical partitions or dynamic creation, abort missing-target batches
+     * immediately. Rerouting to a historical partition requires no in-flight requests to the
+     * original target. A missing historical target has no further fallback and is aborted.
      */
-    private void handleMissingPartition(PhysicalTablePath targetPath, Throwable cause) {
+    private void handleMissingPartition(
+            PhysicalTablePath targetPath, Throwable cause, boolean historicalEnabled) {
         if (idempotenceManager.isRecoveringWriterId()) {
+            return;
+        }
+        if (!historicalEnabled) {
+            abortBatches(
+                    targetPath,
+                    newPartitionNotExistException(
+                            "Cannot write to "
+                                    + targetPath
+                                    + " because refreshed metadata confirms that the partition no longer exists.",
+                            cause));
             return;
         }
         if (HISTORICAL_PARTITION_VALUE.equals(targetPath.getPartitionName())) {

@@ -698,12 +698,8 @@ public final class RecordAccumulator {
     /** Check whether there are any batches which haven't been drained. */
     public boolean hasUnDrained() {
         for (BucketAndWriteBatches bucketAndWriteBatches : writeBatches.values()) {
-            for (Deque<WriteBatch> deque : bucketAndWriteBatches.batches.values()) {
-                synchronized (deque) {
-                    if (!deque.isEmpty()) {
-                        return true;
-                    }
-                }
+            if (hasPendingBatches(bucketAndWriteBatches)) {
+                return true;
             }
         }
         return false;
@@ -817,6 +813,17 @@ public final class RecordAccumulator {
         }
     }
 
+    private static boolean hasPendingBatches(BucketAndWriteBatches bucketAndWriteBatches) {
+        for (Deque<WriteBatch> deque : bucketAndWriteBatches.batches.values()) {
+            synchronized (deque) {
+                if (!deque.isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Check whether there are bucket ready for input table. */
     private long bucketReady(
             BucketAndWriteBatches bucketAndWriteBatches,
@@ -832,14 +839,18 @@ public final class RecordAccumulator {
                         : null;
         Long tableId = cluster.getTableId(targetPath.getTablePath()).orElse(null);
         if (tableId == null || (bucketAndWriteBatches.isPartitionedTable && partitionId == null)) {
-            unknownLeaderTables.add(targetPath);
+            if (hasPendingBatches(bucketAndWriteBatches)) {
+                unknownLeaderTables.add(targetPath);
+            }
             return nextReadyCheckDelayMs;
         }
         if (bucketAndWriteBatches.bucketCount == null) {
             Integer actualBucketCount =
                     cluster.getBucketCount(TableOrPartition.of(tableId, partitionId)).orElse(null);
             if (actualBucketCount == null) {
-                unknownLeaderTables.add(targetPath);
+                if (hasPendingBatches(bucketAndWriteBatches)) {
+                    unknownLeaderTables.add(targetPath);
+                }
                 return nextReadyCheckDelayMs;
             }
             // Resolve both values from this snapshot. Do not cache a partition ID while its count

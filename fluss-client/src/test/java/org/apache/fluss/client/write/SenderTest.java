@@ -91,6 +91,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.apache.fluss.client.write.PartitionedTableTestUtils.createHistoricalTableInfo;
 import static org.apache.fluss.client.write.PartitionedTableTestUtils.createPartitionedTableInfo;
@@ -129,12 +130,17 @@ final class SenderTest {
     private static final int REQUEST_TIMEOUT = 5000;
     private static final short ACKS_ALL = -1;
     private static final int MAX_INFLIGHT_REQUEST_PER_BUCKET = 5;
+    private static final TableInfo DAILY_TABLE =
+            createPartitionedTableInfo(AutoPartitionTimeUnit.DAY, 7, false);
+    private static final PhysicalTablePath MISSING =
+            PhysicalTablePath.of(DAILY_TABLE.getTablePath(), "20990101");
 
     private final TableBucket tb1 = new TableBucket(DATA1_TABLE_ID, 0);
     private TestingMetadataUpdater metadataUpdater;
     private RecordAccumulator accumulator = null;
     private TestingBucketAssigner bucketAssigner;
     private Sender sender = null;
+    private boolean dynamicPartitionEnabled = true;
     private TestingWriterMetricGroup writerMetricGroup;
     private Clock clock = SystemClock.getInstance();
 
@@ -529,6 +535,73 @@ final class SenderTest {
         }
         // Other tables share the writer, so it keeps running.
         assertThat(sender.isRunning()).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMissingPartitionWithoutHistoricalFallback(boolean dynamic) throws Exception {
+        sender.destroyResources();
+        dynamicPartitionEnabled = dynamic;
+        PhysicalTablePath live = PhysicalTablePath.of(DAILY_TABLE.getTablePath(), "20990102");
+        TableBucket missingBucket = new TableBucket(DAILY_TABLE.getTableId(), 21L, 0);
+        TableBucket liveBucket = new TableBucket(DAILY_TABLE.getTableId(), 22L, 0);
+        metadataUpdater = missingPartitionMetadataUpdater(DAILY_TABLE, MISSING);
+        Map<PhysicalTablePath, TableBucket> buckets = new HashMap<>();
+        buckets.put(MISSING, missingBucket);
+        buckets.put(live, liveBucket);
+        metadataUpdater.updateCluster(partitionedCluster(DAILY_TABLE, buckets));
+        sender = setupWithIdempotenceState();
+        CompletableFuture<Exception> pending = appendToMissingPartition();
+        sender.runOnce();
+        node1Gateway()
+                .response(
+                        0,
+                        createPutKvResponse(
+                                missingBucket, Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION));
+        CompletableFuture<Exception> active =
+                appendKvRecord(DAILY_TABLE, live, 2, metadataUpdater.getCluster());
+        sender.runOnce();
+        if (dynamic) {
+            assertThat(pending).isNotDone();
+        } else {
+            assertThat(pending.getNow(null)).isInstanceOf(PartitionNotExistException.class);
+        }
+        node1Gateway().response(0, createPutKvResponse(liveBucket, 1L));
+        assertThat(active).isCompletedWithValue(null);
+    }
+
+    @Test
+    void testAbortedPartitionDoesNotBlockOtherMetadataRefreshes() throws Exception {
+        sender.destroyResources();
+        Set<PhysicalTablePath> refreshed = new HashSet<>();
+        setupMissingPartition(refreshed::addAll);
+        sender = setupWithIdempotenceState();
+        CompletableFuture<Exception> active = new CompletableFuture<>();
+        appendToAccumulator(tb1, row(1, "a"), (bucket, offset, error) -> active.complete(error));
+        CompletableFuture<Exception> dropped = appendToMissingPartition();
+        metadataUpdater.updateCluster(partitionedCluster(DAILY_TABLE, Collections.emptyMap()));
+        sender.runOnce();
+        assertThat(refreshed)
+                .containsExactlyInAnyOrder(MISSING, PhysicalTablePath.of(DATA1_TABLE_PATH));
+        assertThat(dropped.getNow(null)).isInstanceOf(PartitionNotExistException.class);
+        refreshed.clear();
+        sender.runOnce();
+        assertThat(refreshed).containsExactly(PhysicalTablePath.of(DATA1_TABLE_PATH));
+        sender.runOnce();
+        finishRequest(tb1, 0, createProduceLogResponse(tb1, 0, 1));
+        assertThat(active).isCompletedWithValue(null);
+    }
+
+    @Test
+    void testMissingPartitionWaitsForWriterIdRecovery() throws Exception {
+        setupMissingPartition(paths -> rejectSequence(1, 0));
+        IdempotenceManager manager = startIdempotentSender(true);
+        acknowledgeFirstRecord(manager);
+        sendLogRecord(tb1, 1);
+        CompletableFuture<Exception> dropped = appendToMissingPartition();
+        sender.runOnce();
+        assertThat(manager.isRecoveringWriterId()).isTrue();
+        assertThat(dropped).isNotDone();
     }
 
     @Test
@@ -2155,17 +2228,40 @@ final class SenderTest {
         metadataUpdater.updateTableInfos(tableInfos);
     }
 
-    private static TestingMetadataUpdater missingPartitionMetadataUpdater(
+    private CompletableFuture<Exception> appendToMissingPartition() throws Exception {
+        return appendKvRecord(DAILY_TABLE, MISSING, 1, metadataUpdater.getCluster());
+    }
+
+    private void setupMissingPartition(Consumer<Set<PhysicalTablePath>> onRefresh) {
+        dynamicPartitionEnabled = false;
+        metadataUpdater = missingPartitionMetadataUpdater(DAILY_TABLE, MISSING, onRefresh);
+        resetTableInfosWith(DAILY_TABLE);
+    }
+
+    private TestingMetadataUpdater missingPartitionMetadataUpdater(
             TableInfo tableInfo, PhysicalTablePath missingPath) {
+        return missingPartitionMetadataUpdater(tableInfo, missingPath, paths -> {});
+    }
+
+    private TestingMetadataUpdater missingPartitionMetadataUpdater(
+            TableInfo tableInfo,
+            PhysicalTablePath missingPath,
+            Consumer<Set<PhysicalTablePath>> onRefresh) {
+        Cluster original = metadataUpdater.getCluster();
         return new TestingMetadataUpdater(
                 Collections.singletonMap(tableInfo.getTablePath(), tableInfo)) {
             @Override
             public void updatePhysicalTableMetadata(Set<PhysicalTablePath> physicalTablePaths) {
-                throw new PartitionNotExistException("Partition does not exist.");
+                onRefresh.accept(physicalTablePaths);
+                if (physicalTablePaths.contains(missingPath)) {
+                    throw new PartitionNotExistException("Partition does not exist.");
+                }
+                updateCluster(original);
             }
 
             @Override
             public boolean checkAndUpdatePartitionMetadata(PhysicalTablePath physicalTablePath) {
+                assertThat(physicalTablePath.getPartitionName()).isNotNull();
                 if (physicalTablePath.equals(missingPath)) {
                     // A cached ID suppresses the refresh that would detect the deleted partition.
                     if (getCluster().getPartitionId(physicalTablePath).isPresent()) {
@@ -2797,6 +2893,7 @@ final class SenderTest {
                 MAX_REQUEST_SIZE,
                 ACKS_ALL,
                 reties,
+                dynamicPartitionEnabled,
                 metadataUpdater,
                 idempotenceManager,
                 writerMetricGroup,

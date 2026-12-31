@@ -493,6 +493,7 @@ public class WriterClient {
                 maxRequestSize,
                 acks,
                 retries,
+                conf.get(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED),
                 metadataUpdater,
                 idempotenceManager,
                 writerMetricGroup,

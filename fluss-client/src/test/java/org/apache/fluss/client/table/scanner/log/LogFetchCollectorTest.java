@@ -24,8 +24,10 @@ import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
@@ -304,6 +306,45 @@ public class LogFetchCollectorTest {
         // Empty record list, but bucket exposed via buckets() with an advanced consumedUpToOffset.
         assertThat(scanRecords.buckets()).contains(tb);
         assertThat(scanRecords.consumedUpToOffset(tb)).isEqualTo(20L);
+    }
+
+    @Test
+    void testCollectFetchSkipsDroppedPartition() throws Exception {
+        TableBucket dropped = new TableBucket(DATA1_TABLE_ID, 1L, 0);
+        TableBucket live = new TableBucket(DATA1_TABLE_ID, 2L, 0);
+        Map<TableBucket, Long> offsets = new HashMap<>();
+        offsets.put(dropped, 0L);
+        offsets.put(live, 0L);
+        logScannerStatus.assignScanBuckets(offsets);
+        MetadataUpdater updater =
+                new TestingMetadataUpdater(
+                        Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_INFO)) {
+                    @Override
+                    public void checkAndUpdateMetadata(TablePath path, TableBucket bucket) {
+                        assertThat(bucket).isEqualTo(dropped);
+                        throw new PartitionNotExistException("dropped");
+                    }
+                };
+        logFetchCollector = new LogFetchCollector(logScannerStatus, new Configuration(), updater);
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        dropped,
+                        FetchLogResultForBucket.error(
+                                dropped,
+                                new ApiError(
+                                        Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION,
+                                        "missing bucket")),
+                        0L));
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        live,
+                        FetchLogResultForBucket.records(
+                                live, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                        0L));
+
+        ScanRecords records = logFetchCollector.collectFetch(logFetchBuffer);
+        assertThat(records.buckets()).containsExactly(live);
+        assertThat(records.records(live)).hasSize(10);
     }
 
     @Test
