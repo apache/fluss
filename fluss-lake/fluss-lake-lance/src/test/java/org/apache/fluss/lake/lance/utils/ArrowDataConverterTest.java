@@ -32,6 +32,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -137,6 +139,32 @@ class ArrowDataConverterTest {
 
             // Verify no memory leaked from the failed conversion
             assertThat(nonShadedAllocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void testConvertListToFixedSizeListWithNullRowsAndNullElements() {
+        RowType rowType =
+                DataTypes.ROW(DataTypes.FIELD("embedding", DataTypes.ARRAY(DataTypes.FLOAT())));
+        Schema schema =
+                LanceArrowUtils.toArrowSchema(
+                        rowType,
+                        Collections.singletonMap("embedding.arrow.fixed-size-list.size", "3"));
+
+        try (ShadedArrowBatchWriter writer = new ShadedArrowBatchWriter(shadedAllocator, rowType)) {
+            writer.writeRow(GenericRow.of((Object) null));
+            writer.writeRow(GenericRow.of(new GenericArray(new Float[] {1.0f, null, 3.0f})));
+            writer.writeRow(GenericRow.of(new GenericArray(new Float[] {null, 0.0f, 6.0f})));
+            writer.finish();
+
+            try (VectorSchemaRoot root =
+                    ArrowDataConverter.convertToNonShaded(
+                            writer.getShadedRoot(), nonShadedAllocator, schema)) {
+                FixedSizeListVector embedding = (FixedSizeListVector) root.getVector("embedding");
+                assertThat(embedding.isNull(0)).isTrue();
+                assertThat(embedding.getObject(1)).isEqualTo(Arrays.asList(1.0f, null, 3.0f));
+                assertThat(embedding.getObject(2)).isEqualTo(Arrays.asList(null, 0.0f, 6.0f));
+            }
         }
     }
 
