@@ -27,7 +27,7 @@ When Fluss is configured with Lakekeeper as its Iceberg REST catalog:
 
 ### Running Lakekeeper Instance
 
-You need a running Lakekeeper instance with a warehouse configured. Refer to the [Lakekeeper Getting Started](https://docs.lakekeeper.io/docs/nightly/getting-started/) guide for deployment instructions.
+You need a running Lakekeeper instance with a warehouse configured. Refer to the [Lakekeeper Getting Started](https://docs.lakekeeper.io/getting-started/) guide for deployment instructions.
 
 After deploying Lakekeeper, create a warehouse that points to your object storage (e.g., S3):
 
