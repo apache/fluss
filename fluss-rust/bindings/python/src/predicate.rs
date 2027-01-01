@@ -18,6 +18,8 @@
 //! Predicates for log-scan filter pushdown, mirroring `fluss::predicate`.
 
 use crate::error::FlussError;
+use bigdecimal::Zero;
+use fcore::metadata::DecimalType;
 use fcore::predicate::Literal;
 use fluss as fcore;
 use pyo3::exceptions::PyTypeError;
@@ -287,9 +289,22 @@ fn decimal_literal(value: &Bound<'_, PyAny>) -> PyResult<Literal> {
     let big_decimal: bigdecimal::BigDecimal = text
         .parse()
         .map_err(|e| FlussError::new_err(format!("Invalid decimal literal '{text}': {e}")))?;
-    let scale = i64::max(big_decimal.fractional_digit_count(), 0) as u32;
-    let digits = big_decimal.digits() as u32;
-    let precision = u32::max(digits, scale).max(1);
+    let exponent_scale = big_decimal.fractional_digit_count();
+    let mut digits = big_decimal.digits();
+    // A positive exponent, as in 1E+2, adds zeros once the scale becomes 0.
+    if exponent_scale < 0 && !big_decimal.is_zero() {
+        digits = digits.saturating_add(exponent_scale.unsigned_abs());
+        // Checked before rescaling, which would write out every zero.
+        if digits > u64::from(DecimalType::MAX_PRECISION) {
+            return Err(FlussError::new_err(format!(
+                "Decimal literal '{text}' has {digits} digits, but a DECIMAL column \
+                 holds at most {}",
+                DecimalType::MAX_PRECISION
+            )));
+        }
+    }
+    let scale = i64::max(exponent_scale, 0) as u32;
+    let precision = u32::max(digits as u32, scale).max(1);
     let decimal = fcore::row::Decimal::from_big_decimal(big_decimal, precision, scale)
         .map_err(|e| FlussError::from_core_error(&e))?;
     Ok(Literal::Decimal(decimal))
