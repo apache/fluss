@@ -1991,6 +1991,16 @@ async def test_filter_pushdown_prunes_across_column_types(connection, admin):
         ("int", fluss.col("id") > 50, high_ids),
         ("string", fluss.col("name") > "mmmmmmmmmmmm", high_ids),
         ("compact decimal", fluss.col("price") > decimal.Decimal("500.00"), high_ids),
+        (
+            "decimal with exponent",
+            fluss.col("price") > decimal.Decimal("5E+2"),
+            high_ids,
+        ),
+        (
+            "negative decimal with exponent",
+            fluss.col("price") < decimal.Decimal("-1E+2"),
+            [],
+        ),
         ("wide decimal", fluss.col("big") > decimal.Decimal("100.00000"), high_ids),
         (
             "timestamp(3)",
@@ -2040,6 +2050,14 @@ async def test_filter_rejects_invalid_predicates(connection, admin):
             .create_log_scanner()
         )
 
+    # 1E+9 is a valid literal, but has more digits than the column can hold.
+    with pytest.raises(Exception, match="precision overflow"):
+        await (
+            table.new_scan()
+            .filter(fluss.col("price") < decimal.Decimal("1E+9"))
+            .create_log_scanner()
+        )
+
     # A literal of the wrong type for the column.
     with pytest.raises(Exception, match="does not match"):
         await table.new_scan().filter(fluss.col("id") == "abc").create_log_scanner()
@@ -2053,6 +2071,20 @@ async def test_filter_rejects_invalid_predicates(connection, admin):
         await table.new_scan().filter(fluss.col("id") > 1).limit(1).create_log_scanner()
 
     await admin.drop_table(table_path, ignore_if_not_exists=False)
+
+
+@pytest.mark.parametrize(
+    "text", ["1E+2", "-1E+2", "1.5E+3", "1E+37", "0E+3", "0E+999999999999999999"]
+)
+def test_filter_accepts_decimal_with_exponent(text):
+    assert isinstance(fluss.col("price") < decimal.Decimal(text), fluss.Predicate)
+
+
+@pytest.mark.parametrize("text", ["1E+38", "-1E+38", "1E+999999999999999999"])
+def test_filter_rejects_decimal_with_too_large_exponent(text):
+    """Rejected up front, without writing out the zeros."""
+    with pytest.raises(fluss.FlussError, match="holds at most 38"):
+        fluss.col("price") < decimal.Decimal(text)
 
 
 @pytest.fixture
