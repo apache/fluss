@@ -275,11 +275,12 @@ public class FlinkConnectorOptions {
     public static final ConfigOption<Integer> SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE =
             ConfigOptions.key("scan.split.assignment.batch-size")
                     .intType()
-                    .defaultValue(Integer.MAX_VALUE)
+                    .defaultValue(1)
                     .withDescription(
                             "The maximum number of Fluss source splits assigned to a reader in "
-                                    + "one assignment request. The value must be positive. By default, "
-                                    + "all pending splits for a reader are assigned in one request.");
+                                    + "one assignment request. The value must be positive. A larger "
+                                    + "value sends fewer requests, but Flink drops a request that "
+                                    + "exceeds 'pekko.framesize', and a batch read then misses rows.");
 
     public static final ConfigOption<Boolean> SINK_IGNORE_DELETE =
             ConfigOptions.key("sink.ignore-delete")
