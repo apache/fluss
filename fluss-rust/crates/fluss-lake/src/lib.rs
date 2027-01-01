@@ -22,7 +22,9 @@ mod boundary;
 mod bucket_pruning;
 mod error;
 mod executor;
-#[cfg(feature = "paimon")]
+#[cfg(feature = "iceberg")]
+mod iceberg;
+#[cfg(any(feature = "iceberg", feature = "paimon"))]
 mod lake_format;
 #[cfg(feature = "paimon")]
 mod paimon;
@@ -39,6 +41,8 @@ mod streaming;
 mod table;
 
 pub use error::{FlussLakeError, Result};
+#[cfg(feature = "iceberg")]
+pub use iceberg::IcebergLakeSource;
 #[cfg(feature = "paimon")]
 pub use paimon::{PaimonBaselineReader, PaimonLakeSource, PaimonReadContext};
 pub use partition::{FlussLakeLogPartition, FlussLakePartitionIdentity};

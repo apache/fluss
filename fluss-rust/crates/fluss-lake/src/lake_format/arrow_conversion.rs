@@ -161,13 +161,21 @@ fn normalize_array(array: &ArrayRef, field: &Field) -> arrow::error::Result<Arra
                 *expected_sorted,
             )?))
         }
-        (DataType::Binary, DataType::FixedSizeBinary(width)) if *width > 0 => {
+        (DataType::Binary | DataType::LargeBinary, DataType::FixedSizeBinary(width))
+            if *width > 0 =>
+        {
             // Strict casting checks every non-null value's length. The default
             // safe cast would instead silently replace invalid values with null.
             cast_with_options(array, expected, &strict_cast_options())
         }
+        // Iceberg has 64-bit binary offsets and no integer narrower than 32 bits.
+        // Strict casting rejects values that do not fit.
+        (DataType::LargeBinary, DataType::Binary)
+        | (DataType::Int32, DataType::Int8 | DataType::Int16) => {
+            cast_with_options(array, expected, &strict_cast_options())
+        }
         (DataType::Timestamp(from, actual_zone), DataType::Timestamp(to, expected_zone))
-            if actual_zone == expected_zone =>
+            if actual_zone == expected_zone || (is_utc(actual_zone) && is_utc(expected_zone)) =>
         {
             cast_temporal_losslessly(array, expected, *from, *to)
         }
@@ -217,6 +225,11 @@ fn normalize_children(
             )
         };
     Ok((offsets, normalize_array(&values, expected)?))
+}
+
+/// The spellings of UTC that lake formats and Fluss use for the same instants.
+fn is_utc(zone: &Option<Arc<str>>) -> bool {
+    matches!(zone.as_deref(), Some("UTC" | "+00:00"))
 }
 
 fn strict_cast_options() -> CastOptions<'static> {
@@ -323,6 +336,76 @@ mod tests {
             );
             assert!(matches!(result, Err(FlussLakeError::SchemaIncompatible(_))));
         }
+    }
+
+    #[test]
+    fn iceberg_representations_convert_without_losing_values() {
+        use arrow::array::{LargeBinaryArray, TimestampMicrosecondArray};
+        use arrow::datatypes::{Int8Type, Int16Type, TimestampMicrosecondType};
+
+        let bytes = || Arc::new(LargeBinaryArray::from(vec![Some(b"ab".as_slice()), None]));
+        let result = convert(bytes(), DataTypes::bytes()).unwrap();
+        assert_eq!(
+            result
+                .column(0)
+                .as_binary::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(b"ab".as_slice()), None]
+        );
+        let result = convert(bytes(), DataTypes::binary(2)).unwrap();
+        assert_eq!(
+            result
+                .column(0)
+                .as_fixed_size_binary()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(b"ab".as_slice()), None]
+        );
+
+        let ints = |values: Vec<Option<i32>>| Arc::new(Int32Array::from(values));
+        let result = convert(ints(vec![Some(-128), None]), DataTypes::tinyint()).unwrap();
+        assert_eq!(
+            result
+                .column(0)
+                .as_primitive::<Int8Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(-128), None]
+        );
+        let result = convert(ints(vec![Some(32_767), None]), DataTypes::smallint()).unwrap();
+        assert_eq!(
+            result
+                .column(0)
+                .as_primitive::<Int16Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(32_767), None]
+        );
+        for (value, narrow) in [(128, DataTypes::tinyint()), (40_000, DataTypes::smallint())] {
+            assert!(matches!(
+                convert(ints(vec![Some(value)]), narrow),
+                Err(FlussLakeError::SchemaIncompatible(_))
+            ));
+        }
+
+        let instants = |zone| {
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(-1), None]).with_timezone(zone))
+        };
+        let ltz = || DataTypes::timestamp_ltz_with_precision(6);
+        let result = convert(instants("+00:00"), ltz()).unwrap();
+        assert_eq!(
+            result
+                .column(0)
+                .as_primitive::<TimestampMicrosecondType>()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Some(-1), None]
+        );
+        assert!(matches!(
+            convert(instants("+01:00"), ltz()),
+            Err(FlussLakeError::SchemaIncompatible(_))
+        ));
     }
 
     #[test]

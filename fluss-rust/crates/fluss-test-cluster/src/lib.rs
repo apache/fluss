@@ -16,6 +16,9 @@
 // under the License.
 
 pub mod certs;
+mod iceberg;
+
+pub use iceberg::IcebergTestingCatalog;
 
 use certs::TestCertificates;
 use fluss::client::FlussConnection;
@@ -102,6 +105,8 @@ where
     .join()
     .expect("container teardown thread panicked")
 }
+
+const CLUSTER_NETWORK: &str = "fluss-cluster-network";
 
 pub const FLUSS_IMAGE: &str = env!("FLUSS_IMAGE");
 pub const FLUSS_VERSION: &str = env!("FLUSS_VERSION");
@@ -216,7 +221,7 @@ impl FlussTestingClusterBuilder {
         FlussTestingClusterBuilder {
             number_of_tablet_servers: 1,
             cluster_conf,
-            network: "fluss-cluster-network",
+            network: CLUSTER_NETWORK,
             testing_name: testing_name.into(),
             remote_data_dir: None,
             sasl_enabled: false,

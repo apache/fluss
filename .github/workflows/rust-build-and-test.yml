@@ -114,8 +114,8 @@ jobs:
       - name: Check all features on the declared MSRV
         run: cargo +1.95.0 check -p fluss-lake -p fluss-datafusion --locked --all-features --all-targets
 
-      - name: Test Paimon on the declared MSRV
-        run: cargo +1.95.0 test -p fluss-lake --locked --features paimon --lib
+      - name: Test the lake formats on the declared MSRV
+        run: cargo +1.95.0 test -p fluss-lake --locked --features iceberg,paimon --lib
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
