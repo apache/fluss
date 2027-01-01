@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -57,6 +58,47 @@ class DiskUsageCollectorTest {
         DiskUsageCollector collector = new DiskUsageCollector(Arrays.asList(dataDir1, dataDir2));
 
         assertThat(collector.collect()).isBetween(0.0, 1.0);
+    }
+
+    @Test
+    void testSharedStoreSamplingFailurePreservesWriteLock() throws Exception {
+        File first = Files.createDirectory(tempDir.toPath().resolve("first")).toFile();
+        File second = Files.createDirectory(tempDir.toPath().resolve("second")).toFile();
+        DiskUsageCollector collector =
+                new DiskUsageCollector(
+                        Arrays.asList(first, second),
+                        store -> {
+                            throw new IOException("Failed to query disk space");
+                        });
+        DiskUsageMonitor monitor =
+                new DiskUsageMonitor(1, collector, 0.85, 0.80, (usage, locked) -> {});
+        monitor.update(0.90);
+
+        monitor.runOnce();
+
+        assertThat(monitor.isLocked()).isTrue();
+        assertThat(monitor.getLastUsageRatio()).isEqualTo(0.90);
+        assertThatThrownBy(collector::collect).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void testSharedStoreRetriesUntilFirstSuccessfulSample() throws Exception {
+        File first = Files.createDirectory(tempDir.toPath().resolve("first")).toFile();
+        File second = Files.createDirectory(tempDir.toPath().resolve("second")).toFile();
+        File third = Files.createDirectory(tempDir.toPath().resolve("third")).toFile();
+        AtomicInteger attempts = new AtomicInteger();
+        DiskUsageCollector collector =
+                new DiskUsageCollector(
+                        Arrays.asList(first, second, third),
+                        store -> {
+                            if (attempts.incrementAndGet() == 1) {
+                                throw new IOException("Transient disk space query failure");
+                            }
+                            return 0.95;
+                        });
+
+        assertThat(collector.collect()).isEqualTo(0.95);
+        assertThat(attempts.get()).isEqualTo(2);
     }
 
     @Test
