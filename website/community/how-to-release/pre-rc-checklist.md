@@ -30,7 +30,7 @@ Run through this before cutting a release candidate. It catches the problems tha
 - [ ] `fluss-cpp` Bazel build smoke test passes:
 
   ```bash
-  cd fluss-rust/bindings/cpp && bazel build //...
+  cd fluss-rust/bindings/cpp && bazel build --action_env=CARGO="$(command -v cargo)" //...
   ```
 
 - [ ] On native `amd64` and `arm64` buildx nodes, the Gateway distribution and
@@ -47,7 +47,8 @@ Run through this before cutting a release candidate. It catches the problems tha
 - [ ] `cargo deny check licenses` passes; the Rust dependency list is regenerated and committed
 - [ ] `fluss-gateway/scripts/generate_binary_license.py --check` passes and
   the Gateway binary `LICENSE` / `NOTICE` match its runtime dependency closure
-- [ ] Java + Rust + binding + Gateway CI is green on the release branch
+- [ ] Java + Rust + binding + Gateway CI is green on the release branch. `Client Integration` and
+  `Rust Build and Tests` don't run there automatically: start them from the Actions tab on that branch
 - [ ] `LICENSE` / `NOTICE` cover any third-party content bundled in the source release (including under `fluss-rust/`)
 
 Once these pass, proceed to [Creating a Fluss Release](creating-a-fluss-release.mdx).

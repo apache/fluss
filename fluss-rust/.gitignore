@@ -34,3 +34,7 @@ uv.lock
 # CPP
 *CMakeFiles/
 .cache/
+
+# Bazel
+/bazel-*
+/MODULE.bazel.lock
