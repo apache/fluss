@@ -32,6 +32,7 @@ import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -242,36 +243,28 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
             } catch (PartitionNotExistException e) {
                 return CompletableFuture.completedFuture(new LookupResult(Collections.emptyList()));
             } catch (InvalidBucketRoutingException e) {
-                CompletableFuture<LookupResult> failed = new CompletableFuture<>();
-                failed.completeExceptionally(e);
-                return failed;
+                return FutureUtils.completedExceptionally(e);
             }
         }
 
         // Compute bucket ID after partition resolution — needs per-partition bucket count
         int bucketId = bucketingFunction.bucketing(bucketKeyBytes, bucketCount);
 
-        CompletableFuture<LookupResult> lookupFuture = new CompletableFuture<>();
         TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucketId);
-        lookupClient
+        return lookupClient
                 .prefixLookup(
                         tableInfo.getTablePath(),
                         tableBucket,
                         keyLayout.encode(KvNamespace.DATA, prefixKeyBytes),
                         bucketCount)
-                .whenComplete(
-                        (result, error) -> {
-                            if (error != null) {
-                                lookupFuture.completeExceptionally(
-                                        new RuntimeException(
-                                                "Failed to perform prefix lookup for table: "
-                                                        + tableInfo.getTablePath(),
-                                                error));
-                            } else {
-                                handleLookupResponse(result, lookupFuture);
-                            }
-                        });
-        return lookupFuture;
+                .exceptionally(
+                        error -> {
+                            throw new RuntimeException(
+                                    "Failed to perform prefix lookup for table: "
+                                            + tableInfo.getTablePath(),
+                                    error);
+                        })
+                .thenCompose(this::decodeLookupResponse);
     }
 
     /** Copies the key values that can be backed by mutable memory: strings and binaries. */

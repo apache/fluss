@@ -21,13 +21,16 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -124,6 +127,17 @@ class LookupQueue {
         return clock;
     }
 
+    /** Returns the buckets that still have live lookups in the retry queue. */
+    Set<TableBucket> pendingRetryBuckets() {
+        Set<TableBucket> buckets = new HashSet<>();
+        for (AbstractLookupQuery<?> lookup : reEnqueuedLookupQueue) {
+            if (!lookup.future().isDone()) {
+                buckets.add(lookup.tableBucket());
+            }
+        }
+        return buckets;
+    }
+
     boolean hasUnDrained() {
         return !lookupQueue.isEmpty() || !reEnqueuedLookupQueue.isEmpty();
     }
@@ -146,6 +160,10 @@ class LookupQueue {
                 AbstractLookupQuery<?> lookup = reEnqueuedLookupQueue.poll();
                 if (lookup == null) {
                     break;
+                }
+                if (lookup.future().isDone()) {
+                    reEnqueuedToCheck--;
+                    continue;
                 }
                 long retryDelayMs = lookup.nextRetryTimeMs() - clock.milliseconds();
                 if (retryDelayMs <= 0) {

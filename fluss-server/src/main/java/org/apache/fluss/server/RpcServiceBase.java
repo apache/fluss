@@ -23,6 +23,7 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
@@ -460,7 +461,21 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         authorizeTable(OperationType.DESCRIBE, tablePath);
 
         final SchemaInfo schemaInfo;
-        if (request.hasSchemaId()) {
+        if (request.hasExpectedTableId()) {
+            if (currentApiVersion() < ApiKeys.GET_TABLE_SCHEMA_EXPECTED_TABLE_ID_MIN_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Schema queries bound to a table ID require GET_TABLE_SCHEMA version "
+                                + ApiKeys.GET_TABLE_SCHEMA_EXPECTED_TABLE_ID_MIN_VERSION
+                                + " or newer.");
+            }
+            if (!request.hasSchemaId()) {
+                throw new InvalidRequestException(
+                        "A schema ID is required for a schema query bound to a table ID.");
+            }
+            schemaInfo =
+                    metadataManager.getSchemaById(
+                            tablePath, request.getExpectedTableId(), request.getSchemaId());
+        } else if (request.hasSchemaId()) {
             schemaInfo = metadataManager.getSchemaById(tablePath, request.getSchemaId());
         } else {
             schemaInfo = metadataManager.getLatestSchema(tablePath);
@@ -468,6 +483,9 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         GetTableSchemaResponse response = new GetTableSchemaResponse();
         response.setSchemaId(schemaInfo.getSchemaId());
         response.setSchemaJson(schemaInfo.getSchema().toJsonBytes());
+        if (request.hasExpectedTableId()) {
+            response.setTableId(request.getExpectedTableId());
+        }
         return CompletableFuture.completedFuture(response);
     }
 

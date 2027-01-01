@@ -37,6 +37,7 @@ import org.apache.fluss.rpc.messages.AuthenticateResponse;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
+import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -525,6 +526,20 @@ final class ServerConnection {
                             + version
                             + '.');
         }
+
+        if (apiKey == ApiKeys.GET_TABLE_SCHEMA
+                && version < ApiKeys.GET_TABLE_SCHEMA_EXPECTED_TABLE_ID_MIN_VERSION
+                && ((GetTableSchemaRequest) rawRequest).hasExpectedTableId()) {
+            throw new UnsupportedVersionException(
+                    "Schema queries bound to a table ID require GET_TABLE_SCHEMA version "
+                            + ApiKeys.GET_TABLE_SCHEMA_EXPECTED_TABLE_ID_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
+
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {
             ProduceLogRequest produceLogRequest = (ProduceLogRequest) rawRequest;
             if (hasHistoricalProduce(produceLogRequest)) {

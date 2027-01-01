@@ -20,7 +20,9 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.FlussBucketingFunction;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.table.FlussTable;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -139,6 +141,24 @@ class SecondaryIndexLookupITCase {
                     .isInstanceOf(PrefixKeyLookuper.class);
             assertThat(lookup.lookupBy("b", "pt", "a").createLookuper())
                     .isInstanceOf(SecondaryIndexLookuper.class);
+        }
+    }
+
+    @Test
+    void testPhysicalLookupOnlySupportsTheBaseTable() throws Exception {
+        createTable(false);
+        TableInfo index = replica.getTableInfo();
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Table table = connection.getTable(path);
+                Table indexTable = new FlussTable((FlussConnection) connection, path, index)) {
+            assertThat(table.newLookup().createLookuper(new TableBucket(tableId, 0))).isNotNull();
+            assertThatThrownBy(
+                            () ->
+                                    indexTable
+                                            .newLookup()
+                                            .createLookuper(new TableBucket(index.getTableId(), 0)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("index tables");
         }
     }
 
