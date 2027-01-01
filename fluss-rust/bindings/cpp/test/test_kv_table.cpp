@@ -319,6 +319,9 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
     fluss::TablePath table_path("fluss", "test_lookup_complex_matrix_cpp");
 
     auto row_seq_label = DataType::Row({{"seq", DataType::Int()}, {"label", DataType::String()}});
+    auto row_dec_small = DataType::Row({{"dec", DataType::Decimal(10, 2)},
+                                        {"tiny", DataType::TinyInt()},
+                                        {"small", DataType::SmallInt()}});
 
     auto schema =
         fluss::Schema::NewBuilder()
@@ -357,6 +360,8 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
                                  }))
             .AddColumn("m_str_tiny", DataType::Map(DataType::String(), DataType::TinyInt()))
             .AddColumn("arr_small", DataType::Array(DataType::SmallInt()))
+            .AddColumn("arr_row_dec", DataType::Array(row_dec_small))
+            .AddColumn("m_str_row_dec", DataType::Map(DataType::String(), row_dec_small))
             .SetPrimaryKeys({"id"})
             .Build();
 
@@ -505,6 +510,25 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
             a.SetInt32(1, -2000);
             row.Set("arr_small", std::move(a));
         }
+        // array<row<dec,tiny,small>> and map<string, row<dec,tiny,small>>
+        {
+            auto make_row = [] {
+                fluss::GenericRow r(3);
+                r.SetDecimal(0, "12.5");
+                r.SetInt32(1, -128);
+                r.SetInt32(2, 32767);
+                return r;
+            };
+            fluss::ArrayWriter a(1, row_dec_small);
+            a.SetRow(0, make_row());
+            row.Set("arr_row_dec", std::move(a));
+
+            fluss::MapWriter m(1, DataType::String(), row_dec_small);
+            m.SetKeyString("k");
+            m.SetValueRow(make_row());
+            m.Commit();
+            row.Set("m_str_row_dec", std::move(m));
+        }
 
         ASSERT_OK(writer.Upsert(row));
         ASSERT_OK(writer.Flush());
@@ -569,6 +593,20 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
         EXPECT_EQ(a.At(0).Field(1).GetString(), "one");
         EXPECT_EQ(a.At(1).Field(0).GetInt32(), 2);
         EXPECT_EQ(a.At(1).Field(1).GetString(), "two");
+    }
+    // array<row<dec,tiny,small>> and map<string, row<dec,tiny,small>>
+    {
+        auto check_row = [](const fluss::Value& r) {
+            EXPECT_EQ(r.Field(0).GetDecimalString(), "12.50");
+            EXPECT_EQ(r.Field(1).GetInt32(), -128);
+            EXPECT_EQ(r.Field(2).GetInt32(), 32767);
+        };
+        auto a = result.GetValue("arr_row_dec");
+        ASSERT_EQ(a.Size(), 1u);
+        check_row(a.At(0));
+        auto m = result.GetValue("m_str_row_dec");
+        ASSERT_EQ(m.Size(), 1u);
+        check_row(m.ValueAt(0));
     }
     // row<inner: row<n>>
     {

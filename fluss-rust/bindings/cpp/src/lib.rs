@@ -4588,7 +4588,15 @@ impl MapWriterInner {
             .pending_key
             .take()
             .ok_or_else(|| "MapWriter: entry key not set before commit".to_string())?;
-        let value = self.pending_value.take().unwrap_or(fcore::row::Datum::Null);
+        let pending = self.pending_value.take().unwrap_or(fcore::row::Datum::Null);
+        let value = match (&pending, &self.value_type) {
+            (fcore::row::Datum::Row(row), DataType::Row(row_type)) => {
+                let resolved =
+                    types::resolve_nested_row(row, Some(row_type)).map_err(|e| e.to_string())?;
+                fcore::row::Datum::Row(Box::new(resolved))
+            }
+            _ => pending,
+        };
         self.writer_mut()?
             .write_entry(key, value)
             .map_err(|e| e.to_string())
@@ -4905,14 +4913,19 @@ impl ArrayWriterInner {
 
     fn aw_set_row(&mut self, idx: usize, row: &mut GenericRowInner) -> Result<(), String> {
         self.ensure_writable(idx)?;
-        if !matches!(self.element_type, fcore::metadata::DataType::Row(_)) {
-            return Err(format!(
-                "ArrayWriter type mismatch: expected ROW element, got {}",
-                self.element_type
-            ));
-        }
+        let row_type = match &self.element_type {
+            fcore::metadata::DataType::Row(rt) => rt,
+            _ => {
+                return Err(format!(
+                    "ArrayWriter type mismatch: expected ROW element, got {}",
+                    self.element_type
+                ));
+            }
+        };
+        let resolved =
+            types::resolve_nested_row(&row.row, Some(row_type)).map_err(|e| e.to_string())?;
         self.writer_mut()?
-            .write_row(idx, &row.row)
+            .write_row(idx, &resolved)
             .map_err(|e| e.to_string())
     }
 
@@ -4967,3 +4980,179 @@ fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::D
 }
 
 mod consumer_offsets;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fcore::metadata::{DataField, DataTypes, RowType};
+    use fcore::row::{Datum, Decimal, FlussArray, GenericRow};
+
+    fn typed_row() -> RowType {
+        RowType::new(vec![
+            DataField::new("amount", DataTypes::decimal(10, 2), None),
+            DataField::new("tiny", DataTypes::tinyint(), None),
+            DataField::new("small", DataTypes::smallint(), None),
+        ])
+    }
+
+    /// The datums a C++ `GenericRow` holds after SetDecimal and SetInt32.
+    fn cpp_row(amount: &str, tiny: i32, small: i32) -> GenericRow<'static> {
+        GenericRow {
+            values: vec![
+                Datum::String(amount.to_string().into()),
+                Datum::Int32(tiny),
+                Datum::Int32(small),
+            ],
+        }
+    }
+
+    fn expected_row(unscaled: i64, tiny: i8, small: i16) -> GenericRow<'static> {
+        GenericRow {
+            values: vec![
+                Datum::Decimal(Decimal::from_unscaled_long(unscaled, 10, 2).unwrap()),
+                Datum::Int8(tiny),
+                Datum::Int16(small),
+            ],
+        }
+    }
+
+    fn write_array(
+        element_type: RowType,
+        rows: Vec<GenericRow<'static>>,
+    ) -> Result<FlussArray, String> {
+        let element_type = DataType::Row(element_type);
+        let mut writer = ArrayWriterInner {
+            writer: Some(fcore::row::binary_array::FlussArrayWriter::new(
+                rows.len(),
+                &element_type,
+            )),
+            completed: None,
+            element_type,
+            num_elements: rows.len(),
+        };
+        for (idx, row) in rows.into_iter().enumerate() {
+            writer.aw_set_row(idx, &mut GenericRowInner { row })?;
+        }
+        writer.complete_if_needed()?;
+        Ok(writer.completed.unwrap())
+    }
+
+    /// Writes `{"k": row}` and returns the values of the map.
+    fn write_map(value_type: DataType, row: GenericRow<'static>) -> Result<FlussArray, String> {
+        let key_type = DataTypes::string();
+        let mut writer = MapWriterInner {
+            writer: Some(fcore::row::binary_map::FlussMapWriter::new(
+                1,
+                &key_type,
+                &value_type,
+            )),
+            completed: None,
+            key_type,
+            value_type,
+            pending_key: None,
+            pending_value: None,
+        };
+        writer.mw_key_str("k")?;
+        writer.mw_value_row(&mut GenericRowInner { row })?;
+        writer.mw_commit()?;
+        writer.complete_if_needed()?;
+        Ok(writer.completed.unwrap().value_array().clone())
+    }
+
+    fn read_row(array: &FlussArray, idx: usize, row_type: &RowType) -> GenericRow<'static> {
+        let columns: Vec<_> = row_type
+            .fields()
+            .iter()
+            .map(|f| fcore::metadata::Column::new(f.name(), f.data_type().clone()))
+            .collect();
+        let row = array.get_row(idx, row_type).unwrap();
+        types::internal_row_to_owned_generic(&row, &columns).unwrap()
+    }
+
+    #[test]
+    fn row_in_array_or_map_resolves_field_types() {
+        // Extra decimal digits are rounded, as for a top-level DECIMAL column.
+        let cases = [
+            (
+                cpp_row("12.34", 127, -32768),
+                expected_row(1234, 127, -32768),
+            ),
+            (
+                cpp_row("12.5", -128, 32767),
+                expected_row(1250, -128, 32767),
+            ),
+            (cpp_row("-12.345", 0, 0), expected_row(-1235, 0, 0)),
+            (GenericRow::new(3), GenericRow::new(3)),
+        ];
+        let rows = cases.iter().map(|(row, _)| row.clone()).collect();
+        let array = write_array(typed_row(), rows).unwrap();
+        for (idx, (row, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(read_row(&array, idx, &typed_row()), expected);
+            let values = write_map(DataType::Row(typed_row()), row).unwrap();
+            assert_eq!(read_row(&values, 0, &typed_row()), expected);
+        }
+    }
+
+    #[test]
+    fn deeper_rows_in_array_or_map_resolve_field_types() {
+        // ROW<r ROW<..>, a ARRAY<ROW<..>>>
+        let outer_type = RowType::new(vec![
+            DataField::new("r", DataType::Row(typed_row()), None),
+            DataField::new("a", DataTypes::array(DataType::Row(typed_row())), None),
+        ]);
+        let inner = write_array(typed_row(), vec![cpp_row("3.4", 3, 4)]).unwrap();
+        let outer = GenericRow {
+            values: vec![
+                Datum::Row(Box::new(cpp_row("1.2", 1, 2))),
+                Datum::Array(inner),
+            ],
+        };
+
+        let array = write_array(outer_type.clone(), vec![outer.clone()]).unwrap();
+        let values = write_map(DataType::Row(outer_type.clone()), outer).unwrap();
+        for written in [array, values] {
+            let row = read_row(&written, 0, &outer_type);
+            assert_eq!(row.values[0], Datum::Row(Box::new(expected_row(120, 1, 2))));
+            let Datum::Array(inner) = &row.values[1] else {
+                panic!("expected array, got {:?}", row.values[1]);
+            };
+            assert_eq!(read_row(inner, 0, &typed_row()), expected_row(340, 3, 4));
+        }
+    }
+
+    #[test]
+    fn row_in_array_or_map_rejects_invalid_fields() {
+        let not_null = RowType::new(vec![DataField::new(
+            "amount",
+            DataTypes::decimal(10, 2).as_non_nullable(),
+            None,
+        )]);
+        let mut bool_as_tiny = cpp_row("1", 1, 1);
+        bool_as_tiny.values[1] = Datum::Bool(true);
+        let cases = [
+            (typed_row(), cpp_row("1", 128, 1), "128 overflows TinyInt"),
+            (
+                typed_row(),
+                cpp_row("1", 1, -32769),
+                "-32769 overflows SmallInt",
+            ),
+            (typed_row(), cpp_row("abc", 1, 1), "invalid decimal string"),
+            (
+                typed_row(),
+                cpp_row("123456789", 1, 1),
+                "precision overflow",
+            ),
+            (typed_row(), bool_as_tiny, "expected TinyInt, got Bool"),
+            (not_null, GenericRow::new(1), "non-nullable"),
+        ];
+        for (row_type, row, expected) in cases {
+            let error = write_array(row_type.clone(), vec![row.clone()]).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            let error = write_map(DataType::Row(row_type), row).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+
+        // A row is still not a valid value for another value type.
+        assert!(write_map(DataTypes::int(), cpp_row("1", 1, 1)).is_err());
+    }
+}
