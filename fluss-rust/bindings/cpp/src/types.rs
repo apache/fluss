@@ -705,20 +705,30 @@ fn resolve_datum<'a>(
         Datum::Array(a) => Datum::Array(a.clone()),
         Datum::Map(m) => Datum::Map(m.clone()),
         Datum::Row(nested) => {
-            // A nested row carries untyped datums; resolve each field against
-            // the ROW's own field types so decimals/narrowing work recursively.
-            let field_types = match target {
-                Some(fcore::metadata::DataType::Row(rt)) => Some(rt.fields()),
+            let row_type = match target {
+                Some(fcore::metadata::DataType::Row(rt)) => Some(rt),
                 _ => None,
             };
-            let mut out = fcore::row::GenericRow::new(nested.values.len());
-            for (i, d) in nested.values.iter().enumerate() {
-                let ft = field_types.and_then(|f| f.get(i)).map(|f| f.data_type());
-                out.set_field(i, resolve_datum(d, ft, i)?);
-            }
-            Datum::Row(Box::new(out))
+            Datum::Row(Box::new(resolve_nested_row(nested, row_type)?))
         }
     })
+}
+
+/// Resolve the fields of a nested ROW against the ROW's own field types, so
+/// decimals/narrowing work recursively. Also used for ROW array elements and
+/// map values, which are serialized before the enclosing row is resolved.
+pub fn resolve_nested_row<'a>(
+    row: &'a fcore::row::GenericRow<'_>,
+    row_type: Option<&fcore::metadata::RowType>,
+) -> Result<fcore::row::GenericRow<'a>> {
+    let mut out = fcore::row::GenericRow::new(row.values.len());
+    for (i, datum) in row.values.iter().enumerate() {
+        let target = row_type
+            .and_then(|rt| rt.fields().get(i))
+            .map(|f| f.data_type());
+        out.set_field(i, resolve_datum(datum, target, i)?);
+    }
+    Ok(out)
 }
 
 /// Convert a CompactedRow (lookup result) to an owned GenericRow<'static>.
