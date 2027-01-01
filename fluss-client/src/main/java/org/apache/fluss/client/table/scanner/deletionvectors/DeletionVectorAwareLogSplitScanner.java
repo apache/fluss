@@ -20,6 +20,7 @@ package org.apache.fluss.client.table.scanner.deletionvectors;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.client.table.scanner.TableScan;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
@@ -58,7 +59,8 @@ public final class DeletionVectorAwareLogSplitScanner implements BatchScanner {
         this.logFilter =
                 new DeletionVectorLogFilter(
                         tableBucket, split.getStartOffset(), endOffset, split.getDeletionVector());
-        this.logScanner = table.newScan().project(projectedFields).createLogScanner();
+        this.logScanner =
+                TableScan.createBoundedLogScanner(table.newScan().project(projectedFields));
         try {
             if (tableBucket.getPartitionId() == null) {
                 logScanner.subscribe(tableBucket.getBucket(), split.getStartOffset());

@@ -242,7 +242,8 @@ class MetadataUpdaterITCase {
                                         connection.getAdmin()),
                                 null,
                                 null,
-                                ReadMode.HIGH_WATERMARK)) {
+                                ReadMode.HIGH_WATERMARK,
+                                false)) {
             int bucketCount =
                     cluster.getBucketCountOrElseThrow(
                             TableOrPartition.ofTable(tableInfo.getTableId()));

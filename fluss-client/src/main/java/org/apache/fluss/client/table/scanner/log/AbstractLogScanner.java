@@ -161,7 +161,7 @@ abstract class AbstractLogScanner<R> implements AutoCloseable {
                 } else {
                     // before returning the fetched records, send off the next round of fetches
                     // to enable pipelining while the user is handling the current batch.
-                    logFetcher.sendFetches();
+                    logFetcher.prefetch();
                     return toResult(scanRecords);
                 }
             } while (System.nanoTime() - startNanos < timeoutNanos);

@@ -18,20 +18,29 @@
 package org.apache.fluss.client.table.scanner.batch;
 
 import org.apache.fluss.bucketing.BucketingFunction;
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.admin.KvSnapshotLease;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplitScanner;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.write.HashBucketAssigner;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.lake.source.LakeSplit;
+import org.apache.fluss.lake.source.SortedRecordReader;
+import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
@@ -42,14 +51,18 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.lease.KvSnapshotTableLease;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +74,7 @@ import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** IT Case for {@link BatchScanner}. */
 class BatchScannerITCase extends ClientToServerITCaseBase {
@@ -105,6 +119,108 @@ class BatchScannerITCase extends ClientToServerITCaseBase {
             remoteFileDownloader = null;
         }
         super.teardown();
+    }
+
+    @ParameterizedTest
+    @EnumSource(ScannerType.class)
+    void testDroppedPartition(ScannerType type) throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db", "test_dropped_partition");
+        long tableId =
+                createTable(
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.INT())
+                                                .column("dt", DataTypes.STRING())
+                                                .primaryKey("id", "dt")
+                                                .build())
+                                .distributedBy(1, "id")
+                                .partitionedBy("dt")
+                                .build(),
+                        false);
+        admin.createPartition(tablePath, newPartitionSpec("dt", "p1"), false).get();
+        long partitionId = admin.listPartitionInfos(tablePath).get().get(0).getPartitionId();
+        TableBucket bucket = new TableBucket(tableId, partitionId, 0);
+        try (Table table = conn.getTable(tablePath);
+                BatchScanner scanner = createScanner(type, table, bucket)) {
+            admin.dropPartition(tablePath, newPartitionSpec("dt", "p1"), false).get();
+            assertThatThrownBy(
+                            () -> {
+                                long start = System.nanoTime();
+                                while (System.nanoTime() - start
+                                        < Duration.ofSeconds(10).toNanos()) {
+                                    try (CloseableIterator<InternalRow> batch =
+                                            scanner.pollBatch(Duration.ofMillis(200))) {
+                                        assertThat(batch).isNotNull();
+                                    }
+                                }
+                            })
+                    .isInstanceOf(PartitionNotExistException.class);
+        }
+        // A fresh connection may fetch metadata from any tablet server. The drop future
+        // can complete before all of them have invalidated their partition mappings.
+        retry(
+                Duration.ofSeconds(30),
+                () ->
+                        FLUSS_CLUSTER_EXTENSION
+                                .getTabletServers()
+                                .forEach(
+                                        server ->
+                                                assertThat(
+                                                                server.getMetadataCache()
+                                                                        .getPhysicalTablePath(
+                                                                                partitionId))
+                                                        .isEmpty()));
+        try (Connection fresh = ConnectionFactory.createConnection(clientConf);
+                Table table = fresh.getTable(tablePath)) {
+            assertThatThrownBy(
+                            () -> {
+                                try (BatchScanner unexpected = createScanner(type, table, bucket)) {
+                                    throw new AssertionError("Subscribed to a dropped partition");
+                                }
+                            })
+                    .isInstanceOf(PartitionNotExistException.class);
+        }
+    }
+
+    private static class EmptySortedLakeSource extends TestingLakeSource {
+        @Override
+        public SortedRecordReader createRecordReader(ReaderContext<LakeSplit> context) {
+            return new SortedRecordReader() {
+                @Override
+                public Comparator<InternalRow> order() {
+                    return Comparator.comparingInt(row -> row.getInt(0));
+                }
+
+                @Override
+                public CloseableIterator<LogRecord> read() {
+                    return CloseableIterator.emptyIterator();
+                }
+            };
+        }
+    }
+
+    private enum ScannerType {
+        KV,
+        LAKE,
+        DELETION_VECTOR
+    }
+
+    private static BatchScanner createScanner(ScannerType type, Table table, TableBucket bucket)
+            throws Exception {
+        switch (type) {
+            case KV:
+                return new KvSnapshotAndLogBatchScanner(table, bucket, -1, 0, 1, null);
+            case LAKE:
+                return new LakeSnapshotAndLogSplitScanner(
+                        table, new EmptySortedLakeSource(), null, bucket, 0, 1, null);
+            case DELETION_VECTOR:
+                return new DeletionVectorAwareLogSplitScanner(
+                        table, new DeletionVectorAwareLogSplit(bucket, 0, 1, null), null);
+            default:
+                throw new IllegalArgumentException("Unknown scanner type " + type);
+        }
     }
 
     @Test

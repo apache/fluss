@@ -114,6 +114,7 @@ public class LogFetcher implements Closeable {
     private final RemoteLogDownloader remoteLogDownloader;
     private final FetchLogReadPreference readPreference;
     private final ReadMode readMode;
+    private final boolean boundedScan;
 
     @GuardedBy("this")
     private final Set<Integer> nodesWithPendingFetchRequests;
@@ -142,7 +143,8 @@ public class LogFetcher implements Closeable {
                 scannerMetricGroup,
                 remoteFileDownloader,
                 schemaResolution,
-                ReadMode.HIGH_WATERMARK);
+                ReadMode.HIGH_WATERMARK,
+                false);
     }
 
     LogFetcher(
@@ -153,7 +155,9 @@ public class LogFetcher implements Closeable {
             ScannerMetricGroup scannerMetricGroup,
             RemoteFileDownloader remoteFileDownloader,
             LogRecordReadContext.SchemaResolution schemaResolution,
-            ReadMode readMode) {
+            ReadMode readMode,
+            boolean boundedScan) {
+        this.boundedScan = boundedScan;
         this.readMode = checkNotNull(readMode);
         this.tableReadContexts = new HashMap<>();
         this.chunkedFactory =
@@ -254,18 +258,29 @@ public class LogFetcher implements Closeable {
      */
     public void sendFetches() {
         checkAndUpdateMetadata(fetchableBuckets());
-        synchronized (this) {
-            // Recompute after metadata update because response callbacks can populate the buffer.
-            // Don't perform heavy I/O operations or synchronous waits here.
-            Map<Integer, FetchLogRequest> fetchRequestMap =
-                    prepareFetchLogRequests(fetchableBuckets());
-            fetchRequestMap.forEach(
-                    (nodeId, fetchLogRequest) -> {
-                        LOG.debug("Adding pending request for node id {}", nodeId);
-                        nodesWithPendingFetchRequests.add(nodeId);
-                        sendFetchRequest(nodeId, fetchLogRequest);
-                    });
+        sendFetchesToAvailableLeaders();
+    }
+
+    void prefetch() {
+        // A bounded split may already have reached its end. Defer metadata errors until
+        // the caller needs more data so a failed refresh cannot discard the current batch.
+        if (boundedScan) {
+            sendFetchesToAvailableLeaders();
+        } else {
+            sendFetches();
         }
+    }
+
+    private synchronized void sendFetchesToAvailableLeaders() {
+        // Recompute after metadata update because response callbacks can populate the buffer.
+        // Don't perform heavy I/O operations or synchronous waits here.
+        Map<Integer, FetchLogRequest> fetchRequestMap = prepareFetchLogRequests(fetchableBuckets());
+        fetchRequestMap.forEach(
+                (nodeId, fetchLogRequest) -> {
+                    LOG.debug("Adding pending request for node id {}", nodeId);
+                    nodesWithPendingFetchRequests.add(nodeId);
+                    sendFetchRequest(nodeId, fetchLogRequest);
+                });
     }
 
     /**
@@ -323,14 +338,11 @@ public class LogFetcher implements Closeable {
                 } else {
                     metadataUpdater.updateTableOrPartitionMetadata(tablePath, null);
                 }
-            } catch (Exception e) {
-                if (e instanceof PartitionNotExistException) {
-                    LOG.warn(
-                            "Receive PartitionNotExistException when update metadata, ignore it",
-                            e);
-                } else {
+            } catch (PartitionNotExistException e) {
+                if (boundedScan) {
                     throw e;
                 }
+                LOG.warn("Ignoring missing partition during streaming metadata refresh", e);
             }
         }
     }
