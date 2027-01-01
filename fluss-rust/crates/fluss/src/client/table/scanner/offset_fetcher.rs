@@ -250,14 +250,26 @@ impl LogScannerInner {
         Ok(())
     }
 
-    pub(super) async fn wait_for_data_or_reset(&self, remaining: Duration) -> Result<bool> {
-        let data = self.log_fetcher.log_fetch_buffer.await_not_empty(remaining);
-        if self.offset_fetcher.lock().requests.is_empty() {
-            return data.await;
-        }
-        tokio::select! {
-            ready = data => ready,
-            result = self.complete_next_reset() => result.map(|()| true),
+    /// Call before collecting and await only if neither collect made progress.
+    /// Returns false when the poll deadline expires.
+    pub(super) fn arm_poll_progress_wait(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Result<bool>> + '_ {
+        // Creating Notified now observes notify_waiters() during collection without
+        // leaving a permit for the next poll if this one returns data.
+        let fetch_completed = self.log_fetcher.fetch_completed.notified();
+        async move {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let resetting = !self.offset_fetcher.lock().requests.is_empty();
+            tokio::select! {
+                ready = self.log_fetcher.log_fetch_buffer.await_not_empty(deadline - now) => ready,
+                () = fetch_completed => Ok(true),
+                result = self.complete_next_reset(), if resetting => result.map(|()| true),
+            }
         }
     }
 }

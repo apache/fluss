@@ -4600,4 +4600,137 @@ mod table_test {
 
         admin.drop_table(&table_path, false).await.expect("drop");
     }
+
+    #[tokio::test]
+    async fn scan_small_fetch_max_bytes_does_not_starve_buckets() {
+        use fluss::config::NoKeyAssigner;
+        use fluss::metadata::TableBucket;
+
+        const ROUNDS: i32 = 3;
+
+        let connection = FlussConnection::new(Config {
+            bootstrap_servers: std::env::var("FLUSS_BOOTSTRAP_SERVERS").unwrap_or_else(|_| {
+                get_shared_cluster()
+                    .plaintext_bootstrap_servers()
+                    .to_owned()
+            }),
+            writer_bucket_no_key_assigner: NoKeyAssigner::RoundRobin,
+            scanner_log_fetch_max_bytes: 1,
+            scanner_log_fetch_max_bytes_for_bucket: 1,
+            ..Config::default()
+        })
+        .await
+        .expect("connect");
+        let admin = connection.get_admin().expect("admin");
+        let path = TablePath::new(
+            "fluss",
+            format!("fetch_fairness_{}", uuid::Uuid::new_v4().simple()),
+        );
+        let tablet_count = admin
+            .get_server_nodes()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|node| *node.server_type() == fluss::ServerType::TabletServer)
+            .count();
+        let bucket_count = tablet_count as i32 + 1;
+        let descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("id", DataTypes::int())
+                    .build()
+                    .unwrap(),
+            )
+            .distributed_by(Some(bucket_count), vec![])
+            .property("table.log.tiered.local-segments", "100")
+            .build()
+            .expect("descriptor");
+        create_table(&admin, &path, &descriptor).await;
+        let buckets: Vec<_> = (0..bucket_count).collect();
+        wait_for_table_buckets_ready(&admin, &path, &buckets).await;
+
+        let table = connection.get_table(&path).await.expect("table");
+        let cluster = table.metadata().get_cluster();
+        let mut first_by_leader = HashMap::new();
+        let (first, second) = buckets
+            .iter()
+            .find_map(|&id| {
+                let bucket = TableBucket::new(table.get_table_info().table_id, id);
+                let leader = cluster.leader_for(&bucket).expect("bucket leader");
+                first_by_leader
+                    .insert(leader.id(), id)
+                    .map(|first| (first, id))
+            })
+            .expect("two buckets with the same leader");
+
+        let writer = table.new_append().unwrap().create_writer().unwrap();
+        for round in 0..ROUNDS {
+            let mut row = GenericRow::new(1);
+            row.set_field(0, round);
+            let acks: Vec<_> = (0..bucket_count)
+                .map(|_| writer.append(&row).unwrap())
+                .collect();
+            writer.flush().await.unwrap();
+            for ack in acks {
+                ack.await.unwrap();
+            }
+        }
+
+        let starts = HashMap::from([(first, EARLIEST_OFFSET), (second, EARLIEST_OFFSET)]);
+        let expected_offsets: Vec<_> = (0..i64::from(ROUNDS)).collect();
+        let expected_count = starts.len() * expected_offsets.len();
+        let scanner = table.new_scan().create_log_scanner().unwrap();
+        scanner.subscribe_buckets(&starts).await.unwrap();
+        let records = poll_until_count(
+            expected_count,
+            DEFAULT_POLL_TIMEOUT,
+            Duration::from_secs(1),
+            async |timeout| {
+                scanner
+                    .poll(timeout)
+                    .await
+                    .unwrap()
+                    .into_records_by_buckets()
+                    .into_iter()
+                    .flat_map(|(bucket, records)| {
+                        records
+                            .into_iter()
+                            .map(move |r| (bucket.bucket_id(), r.offset()))
+                    })
+                    .collect()
+            },
+        )
+        .await;
+
+        let scanner = table.new_scan().create_record_batch_log_scanner().unwrap();
+        scanner.subscribe_buckets(&starts).await.unwrap();
+        let batches: Vec<_> = collect_batches(&scanner, expected_count)
+            .await
+            .into_iter()
+            .map(|batch| {
+                assert_eq!(batch.num_records(), 1);
+                (batch.bucket().bucket_id(), batch.base_offset())
+            })
+            .collect();
+
+        let preserves_order =
+            !server_predates_1_0() && !fluss_test_cluster::fluss_version().starts_with("1.0.");
+        for (mode, results) in [("LogScanner", records), ("RecordBatchLogScanner", batches)] {
+            assert_eq!(results.len(), expected_count, "{mode}");
+            for bucket in [first, second] {
+                let offsets: Vec<_> = results
+                    .iter()
+                    .filter_map(|&(id, offset)| (id == bucket).then_some(offset))
+                    .collect();
+                assert_eq!(offsets, expected_offsets, "{mode}, bucket {bucket}");
+            }
+            if preserves_order {
+                assert!(
+                    results.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                    "{mode} did not alternate buckets: {results:?}"
+                );
+            }
+        }
+        admin.drop_table(&path, false).await.unwrap();
+    }
 }

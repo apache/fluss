@@ -252,13 +252,7 @@ impl ReadContextResolver {
         Ok(())
     }
 
-    /// Returns the initial schema ID.
-    pub fn initial_schema_id(&self) -> i16 {
-        self.initial_schema_id
-    }
-
-    /// Returns the projection fields if active, used for fetch request pushdown.
-    #[allow(dead_code)]
+    /// Returns the projected columns in the order requested by the scanner.
     pub fn projected_fields(&self) -> Option<&[usize]> {
         self.projected_fields.as_deref()
     }

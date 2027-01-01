@@ -93,12 +93,12 @@ pub(crate) trait CompletedFetch: Send + Sync {
     fn fetch_records(&mut self, max_records: usize) -> Result<FetchResult<Vec<ScanRecord>>>;
     fn fetch_batches(&mut self, max_batches: usize) -> Result<FetchResult<Vec<FetchedBatch>>>;
     fn is_consumed(&self) -> bool;
-    fn records_read(&self) -> usize;
     fn drain(&mut self);
     fn size_in_bytes(&self) -> usize;
     fn high_watermark(&self) -> i64;
     fn is_initialized(&self) -> bool;
     fn set_initialized(&mut self, subscription: Option<Arc<BucketScanStatus>>);
+    fn initial_fetch_offset(&self) -> i64;
     fn next_fetch_offset(&self) -> i64;
 }
 
@@ -433,6 +433,7 @@ pub struct DefaultCompletedFetch {
     batches: LogRecordsBatches,
     resolver: Arc<ReadContextResolver>,
     is_remote: bool,
+    initial_fetch_offset: i64,
     next_fetch_offset: i64,
     /// Offset the server scanned up to while pruning batches by their
     /// statistics, or [`NO_FILTERED_END_OFFSET`] when it sent no filtered range.
@@ -442,7 +443,6 @@ pub struct DefaultCompletedFetch {
     consumed: bool,
     initialized: bool,
     subscription: Option<Arc<BucketScanStatus>>,
-    records_read: usize,
     current_record_iterator: Option<LogRecordIterator>,
     last_decoded_batch_end_offset: Option<i64>,
     /// A raw batch which has been read from memory/the remote file but cannot
@@ -475,6 +475,7 @@ impl DefaultCompletedFetch {
             batches,
             resolver,
             is_remote,
+            initial_fetch_offset: fetch_offset,
             next_fetch_offset: fetch_offset,
             filtered_end_offset: NO_FILTERED_END_OFFSET,
             high_watermark,
@@ -482,7 +483,6 @@ impl DefaultCompletedFetch {
             consumed: false,
             initialized: false,
             subscription: None,
-            records_read: 0,
             current_record_iterator: None,
             last_decoded_batch_end_offset: None,
             pending_record_batch: None,
@@ -505,6 +505,7 @@ impl DefaultCompletedFetch {
             batches: LogRecordsBatches::new(Vec::new()),
             resolver,
             is_remote: false,
+            initial_fetch_offset: fetch_offset,
             next_fetch_offset: fetch_offset,
             filtered_end_offset: NO_FILTERED_END_OFFSET,
             high_watermark: -1,
@@ -512,7 +513,6 @@ impl DefaultCompletedFetch {
             consumed: false,
             initialized: false,
             subscription: None,
-            records_read: 0,
             current_record_iterator: None,
             last_decoded_batch_end_offset: None,
             pending_record_batch: None,
@@ -536,6 +536,7 @@ impl DefaultCompletedFetch {
             batches: LogRecordsBatches::new(Vec::new()),
             resolver,
             is_remote: false,
+            initial_fetch_offset: fetch_offset,
             next_fetch_offset: fetch_offset,
             filtered_end_offset: NO_FILTERED_END_OFFSET,
             high_watermark: -1,
@@ -543,7 +544,6 @@ impl DefaultCompletedFetch {
             consumed: false,
             initialized: false,
             subscription: None,
-            records_read: 0,
             current_record_iterator: None,
             last_decoded_batch_end_offset: None,
             pending_record_batch: None,
@@ -637,14 +637,11 @@ impl DefaultCompletedFetch {
     }
 
     fn finish_records(&mut self, records: Vec<ScanRecord>) -> FetchResult<Vec<ScanRecord>> {
-        if let Some(last) = records.last() {
-            // Reaching the end of the underlying fetch may advance past the
-            // last visible record (for example over an empty/control tail).
-            // Preserve that terminal offset instead of moving it backwards.
-            if !self.consumed {
-                self.next_fetch_offset = last.offset() + 1;
-            }
-            self.records_read += records.len();
+        // On drain, an empty or filtered tail can advance beyond the last visible record.
+        if !self.consumed
+            && let Some(last) = records.last()
+        {
+            self.next_fetch_offset = last.offset() + 1;
         }
         FetchResult::Data(records)
     }
@@ -735,7 +732,6 @@ impl DefaultCompletedFetch {
                     Some(types)
                 }
             };
-            self.records_read += record_batch.num_rows();
             return Ok(FetchStep::InProgress(FetchedBatch {
                 batch: record_batch,
                 base_offset: start,
@@ -1031,10 +1027,6 @@ impl CompletedFetch for DefaultCompletedFetch {
         self.consumed
     }
 
-    fn records_read(&self) -> usize {
-        self.records_read
-    }
-
     fn drain(&mut self) {
         self.consumed = true;
         self.subscription = None;
@@ -1061,6 +1053,10 @@ impl CompletedFetch for DefaultCompletedFetch {
     fn set_initialized(&mut self, subscription: Option<Arc<BucketScanStatus>>) {
         self.initialized = true;
         self.subscription = subscription;
+    }
+
+    fn initial_fetch_offset(&self) -> i64 {
+        self.initial_fetch_offset
     }
 
     fn next_fetch_offset(&self) -> i64 {
@@ -1126,10 +1122,6 @@ impl CompletedFetch for RemoteCompletedFetch {
         self.inner.is_consumed()
     }
 
-    fn records_read(&self) -> usize {
-        self.inner.records_read()
-    }
-
     fn drain(&mut self) {
         self.inner.drain();
         // Release permit immediately (don't wait for struct drop)
@@ -1151,6 +1143,10 @@ impl CompletedFetch for RemoteCompletedFetch {
 
     fn set_initialized(&mut self, subscription: Option<Arc<BucketScanStatus>>) {
         self.inner.set_initialized(subscription)
+    }
+
+    fn initial_fetch_offset(&self) -> i64 {
+        self.inner.initial_fetch_offset()
     }
 
     fn next_fetch_offset(&self) -> i64 {
@@ -2196,9 +2192,9 @@ mod tests {
 
         let records = expect_data(fetch.fetch_records(10)?);
         assert!(records.is_empty());
+        assert_eq!(fetch.initial_fetch_offset(), 4);
         assert_eq!(fetch.next_fetch_offset(), 7);
         assert!(fetch.is_consumed());
-        assert_eq!(fetch.records_read(), 0);
         Ok(())
     }
 
