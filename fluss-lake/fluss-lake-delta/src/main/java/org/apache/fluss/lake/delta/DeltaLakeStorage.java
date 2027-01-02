@@ -19,6 +19,9 @@ package org.apache.fluss.lake.delta;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.lake.delta.tiering.DeltaCommittable;
+import org.apache.fluss.lake.delta.tiering.DeltaLakeTieringFactory;
+import org.apache.fluss.lake.delta.tiering.DeltaWriteResult;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
@@ -34,8 +37,8 @@ public class DeltaLakeStorage implements LakeStorage {
     }
 
     @Override
-    public LakeTieringFactory<?, ?> createLakeTieringFactory() {
-        throw new UnsupportedOperationException("Tiering to Delta Lake is not supported yet.");
+    public LakeTieringFactory<DeltaWriteResult, DeltaCommittable> createLakeTieringFactory() {
+        return new DeltaLakeTieringFactory(config);
     }
 
     @Override

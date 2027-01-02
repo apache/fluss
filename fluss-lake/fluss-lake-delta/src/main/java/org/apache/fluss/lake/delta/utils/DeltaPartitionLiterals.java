@@ -17,12 +17,24 @@
 
 package org.apache.fluss.lake.delta.utils;
 
+import org.apache.fluss.row.TimestampLtz;
+import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.PartitionUtils;
+
+import io.delta.kernel.expressions.Literal;
 
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 
-/** Utilities for the Delta partition columns of a partitioned Fluss table. */
+/**
+ * Converts the partition values of a Fluss partition name to the Delta Kernel literals of the
+ * partition columns. Kernel checks that each literal has the type of its partition column, and
+ * serializes it into the data file path and the add action.
+ */
 public class DeltaPartitionLiterals {
 
     /**
@@ -49,5 +61,55 @@ public class DeltaPartitionLiterals {
     /** Returns whether a Fluss partition key of the given type can be a Delta partition column. */
     public static boolean isSupported(DataTypeRoot type) {
         return SUPPORTED_TYPES.contains(type);
+    }
+
+    /**
+     * Converts partition values keyed by partition column, in the format of Fluss partition names,
+     * to literals of the column types in the given Fluss row type.
+     */
+    public static Map<String, Literal> toLiterals(
+            Map<String, String> partitionValues, RowType rowType) {
+        Map<String, Literal> literals = new HashMap<>();
+        for (Map.Entry<String, String> entry : partitionValues.entrySet()) {
+            DataTypeRoot type =
+                    rowType.getTypeAt(rowType.getFieldIndex(entry.getKey())).getTypeRoot();
+            literals.put(entry.getKey(), toLiteral(entry.getValue(), type));
+        }
+        return literals;
+    }
+
+    /** Converts one partition value of a Fluss partition name to a literal of the given type. */
+    public static Literal toLiteral(String value, DataTypeRoot type) {
+        Object parsed = PartitionUtils.parseValueOfType(value, type);
+        switch (type) {
+            case CHAR:
+            case STRING:
+                return Literal.ofString(value);
+            case BOOLEAN:
+                return Literal.ofBoolean((Boolean) parsed);
+            case TINYINT:
+                return Literal.ofByte((Byte) parsed);
+            case SMALLINT:
+                return Literal.ofShort((Short) parsed);
+            case INTEGER:
+                return Literal.ofInt((Integer) parsed);
+            case BIGINT:
+                return Literal.ofLong((Long) parsed);
+            case FLOAT:
+                return Literal.ofFloat((Float) parsed);
+            case DOUBLE:
+                return Literal.ofDouble((Double) parsed);
+            case DATE:
+                return Literal.ofDate((Integer) parsed);
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+                TimestampNtz ntz = (TimestampNtz) parsed;
+                return Literal.ofTimestampNtz(
+                        ntz.getMillisecond() * 1000 + ntz.getNanoOfMillisecond() / 1000);
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return Literal.ofTimestamp(((TimestampLtz) parsed).toEpochMicros());
+            default:
+                throw new UnsupportedOperationException(
+                        "Delta Lake partition columns don't support the type " + type);
+        }
     }
 }

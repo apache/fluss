@@ -24,6 +24,7 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.delta.utils.DeltaPartitionLiterals;
+import org.apache.fluss.lake.delta.utils.DeltaSchemas;
 import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
 import org.apache.fluss.lake.lakestorage.LakeCatalog;
 import org.apache.fluss.metadata.LakeTableUtil;
@@ -60,6 +61,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
@@ -122,6 +124,14 @@ public class DeltaLakeCatalog implements LakeCatalog {
                 .get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION)) {
             throw new InvalidTableException(AUTO_COMPACTION_UNSUPPORTED);
         }
+        try {
+            DeltaConfig.writeBatchSize(options, tableDescriptor.getCustomProperties());
+        } catch (IllegalArgumentException e) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Invalid value for %s: %s",
+                            DeltaConfig.WRITE_BATCH_SIZE, e.getMessage()));
+        }
         RowType rowType = tableDescriptor.getSchema().getRowType();
         List<String> partitionKeys = tableDescriptor.getPartitionKeys();
         // Data files don't contain the partition columns, and Kernel can't write a Parquet file
@@ -152,8 +162,16 @@ public class DeltaLakeCatalog implements LakeCatalog {
 
         Engine engine = DeltaConfig.createEngine(options);
         try {
-            buildCreateTransaction(tablePath, tableDescriptor, schema, engine)
-                    .commit(engine, CloseableIterable.emptyIterable());
+            Transaction transaction =
+                    buildCreateTransaction(tablePath, tableDescriptor, schema, engine);
+            if (context.getCurrentLakeSnapshotId().isPresent()) {
+                throw new InvalidAlterTableException(
+                        String.format(
+                                "Fluss has already tiered table %s to Delta Lake, but the Delta "
+                                        + "table doesn't exist anymore.",
+                                tablePath));
+            }
+            transaction.commit(engine, CloseableIterable.emptyIterable());
         } catch (TableAlreadyExistsException | ConcurrentWriteException e) {
             // The Delta table is left by an earlier attempt to create the same Fluss table, or a
             // concurrent CREATE TABLE IF NOT EXISTS has just created it.
@@ -187,6 +205,21 @@ public class DeltaLakeCatalog implements LakeCatalog {
             }
             if (enablesAutoCompaction(change)) {
                 throw new InvalidAlterTableException(AUTO_COMPACTION_UNSUPPORTED);
+            }
+            if (change instanceof TableChange.SetOption) {
+                TableChange.SetOption option = (TableChange.SetOption) change;
+                if (option.getKey().equals(DeltaConfig.WRITE_BATCH_SIZE)) {
+                    try {
+                        DeltaConfig.writeBatchSize(
+                                options,
+                                Collections.singletonMap(option.getKey(), option.getValue()));
+                    } catch (IllegalArgumentException e) {
+                        throw new InvalidAlterTableException(
+                                String.format(
+                                        "Invalid value for %s: %s",
+                                        DeltaConfig.WRITE_BATCH_SIZE, e.getMessage()));
+                    }
+                }
             }
         }
 
@@ -229,6 +262,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
         snapshot.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.MANUAL_UPDATE)
                 .withTablePropertiesAdded(added)
                 .withTablePropertiesRemoved(removed)
+                .withMaxRetries(DeltaConfig.MAX_COMMIT_RETRIES)
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable());
     }
@@ -258,6 +292,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
                     TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
                             .withDataLayoutSpec(layout)
                             .withTableProperties(tableProperties(tableDescriptor))
+                            .withMaxRetries(DeltaConfig.MAX_COMMIT_RETRIES)
                             .build(engine);
         } catch (TableAlreadyExistsException e) {
             // also a KernelException, but handled by createTable
@@ -295,7 +330,18 @@ public class DeltaLakeCatalog implements LakeCatalog {
             Context context) {
         String path = DeltaConfig.tablePath(options, tablePath);
         Snapshot existing = TableManager.loadSnapshot(path).build(engine);
-        if (!existing.getSchema().equals(schema)
+        try {
+            // only checks that Kernel can write to the table, nothing is committed
+            existing.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.MANUAL_UPDATE)
+                    .build(engine);
+        } catch (KernelException e) {
+            throw new TableAlreadyExistException(
+                    String.format(
+                            "Delta table %s already exists, but Delta Kernel can't write to it: %s",
+                            path, e.getMessage()),
+                    e);
+        }
+        if (!DeltaSchemas.withoutComments(existing.getSchema()).equals(schema)
                 || !existing.getPartitionColumnNames().equals(tableDescriptor.getPartitionKeys())) {
             throw new TableAlreadyExistException(
                     String.format(
@@ -336,6 +382,16 @@ public class DeltaLakeCatalog implements LakeCatalog {
                             "Delta table %s already exists and is not empty. Drop the Delta table "
                                     + "or use another name for the Fluss table %s.",
                             path, tablePath));
+        }
+        // a recreated Delta table starts again at version 0 and has no Fluss tiering commit
+        Optional<Long> registered = context.getCurrentLakeSnapshotId();
+        if (registered.isPresent()
+                && (registered.get() > existing.getVersion()
+                        || !existing.getDomainMetadata(DeltaConfig.FLUSS_DOMAIN).isPresent())) {
+            throw new TableAlreadyExistException(
+                    String.format(
+                            "Delta table %s was recreated after Fluss registered version %s.",
+                            path, registered.get()));
         }
     }
 
