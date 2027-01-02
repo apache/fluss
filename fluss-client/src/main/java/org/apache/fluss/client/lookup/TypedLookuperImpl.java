@@ -67,12 +67,9 @@ final class TypedLookuperImpl<K> implements TypedLookuper<K> {
 
     private PojoToRowConverter<K> createPojoToRowConverter(Class<K> keyClass) {
         RowType tableSchema = tableInfo.getRowType();
-        RowType keyProjection;
-        if (lookupColumnNames == null) {
-            keyProjection = tableSchema.project(tableInfo.getPrimaryKeys());
-        } else {
-            keyProjection = tableSchema.project(lookupColumnNames);
-        }
-        return PojoToRowConverter.of(keyClass, tableSchema, keyProjection);
+        List<String> keyColumns =
+                lookupColumnNames == null ? tableInfo.getPrimaryKeys() : lookupColumnNames;
+        RowType keyProjection = tableSchema.project(keyColumns);
+        return PojoToRowConverter.of(keyClass, tableSchema, keyProjection, keyColumns);
     }
 }

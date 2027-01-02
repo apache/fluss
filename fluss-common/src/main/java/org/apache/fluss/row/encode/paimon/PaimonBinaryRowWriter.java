@@ -26,12 +26,14 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataType;
+import org.apache.fluss.utils.DecimalUtils;
 
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import static org.apache.fluss.types.DataTypeChecks.getPrecision;
+import static org.apache.fluss.types.DataTypeChecks.getScale;
 
 /* This file is based on source code of Apache Paimon Project (https://paimon.apache.org/), licensed by the Apache
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
@@ -382,9 +384,14 @@ class PaimonBinaryRowWriter {
                 break;
             case DECIMAL:
                 final int decimalPrecision = getPrecision(fieldType);
+                final int decimalScale = getScale(fieldType);
                 fieldWriter =
                         (writer, pos, value) ->
-                                writer.writeDecimal(pos, (Decimal) value, decimalPrecision);
+                                writer.writeDecimal(
+                                        pos,
+                                        DecimalUtils.rescaleExact(
+                                                (Decimal) value, decimalPrecision, decimalScale),
+                                        decimalPrecision);
                 break;
             case TINYINT:
                 fieldWriter = (writer, pos, value) -> writer.writeByte(pos, (byte) value);

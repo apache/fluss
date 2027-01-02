@@ -12,7 +12,6 @@
 package org.apache.fluss.row.compacted;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.row.BinaryWriter;
 import org.apache.fluss.row.BinaryWriter.ValueWriter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
@@ -23,7 +22,6 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import java.util.List;
 
-import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.COMPACTED;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -77,7 +75,7 @@ public final class NullableCompactedKeyEncoder implements KeyEncoder {
         if (!fieldType.isNullable()) {
             return CompactedKeyWriter.createValueWriter(fieldType);
         }
-        ValueWriter valueWriter = BinaryWriter.createNotNullValueWriter(fieldType, COMPACTED);
+        ValueWriter valueWriter = CompactedKeyWriter.createNotNullValueWriter(fieldType);
         return (writer, pos, value) -> {
             if (value == null) {
                 writer.writeByte(pos, NULL_MARKER);

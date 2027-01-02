@@ -18,9 +18,14 @@
 package org.apache.fluss.row.compacted;
 
 import org.apache.fluss.row.BinaryWriter;
+import org.apache.fluss.row.Decimal;
 import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.utils.DecimalUtils;
 
 import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.COMPACTED;
+import static org.apache.fluss.types.DataTypeChecks.getPrecision;
+import static org.apache.fluss.types.DataTypeChecks.getScale;
 
 /**
  * A wrapping of {@link CompactedRowWriter} used to encode key columns.
@@ -37,7 +42,7 @@ public class CompactedKeyWriter extends CompactedRowWriter {
     }
 
     public static ValueWriter createValueWriter(DataType fieldType) {
-        ValueWriter valueWriter = BinaryWriter.createValueWriter(fieldType, COMPACTED);
+        ValueWriter valueWriter = createNotNullValueWriter(fieldType);
         return (writer, pos, value) -> {
             if (value == null) {
                 throw new IllegalArgumentException(
@@ -48,5 +53,19 @@ public class CompactedKeyWriter extends CompactedRowWriter {
                 valueWriter.writeValue(writer, pos, value);
             }
         };
+    }
+
+    static ValueWriter createNotNullValueWriter(DataType fieldType) {
+        if (fieldType.getTypeRoot() == DataTypeRoot.DECIMAL) {
+            final int decimalPrecision = getPrecision(fieldType);
+            final int decimalScale = getScale(fieldType);
+            return (writer, pos, value) ->
+                    writer.writeDecimal(
+                            pos,
+                            DecimalUtils.rescaleExact(
+                                    (Decimal) value, decimalPrecision, decimalScale),
+                            decimalPrecision);
+        }
+        return BinaryWriter.createNotNullValueWriter(fieldType, COMPACTED);
     }
 }

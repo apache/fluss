@@ -17,19 +17,23 @@
 
 package org.apache.fluss.client.converter;
 
+import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -446,5 +450,71 @@ public class PojoToRowConverterTest {
                                         ConvertersTestFixtures.MapFieldPojo.class, table, table))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("must be a POJO class for ROW type");
+    }
+
+    @Test
+    public void testDecimalKeyColumnPreservesScaleWhileNormalColumnRounds() {
+        RowType table =
+                RowType.builder()
+                        .field("pk", DataTypes.DECIMAL(10, 2))
+                        .field("val", DataTypes.DECIMAL(10, 2))
+                        .field("bigVal", DataTypes.DECIMAL(25, 2))
+                        .build();
+
+        PojoToRowConverter<DecimalKeyPojo> converter =
+                PojoToRowConverter.of(
+                        DecimalKeyPojo.class, table, table, Collections.singletonList("pk"));
+        CompactedKeyEncoder keyEncoder =
+                CompactedKeyEncoder.createKeyEncoder(table, Collections.singletonList("pk"));
+
+        // Normal columns round HALF_UP; key column preserves extra digits for key encoder.
+        GenericRow rowWithLossyKey =
+                converter.toRow(
+                        new DecimalKeyPojo(
+                                new BigDecimal("12.345"),
+                                new BigDecimal("12.345"),
+                                new BigDecimal("-12.345")));
+        Decimal pkDecimal = rowWithLossyKey.getDecimal(0, 10, 2);
+        assertThat(pkDecimal.scale()).isEqualTo(3);
+        assertThat(pkDecimal.toString()).isEqualTo("12.345");
+        assertThat(rowWithLossyKey.getDecimal(1, 10, 2).toString()).isEqualTo("12.35");
+        assertThat(rowWithLossyKey.getDecimal(2, 25, 2).toString()).isEqualTo("-12.35");
+        assertThatThrownBy(() -> keyEncoder.encodeKey(rowWithLossyKey))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be represented without rounding");
+
+        // Lossless key scales (12.5, 12.500, 1E+2) encode identically to column scale.
+        GenericRow row125 =
+                converter.toRow(
+                        new DecimalKeyPojo(new BigDecimal("12.5"), new BigDecimal("1.5"), null));
+        GenericRow row1250 =
+                converter.toRow(
+                        new DecimalKeyPojo(new BigDecimal("12.50"), new BigDecimal("1.50"), null));
+        GenericRow row12500 =
+                converter.toRow(
+                        new DecimalKeyPojo(new BigDecimal("12.500"), new BigDecimal("1.50"), null));
+        assertThat(keyEncoder.encodeKey(row125)).isEqualTo(keyEncoder.encodeKey(row1250));
+        assertThat(keyEncoder.encodeKey(row12500)).isEqualTo(keyEncoder.encodeKey(row1250));
+        assertThat(row125.isNullAt(2)).isTrue();
+
+        GenericRow rowSci = converter.toRow(new DecimalKeyPojo(new BigDecimal("1E+2"), null, null));
+        GenericRow row100 =
+                converter.toRow(new DecimalKeyPojo(new BigDecimal("100.00"), null, null));
+        assertThat(keyEncoder.encodeKey(rowSci)).isEqualTo(keyEncoder.encodeKey(row100));
+    }
+
+    /** POJO for testing decimal key vs. normal column conversion. */
+    public static class DecimalKeyPojo {
+        public BigDecimal pk;
+        public BigDecimal val;
+        public BigDecimal bigVal;
+
+        public DecimalKeyPojo() {}
+
+        public DecimalKeyPojo(BigDecimal pk, BigDecimal val, BigDecimal bigVal) {
+            this.pk = pk;
+            this.val = val;
+            this.bigVal = bigVal;
+        }
     }
 }

@@ -22,10 +22,14 @@ import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataType;
+import org.apache.fluss.utils.DecimalUtils;
 import org.apache.fluss.utils.UnsafeUtils;
 
 import java.io.Serializable;
 import java.util.Arrays;
+
+import static org.apache.fluss.types.DataTypeChecks.getPrecision;
+import static org.apache.fluss.types.DataTypeChecks.getScale;
 
 /**
  * A writer to encode Fluss's {@link org.apache.fluss.row.InternalRow} using Iceberg's binary
@@ -212,7 +216,13 @@ class IcebergBinaryRowWriter {
                 };
 
             case DECIMAL:
-                return (writer, value) -> writer.writeDecimal((Decimal) value, true);
+                final int decimalPrecision = getPrecision(fieldType);
+                final int decimalScale = getScale(fieldType);
+                return (writer, value) ->
+                        writer.writeDecimal(
+                                DecimalUtils.rescaleExact(
+                                        (Decimal) value, decimalPrecision, decimalScale),
+                                true);
 
             case STRING:
             case CHAR:

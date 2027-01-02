@@ -27,6 +27,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.MapType;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.types.variant.Variant;
+import org.apache.fluss.utils.DecimalUtils;
 
 import javax.annotation.Nullable;
 
@@ -35,6 +36,7 @@ import java.io.Serializable;
 import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.COMPACTED;
 import static org.apache.fluss.types.DataTypeChecks.getLength;
 import static org.apache.fluss.types.DataTypeChecks.getPrecision;
+import static org.apache.fluss.types.DataTypeChecks.getScale;
 
 /**
  * Writer to write a composite data format, like row, array. 1. Invoke {@link #reset()}. 2. Write
@@ -139,8 +141,13 @@ public interface BinaryWriter {
                 return (writer, pos, value) -> writer.writeBytes(pos, (byte[]) value);
             case DECIMAL:
                 final int decimalPrecision = getPrecision(elementType);
+                final int decimalScale = getScale(elementType);
                 return (writer, pos, value) ->
-                        writer.writeDecimal(pos, (Decimal) value, decimalPrecision);
+                        writer.writeDecimal(
+                                pos,
+                                DecimalUtils.rescale(
+                                        (Decimal) value, decimalPrecision, decimalScale),
+                                decimalPrecision);
             case TINYINT:
                 return (writer, pos, value) -> writer.writeByte(pos, (byte) value);
             case SMALLINT:

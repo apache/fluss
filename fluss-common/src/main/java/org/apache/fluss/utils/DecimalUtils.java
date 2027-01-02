@@ -138,4 +138,61 @@ public class DecimalUtils {
     public static boolean castToBoolean(Decimal dec) {
         return dec.toBigDecimal().compareTo(BigDecimal.ZERO) != 0;
     }
+
+    /**
+     * Rescales {@code value} to the target {@code precision} and {@code scale}, rounding extra
+     * fractional digits with {@link RoundingMode#HALF_UP}.
+     *
+     * @throws IllegalArgumentException if the rescaled value overflows {@code precision}
+     */
+    public static Decimal rescale(Decimal value, int precision, int scale) {
+        if (value == null) {
+            return null;
+        }
+        if (value.scale() == scale && value.precision() == precision) {
+            return value;
+        }
+        Decimal rescaled = Decimal.fromBigDecimal(value.toBigDecimal(), precision, scale);
+        if (rescaled == null) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Decimal value %s overflows DECIMAL(%d, %d).",
+                            value, precision, scale));
+        }
+        return rescaled;
+    }
+
+    /**
+     * Rescales {@code value} to the target {@code precision} and {@code scale} without rounding.
+     *
+     * @throws IllegalArgumentException if rescaling would lose fractional digits or overflow {@code
+     *     precision}
+     */
+    public static Decimal rescaleExact(Decimal value, int precision, int scale) {
+        if (value == null) {
+            return null;
+        }
+        if (value.scale() == scale && value.precision() == precision) {
+            return value;
+        }
+        BigDecimal bd = value.toBigDecimal();
+        BigDecimal scaled;
+        try {
+            scaled = bd.setScale(scale, RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Decimal value %s cannot be represented without rounding as DECIMAL(%d, %d).",
+                            value, precision, scale),
+                    e);
+        }
+        Decimal rescaled = Decimal.fromBigDecimal(scaled, precision, scale);
+        if (rescaled == null) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Decimal value %s overflows DECIMAL(%d, %d).",
+                            value, precision, scale));
+        }
+        return rescaled;
+    }
 }
