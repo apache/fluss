@@ -307,6 +307,21 @@ class IcebergRecordAsFlussRowTest {
     }
 
     @Test
+    void testArrayOfRows() {
+        Types.StructType struct = Types.StructType.of(required(3, "city", Types.StringType.get()));
+        Record city = GenericRecord.create(struct);
+        city.setField("city", "Seoul");
+        Record record =
+                GenericRecord.create(
+                        new Schema(optional(1, "cities", Types.ListType.ofOptional(2, struct))));
+        record.setField("cities", Arrays.asList(city, null));
+
+        InternalArray cities = new IcebergRecordAsFlussRow(record).getArray(0);
+        assertThat(cities.getRow(0, 1).getString(0).toString()).isEqualTo("Seoul");
+        assertThat(cities.isNullAt(1)).isTrue();
+    }
+
+    @Test
     void testMapType() {
         // Create a simple map with String keys and Integer values
         Map<String, Integer> mapData = new HashMap<>();
