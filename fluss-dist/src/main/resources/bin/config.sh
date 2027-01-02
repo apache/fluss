@@ -86,9 +86,28 @@ readFromConfig() {
     local defaultValue=$2
     local configFile=$3
 
-    # first extract the value with the given key (1st sed), then trim the result (2nd sed)
-    # if a key exists multiple times, take the "last" one (tail)
-    local value=`sed -n "s/^[ ]*${key}[ ]*: \([^#]*\).*$/\1/p" "${configFile}" | sed "s/^ *//;s/ *$//" | tail -n 1`
+    # Extract the value with the given key, following the same rules as the
+    # Java parser: a '#' starts a comment only after whitespace, and a quoted
+    # value is unquoted. If a key exists multiple times, take the last one.
+    local value=$(awk -v key="${key}" '
+        match($0, "^[ ]*" key "[ ]*: ") {
+            v = substr($0, RLENGTH + 1)
+            sub(/^[ ]+/, "", v)
+            sub(/[ \t]+$/, "", v)
+            if (v ~ /^".*"([ \t]+#.*)?$/) {
+                sub(/^"/, "", v)
+                sub(/"([ \t]+#.*)?$/, "", v)
+            } else if (v ~ /^'\''.*'\''([ \t]+#.*)?$/) {
+                sub(/^'\''/, "", v)
+                sub(/'\''([ \t]+#.*)?$/, "", v)
+            } else {
+                sub(/[ \t]#.*$/, "", v)
+                sub(/[ \t]+$/, "", v)
+            }
+            result = v
+        }
+        END { print result }
+    ' "${configFile}")
 
     [ -z "$value" ] && echo "$defaultValue" || echo "$value"
 }

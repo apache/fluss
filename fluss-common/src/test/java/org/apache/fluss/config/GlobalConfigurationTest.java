@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link GlobalConfiguration}. */
 public class GlobalConfigurationTest {
@@ -83,6 +84,62 @@ public class GlobalConfigurationTest {
                 .contains("Loading configuration property: client.request.timeout=30 s")
                 .doesNotContain(
                         "s3-access-key", "gs-private-key", "oss-access-key", "sasl-password");
+    }
+
+    @Test
+    void testHashInValueIsReadInFull(@TempDir Path tempDir) throws Exception {
+        Configuration config =
+                load(
+                        tempDir,
+                        "# comment line",
+                        "s3.secret-key: ab#cd",
+                        "quoted.double: \"ab#cd\"",
+                        "quoted.single: 'ab#cd'",
+                        "eol.comment: value # note",
+                        "quoted.eol: \"ab #cd\" # note",
+                        "url: http://example.com/path#frag",
+                        "escaped: \"a\\nb\\u0041\"",
+                        "single.doubled: 'it''s'",
+                        "empty.quoted: \"\"");
+
+        assertThat(config.confData)
+                .containsEntry("s3.secret-key", "ab#cd")
+                .containsEntry("quoted.double", "ab#cd")
+                .containsEntry("quoted.single", "ab#cd")
+                .containsEntry("eol.comment", "value")
+                .containsEntry("quoted.eol", "ab #cd")
+                .containsEntry("url", "http://example.com/path#frag")
+                .containsEntry("escaped", "a\nbA")
+                .containsEntry("single.doubled", "it's")
+                .containsEntry("empty.quoted", "");
+    }
+
+    @Test
+    void testUnreadableLineFailsStartup(@TempDir Path tempDir) throws Exception {
+        assertThatThrownBy(() -> load(tempDir, "s3.secret-key:value"))
+                .hasMessageContaining("server.yaml:1");
+        assertThatThrownBy(() -> load(tempDir, "s3.secret-key:"))
+                .hasMessageContaining("server.yaml:1");
+        assertThatThrownBy(() -> load(tempDir, "s3.secret-key: # only a comment"))
+                .hasMessageContaining("server.yaml:1")
+                .hasMessageContaining("(key 's3.secret-key')");
+        assertThatThrownBy(() -> load(tempDir, "s3.secret-key: \"hunter2"))
+                .hasMessageContaining("server.yaml:1")
+                .hasMessageContaining("(key 's3.secret-key')")
+                .hasMessageNotContaining("hunter2");
+        assertThatThrownBy(() -> load(tempDir, "s3.secret-key: hun: ter2"))
+                .hasMessageContaining("(key 's3.secret-key')")
+                .hasMessageNotContaining("ter2");
+        assertThatThrownBy(() -> load(tempDir, "just some words"))
+                .hasMessageContaining("server.yaml:1");
+    }
+
+    private static Configuration load(Path tempDir, String... lines) throws Exception {
+        Files.write(
+                tempDir.resolve(GlobalConfiguration.FLUSS_CONF_FILENAME),
+                Arrays.asList(lines),
+                StandardCharsets.UTF_8);
+        return GlobalConfiguration.loadConfiguration(tempDir.toString(), null);
     }
 
     private static class TestAppender extends AbstractAppender {
