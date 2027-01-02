@@ -243,6 +243,7 @@ impl ResultHandle {
                 message,
                 source: None,
             },
+            client_broadcast::Error::WriterClosed { message } => Error::WriterClosed { message },
             client_broadcast::Error::Dropped => Error::UnexpectedError {
                 message: "Fail to get write result because broadcast was dropped.".to_string(),
                 source: None,

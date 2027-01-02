@@ -68,8 +68,10 @@ pub enum Error {
     Dropped,
     #[error("Write failed: {message} (code {code})")]
     WriteFailed { code: i32, message: String },
-    #[error("Write failed before request was sent: {message}")]
+    #[error("Write failed: {message}")]
     Client { message: String },
+    #[error("{message}")]
+    WriterClosed { message: String },
 }
 
 #[derive(Debug, Clone)]

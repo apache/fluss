@@ -61,6 +61,7 @@ impl WriterClient {
         let idempotence_manager = Arc::new(IdempotenceManager::new(
             config.writer_enable_idempotence,
             config.writer_max_inflight_requests_per_bucket,
+            config.writer_recover_on_out_of_order_sequence,
         ));
 
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
@@ -161,6 +162,9 @@ impl WriterClient {
         record: &WriteRecord<'_>,
         expected_bucket_count: Option<i32>,
     ) -> Result<ResultHandle> {
+        if let Some(err) = self.accumulate.fatal_closed_error() {
+            return Err(err);
+        }
         if self.accumulate.is_closed() {
             return Err(Error::WriterClosed {
                 message: "Cannot send: writer is closed".to_string(),
@@ -301,6 +305,11 @@ impl WriterClient {
         self.accumulate.estimated_batch_size(table_path)
     }
 
+    #[cfg(feature = "integration_tests")]
+    pub fn writer_id(&self) -> Option<i64> {
+        self.accumulate.writer_id()
+    }
+
     pub fn create_bucket_assigner(
         table_info: &Arc<TableInfo>,
         table_path: Arc<PhysicalTablePath>,
@@ -325,6 +334,7 @@ impl WriterClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::broadcast;
     use crate::metadata::{DataTypes, Schema, TableDescriptor};
     use crate::rpc::RpcClient;
     use crate::test_utils::{build_cluster, build_table_info};
@@ -386,6 +396,160 @@ mod tests {
             .expect_err("dropped table");
 
         assert_eq!(error.api_error(), Some(FlussError::TableNotExist));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fatal_error_fails_concurrent_blocked_and_subsequent_sends() -> Result<()> {
+        use crate::BucketId;
+        use crate::row::{Datum, GenericRow};
+        use bytes::Bytes;
+
+        struct PauseRouting(
+            std::sync::mpsc::SyncSender<()>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl BucketAssigner for PauseRouting {
+            fn abort_if_batch_full(&self) -> bool {
+                false
+            }
+            fn on_new_batch(&self, _: &Cluster, _: i32, _: BucketId) {}
+            fn assign_bucket(&self, _: Option<&Bytes>, _: &Cluster, _: i32) -> Result<BucketId> {
+                self.0.send(()).unwrap();
+                self.1.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(0)
+            }
+        }
+
+        let make_writer = |path: &TablePath, buckets: i32, config: Config| -> Result<_> {
+            let metadata = Arc::new(Metadata::new_for_test(Arc::new(build_cluster(
+                path, 1, buckets,
+            ))));
+            let admin = Arc::new(FlussAdmin::new(
+                Arc::new(RpcClient::new()),
+                metadata.clone(),
+            ));
+            Ok(Arc::new(WriterClient::new(config, metadata, admin)?))
+        };
+        let assert_fatal_closed = |err: Error, needle: &str| {
+            assert!(matches!(err, Error::WriterClosed { .. }), "{err:?}");
+            assert!(!err.is_retriable());
+            assert!(err.to_string().contains(needle), "{err}");
+        };
+
+        let table_path = TablePath::new("db", "tbl");
+        let physical = Arc::new(PhysicalTablePath::of(Arc::new(table_path.clone())));
+        let info = Arc::new(build_table_info(table_path.clone(), 1, 1));
+        let writer = make_writer(
+            &table_path,
+            1,
+            Config {
+                writer_recover_on_out_of_order_sequence: true,
+                ..Default::default()
+            },
+        )?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+        writer.bucket_assigners.insert(
+            physical.clone(),
+            (1, Arc::new(PauseRouting(ready_tx, Mutex::new(resume_rx)))),
+        );
+
+        let (sending, info_c, physical_c) = (writer.clone(), info.clone(), physical.clone());
+        let send = std::thread::spawn(move || {
+            let row = GenericRow {
+                values: vec![Datum::Int32(1)],
+            };
+            sending.send(&WriteRecord::for_append(info_c, physical_c, 1, &row))
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer
+            .accumulate
+            .record_fatal_error(broadcast::Error::WriteFailed {
+                code: FlussError::RequestTimeOut.code(),
+                message: "fatal timeout".to_string(),
+            });
+        let join = writer.sender_join_handle.lock().take().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .unwrap()
+            .unwrap();
+        resume_tx.send(()).unwrap();
+
+        let err = match send.join().unwrap() {
+            Ok(handle) => {
+                let batch_res = tokio::time::timeout(Duration::from_millis(200), handle.wait())
+                    .await
+                    .expect("concurrent send must not hang")?;
+                handle.result(batch_res).unwrap_err()
+            }
+            Err(err) => err,
+        };
+        assert_fatal_closed(err, "fatal timeout");
+        assert!(!writer.accumulate.has_incomplete());
+
+        let row = GenericRow {
+            values: vec![Datum::Int32(2)],
+        };
+        let fast_err = writer
+            .send(&WriteRecord::for_append(info, physical.clone(), 1, &row))
+            .expect_err("subsequent send must fail fast");
+        assert_fatal_closed(fast_err, "fatal timeout");
+
+        let mem_writer = make_writer(
+            &table_path,
+            2,
+            Config {
+                writer_batch_size: 4 * 1024,
+                writer_buffer_memory_size: 4 * 1024,
+                writer_buffer_wait_timeout_ms: 5_000,
+                writer_batch_timeout_ms: 60_000,
+                writer_recover_on_out_of_order_sequence: true,
+                ..Default::default()
+            },
+        )?;
+        let mem_info = Arc::new(build_table_info(table_path, 1, 2));
+        let _first = mem_writer.accumulate.append(
+            &WriteRecord::for_append(mem_info.clone(), physical.clone(), 1, &row),
+            0,
+            &mem_writer.metadata.get_cluster(),
+            false,
+        )?;
+        let mem_writer_c = mem_writer.clone();
+        let blocked = std::thread::spawn(move || {
+            let row2 = GenericRow {
+                values: vec![Datum::Int32(3)],
+            };
+            mem_writer_c.accumulate.append(
+                &WriteRecord::for_append(mem_info, physical, 1, &row2),
+                1,
+                &mem_writer_c.metadata.get_cluster(),
+                false,
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while mem_writer.accumulate.buffer_waiting_threads() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("producer should block on buffer memory");
+        mem_writer
+            .accumulate
+            .record_fatal_error(broadcast::Error::WriteFailed {
+                code: FlussError::RequestTimeOut.code(),
+                message: "fatal while blocked".to_string(),
+            });
+        assert_fatal_closed(
+            blocked
+                .join()
+                .unwrap()
+                .err()
+                .expect("blocked producer must wake with fatal error"),
+            "fatal while blocked",
+        );
+        mem_writer.close(Duration::from_secs(2)).await?;
         Ok(())
     }
 }
