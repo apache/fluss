@@ -504,14 +504,14 @@ public class ReplicaStateMachine {
             adjustedLeaderAndIsr.put(tableBucketReplica, adjustLeaderAndIsr);
             toUpdateLeaderAndIsrList.put(tableBucket, adjustLeaderAndIsr);
         }
-        try {
-            zooKeeperClient.batchUpdateLeaderAndIsr(
-                    toUpdateLeaderAndIsrList, coordinatorContext.getCoordinatorZkVersion());
-            toUpdateLeaderAndIsrList.forEach(coordinatorContext::putBucketLeaderAndIsr);
-            return adjustedLeaderAndIsr;
-        } catch (Exception e) {
-            LOG.error("Fail to batch update bucket LeaderAndIsr.", e);
-        }
+        Set<TableBucket> updatedBuckets =
+                TableBucketStateMachine.batchUpdateLeaderAndIsrWithFallback(
+                        zooKeeperClient, coordinatorContext, toUpdateLeaderAndIsrList);
+        updatedBuckets.forEach(
+                tableBucket ->
+                        coordinatorContext.putBucketLeaderAndIsr(
+                                tableBucket, toUpdateLeaderAndIsrList.get(tableBucket)));
+        adjustedLeaderAndIsr.keySet().removeIf(r -> !updatedBuckets.contains(r.getTableBucket()));
         return adjustedLeaderAndIsr;
     }
 
