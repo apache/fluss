@@ -112,7 +112,7 @@ impl<'a> DataGetters for CompactedRow<'a> {
                 ),
             });
         }
-        Ok(fields.as_slice()[pos].data_type.is_nullable() && self.reader.is_null_at(pos))
+        Ok(fields.as_slice()[pos].data_type.is_nullable() && self.reader.is_null_at(pos)?)
     }
 
     fn get_boolean(&self, pos: usize) -> Result<bool> {
@@ -211,6 +211,34 @@ mod tests {
     };
     use crate::row::Datum;
     use crate::row::compacted::compacted_row_writer::CompactedRowWriter;
+
+    #[test]
+    fn data_shorter_than_null_bitmap_is_an_error() {
+        use crate::metadata::DataTypes;
+
+        let one_field = RowType::with_data_types(vec![DataTypes::int()]);
+        let row = CompactedRow::from_bytes(&one_field, &[]);
+        let err = row.is_null_at(0).unwrap_err();
+        assert!(err.to_string().contains("null bitmap"), "got: {err}");
+        assert!(row.get_int(0).is_err());
+
+        // Nine fields need a two-byte null bitmap; only one byte is present.
+        let nine_fields = RowType::with_data_types(vec![DataTypes::int(); 9]);
+        let row = CompactedRow::from_bytes(&nine_fields, &[0]);
+        assert!(row.is_null_at(8).is_err());
+        assert!(row.get_int(8).is_err());
+    }
+
+    #[test]
+    fn nested_row_shorter_than_null_bitmap_is_an_error() {
+        use crate::metadata::DataTypes;
+
+        let inner = RowType::with_data_types(vec![DataTypes::int()]);
+        let outer = RowType::with_data_types(vec![DataType::Row(inner)]);
+        // Null bitmap byte (field not null), then a ROW payload of length 0.
+        let row = CompactedRow::from_bytes(&outer, &[0, 0]);
+        assert!(row.get_row(0).is_err());
+    }
 
     #[test]
     fn reads_variant_with_empty_field_name_before_an_int() {

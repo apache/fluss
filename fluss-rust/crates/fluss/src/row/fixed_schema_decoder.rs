@@ -193,4 +193,18 @@ mod tests {
             Err(e) => assert!(e.to_string().contains("too short"), "got: {e}"),
         }
     }
+
+    #[test]
+    fn decode_row_shorter_than_null_bitmap_errors_on_access() {
+        let schema = schema_with_ids(&[(0, "a", DataTypes::int())]);
+        let decoder = FixedSchemaDecoder::new_no_projection(KvFormat::COMPACTED, &schema).unwrap();
+        // A schema id with no row bytes after it. Decoding is lazy, so the error surfaces when
+        // a field is read.
+        let value = 0i16.to_le_bytes();
+        let row = decoder.decode(&value).unwrap();
+        let err = row.is_null_at(0).unwrap_err();
+        assert!(err.to_string().contains("null bitmap"), "got: {err}");
+        let err = row.get_int(0).unwrap_err();
+        assert!(err.to_string().contains("null bitmap"), "got: {err}");
+    }
 }

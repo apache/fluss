@@ -80,7 +80,7 @@ impl<'a> CompactedRowDeserializer<'a> {
         let mut cursor = reader.initial_position();
         for (col_pos, data_field) in self.row_type.fields().iter().enumerate() {
             let dtype = &data_field.data_type;
-            if dtype.is_nullable() && reader.is_null_at(col_pos) {
+            if dtype.is_nullable() && reader.is_null_at(col_pos)? {
                 row.set_field(col_pos, Datum::Null);
                 continue;
             }
@@ -252,9 +252,9 @@ impl<'a> CompactedRowReader<'a> {
     pub fn new(field_count: usize, data: &'a [u8], offset: usize, length: usize) -> Self {
         let header_size_in_bytes = calculate_bit_set_width_in_bytes(field_count);
         let limit = offset + length;
-        let position = offset + header_size_in_bytes;
         debug_assert!(limit <= data.len());
-        debug_assert!(position <= limit);
+        // The data may be shorter than the null bitmap if it is truncated or corrupt. That is
+        // reported as an error on first access, like any other out-of-bounds read.
 
         CompactedRowReader {
             segment: data,
@@ -283,12 +283,13 @@ impl<'a> CompactedRowReader<'a> {
         Ok(next)
     }
 
-    pub fn is_null_at(&self, col_pos: usize) -> bool {
+    pub fn is_null_at(&self, col_pos: usize) -> Result<bool> {
         let byte_index = col_pos >> 3;
         let bit = col_pos & 7;
         debug_assert!(byte_index < self.header_size_in_bytes);
         let idx = self.offset + byte_index;
-        (self.segment[idx] & (1u8 << bit)) != 0
+        self.checked_pos(idx, 1, "null bitmap")?;
+        Ok((self.segment[idx] & (1u8 << bit)) != 0)
     }
 
     pub fn read_boolean(&self, pos: usize) -> Result<(bool, usize)> {
