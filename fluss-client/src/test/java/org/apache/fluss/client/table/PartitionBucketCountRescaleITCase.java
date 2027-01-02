@@ -33,8 +33,12 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.PartitionAlreadyExistsException;
+import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -44,7 +48,10 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.BucketAssignment;
@@ -72,6 +79,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import static org.apache.fluss.client.table.writer.MultiTableWriteRecord.forAppend;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeMetadataRequest;
@@ -95,6 +103,173 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
     private static final List<String> OLD_NEW_PARTITIONS = Arrays.asList("old", "new");
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testExplicitBucketCountPreservesTableDefault() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "partition_counts");
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(logSchema())
+                        .distributedBy(8)
+                        .partitionedBy("c")
+                        .build()
+                        .withReplicationFactor(1),
+                true);
+
+        // ClientToServerITCaseBase caps the bucket count at 30.
+        admin.createPartition(path, newPartitionSpec("c", "r1"), 30, false).get();
+        assertThat(admin.getTableInfo(path).get().getBucketCountEpoch()).isOne();
+        admin.createPartition(path, newPartitionSpec("c", "r2"), 16, false).get();
+        assertThat(admin.getTableInfo(path).get().getBucketCountEpoch()).isOne();
+        admin.createPartition(path, newPartitionSpec("c", "r3"), 4, false).get();
+        assertThat(admin.getTableInfo(path).get().getBucketCountEpoch()).isOne();
+        admin.createPartition(path, newPartitionSpec("c", "r4"), false).get();
+        TableInfo before = admin.getTableInfo(path).get();
+        assertThat(before.getBucketCountEpoch()).isOne();
+        assertThat(before.getNumBuckets()).isEqualTo(8);
+        List<PartitionInfo> partitions = admin.listPartitionInfos(path).get();
+        assertThat(bucketCountByName(partitions))
+                .containsEntry("r1", 30)
+                .containsEntry("r2", 16)
+                .containsEntry("r3", 4)
+                .containsEntry("r4", 8);
+
+        alterBucketNum(path, 12);
+        admin.createPartition(path, newPartitionSpec("c", "r5"), false).get();
+        TableInfo after = admin.getTableInfo(path).get();
+        assertThat(after.getBucketCountEpoch()).isEqualTo(2L);
+        assertThat(after.getNumBuckets()).isEqualTo(12);
+        List<PartitionInfo> updated = admin.listPartitionInfos(path).get();
+        assertThat(updated).hasSize(5).containsAll(partitions);
+        assertThat(bucketCountByName(updated)).containsEntry("r5", 12);
+    }
+
+    @Test
+    void testExplicitBucketCountCheckedBeforeIgnoringDuplicate() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "partition_duplicates");
+        createPartitionedTable(path, logSchema());
+        PartitionSpec spec = newPartitionSpec("c", "old");
+        admin.createPartition(path, spec, OLD_BUCKET_NUM, false).get();
+        List<PartitionInfo> original = admin.listPartitionInfos(path).get();
+        assertThat(original)
+                .extracting(PartitionInfo::getBucketCount)
+                .containsExactly(OLD_BUCKET_NUM);
+        admin.createPartition(path, spec, NEW_BUCKET_NUM, true).get();
+        assertThatThrownBy(() -> admin.createPartition(path, spec, NEW_BUCKET_NUM, false).get())
+                .hasCauseInstanceOf(PartitionAlreadyExistsException.class);
+        for (int count : new int[] {-1, 0}) {
+            assertThatThrownBy(() -> admin.createPartition(path, spec, count, true).get())
+                    .hasCauseInstanceOf(InvalidRequestException.class);
+        }
+        assertThatThrownBy(() -> admin.createPartition(path, spec, 31, true).get())
+                .hasCauseInstanceOf(TooManyBucketsException.class);
+        assertThat(admin.listPartitionInfos(path).get()).isEqualTo(original);
+        assertThat(admin.getTableInfo(path).get().getBucketCountEpoch()).isZero();
+    }
+
+    @Test
+    void testLogRoutingWithExplicitBucketCounts() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "explicit_log");
+        createPartitionedTable(path, logSchema(), "a");
+        List<PartitionInfo> partitions = createHotAndColdPartitions(path);
+        Map<String, Long> ids = partitionIdByName(partitions);
+        try (Table table = conn.getTable(path)) {
+            long tableId = table.getTableInfo().getTableId();
+            int key = keyForBucketThree(table);
+            AppendWriter writer = table.newAppend().createWriter();
+            for (int version = 0; version < 2; version++) {
+                writer.append(row(key, "v" + version, "hot"));
+                writer.append(row(key, "v" + version, "cold"));
+            }
+            writer.flush();
+            assertThat(pollRecordCountPerBucket(table, partitions, 4))
+                    .containsEntry(new TableBucket(tableId, ids.get("hot"), 3), 2)
+                    .containsEntry(new TableBucket(tableId, ids.get("cold"), 0), 2);
+
+            // Bucket 0 exists in both layouts. A legacy client omitting the count and a
+            // client still using the table default must both be rejected by its leader.
+            long hotId = ids.get("hot");
+            int leader =
+                    FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(new TableBucket(tableId, hotId, 0));
+            TabletServerGateway gateway =
+                    FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
+            for (Integer count : Arrays.asList(null, OLD_BUCKET_NUM)) {
+                GetTableStatsRequest request = new GetTableStatsRequest().setTableId(tableId);
+                request.addBucketsReq().setPartitionId(hotId).setBucketId(0);
+                if (count != null) {
+                    request.getBucketsReqAt(0).setRoutingBucketCount(count);
+                }
+                assertThat(gateway.getTableStats(request).get().getBucketsRespAt(0).getErrorCode())
+                        .isEqualTo(Errors.INVALID_BUCKET_ROUTING.code());
+            }
+        }
+    }
+
+    @Test
+    void testIndexedTableRoutingWithExplicitBucketCounts() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "explicit_indexed");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("c", DataTypes.STRING())
+                        .column("name", DataTypes.STRING())
+                        .primaryKey("a", "b", "c")
+                        .index("idx_name", "name")
+                        .build();
+        createPartitionedTable(path, schema, "a");
+        Map<String, Long> ids = partitionIdByName(createHotAndColdPartitions(path));
+        try (Table table = conn.getTable(path)) {
+            long tableId = table.getTableInfo().getTableId();
+            int key = keyForBucketThree(table);
+            UpsertWriter writer = table.newUpsert().createWriter();
+            InternalRow updated = row(key, 1, "hot", "updated");
+            InternalRow control = row(key, 1, "cold", "control");
+            writer.upsert(row(key, 1, "hot", "first")).get();
+            assertThat(writer.upsert(control).get().getBucket())
+                    .isEqualTo(new TableBucket(tableId, ids.get("cold"), 0));
+            assertThat(writer.upsert(updated).get().getBucket())
+                    .isEqualTo(new TableBucket(tableId, ids.get("hot"), 3));
+
+            Lookuper prefix = table.newLookup().lookupBy("a", "c").createLookuper();
+            Lookuper index = table.newLookup().lookupBy("name").createLookuper();
+            assertThatRow(lookupRow(prefix, row(key, "hot")))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(updated);
+            assertThatRow(lookupRow(index, row("updated")))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(updated);
+            assertThat(lookupRow(index, row("first"))).isNull();
+
+            writer.delete(updated).get();
+            assertThat(lookupRow(index, row("updated"))).isNull();
+            assertThatRow(lookupRow(table.newLookup().createLookuper(), row(key, 1, "cold")))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(control);
+        }
+    }
+
+    private List<PartitionInfo> createHotAndColdPartitions(TablePath path) throws Exception {
+        admin.createPartition(path, newPartitionSpec("c", "hot"), 4, false).get();
+        admin.createPartition(path, newPartitionSpec("c", "cold"), 1, false).get();
+        List<PartitionInfo> partitions = admin.listPartitionInfos(path).get();
+        assertThat(bucketCountByName(partitions)).containsEntry("hot", 4).containsEntry("cold", 1);
+        long tableId = admin.getTableInfo(path).get().getTableId();
+        for (PartitionInfo partition : partitions) {
+            FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(
+                    tableId, partition.getPartitionId());
+        }
+        return partitions;
+    }
+
+    private static int keyForBucketThree(Table table) {
+        BucketCalculator calculator = BucketCalculator.forBucketKeyRow(table.getTableInfo());
+        return IntStream.range(0, 100)
+                .filter(k -> calculator.getBucketId(calculator.encodeKey(row(k)), 4) == 3)
+                .findFirst()
+                .orElseThrow(AssertionError::new);
+    }
 
     @Test
     void testDefaultIndexBucketCountSurvivesMainTableRescale() throws Exception {

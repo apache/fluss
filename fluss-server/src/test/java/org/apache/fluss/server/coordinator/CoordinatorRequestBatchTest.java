@@ -56,6 +56,7 @@ import java.util.function.BiConsumer;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
+import static org.apache.fluss.record.TestData.PARTITION_TABLE_INFO;
 import static org.apache.fluss.server.metadata.PartitionMetadata.DELETED_PARTITION_NAME;
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_PATH;
@@ -161,10 +162,34 @@ class CoordinatorRequestBatchTest {
     }
 
     @Test
-    void testNotifyLeaderAndIsrAllowsMissingRoutingState() {
-        long tableId = 300L;
-        TableBucket tb = new TableBucket(tableId, 0);
-        TablePath tablePath = TablePath.of("db1", "t3");
+    void testNotifyLeaderAndIsrAllowsMissingRoutingState() throws Exception {
+        PbNotifyLeaderAndIsrReqForBucket bucketRequest =
+                sendLeaderNotification(
+                        new TableBucket(300L, 0), PhysicalTablePath.of(TablePath.of("db1", "t3")));
+        assertThat(bucketRequest.hasBucketCount()).isFalse();
+        assertThat(bucketRequest.hasBucketCountEpoch()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    void testPartitionActivationBeforeTableRegistrationChange(int bucketCount) throws Exception {
+        // CreatePartitionEvent has installed the count, but the table still has epoch zero.
+        coordinatorContext.registerTable(PARTITION_TABLE_INFO);
+        long tableId = PARTITION_TABLE_INFO.getTableId();
+        long partitionId = 200L;
+        coordinatorContext.putPartitionBucketCount(
+                new TablePartition(tableId, partitionId), bucketCount);
+        PbNotifyLeaderAndIsrReqForBucket request =
+                sendLeaderNotification(
+                        new TableBucket(tableId, partitionId, 0),
+                        PhysicalTablePath.of(PARTITION_TABLE_INFO.getTablePath(), "2024"));
+        assertThat(request.getBucketCount()).isEqualTo(bucketCount);
+        assertThat(request.getBucketCountEpoch())
+                .isEqualTo(bucketCount == PARTITION_TABLE_INFO.getNumBuckets() ? 0L : 1L);
+    }
+
+    private PbNotifyLeaderAndIsrReqForBucket sendLeaderNotification(
+            TableBucket tb, PhysicalTablePath tablePath) throws Exception {
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Collections.singletonList(0)));
         LeaderAndIsr leaderAndIsr =
@@ -194,21 +219,22 @@ class CoordinatorRequestBatchTest {
 
         batch.addNotifyLeaderRequestForTabletServers(
                 Collections.singleton(0),
-                PhysicalTablePath.of(tablePath),
+                tablePath,
                 tb,
                 Collections.singletonList(0),
                 leaderAndIsr);
 
         assertThat(coordinatorContext.getPendingLeaderActivationBuckets()).isEmpty();
-        batch.sendRequestToTabletServers(0);
+        try {
+            batch.sendRequestToTabletServers(0);
+        } finally {
+            channelManager.close();
+        }
 
         assertThat(sentRequest.get()).isNotNull();
         assertThat(sentRequest.get().getNotifyBucketsLeaderReqsList()).hasSize(1);
-        PbNotifyLeaderAndIsrReqForBucket bucketRequest =
-                sentRequest.get().getNotifyBucketsLeaderReqsList().get(0);
-        assertThat(bucketRequest.hasBucketCount()).isFalse();
-        assertThat(bucketRequest.hasBucketCountEpoch()).isFalse();
         assertThat(coordinatorContext.getPendingLeaderActivationBuckets()).isEmpty();
+        return sentRequest.get().getNotifyBucketsLeaderReqsList().get(0);
     }
 
     @ParameterizedTest

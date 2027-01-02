@@ -108,7 +108,7 @@ Below is a summary of the currently public protocols and their relationship with
 | GET_TABLE_STATS | READ | Table | |
 | LIST_OFFSETS | DESCRIBE | Table | |
 | INIT_WRITER | WRITE | Table | The user is authorized if it has `WRITE` permission on one of the requested tables. |
-| CREATE_PARTITION | WRITE | Table | |
+| CREATE_PARTITION | WRITE | Table | Specifying `bucket.num` also requires `ALTER`, even when the value matches the table default or the request uses `IF NOT EXISTS`. |
 | DROP_PARTITION | WRITE | Table | |
 | CREATE_ACLS | ALL | Target resource | Requires `ALL` on the target resource. For table ACLs, `ALL` is checked on the database. |
 | DROP_ACLS | ALL | Target resource | Requires `ALL` on each matched resource. For table ACLs, `ALL` is checked on the database. All applicable checks precede any changes. |

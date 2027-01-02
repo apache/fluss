@@ -69,6 +69,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import javax.annotation.Nullable;
@@ -79,11 +80,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
@@ -99,6 +98,7 @@ import static org.apache.fluss.record.ChangeType.INSERT;
 import static org.apache.fluss.record.ChangeType.UPDATE_AFTER;
 import static org.apache.fluss.record.ChangeType.UPDATE_BEFORE;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
+import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -576,125 +576,150 @@ class PaimonTieringTest {
         }
     }
 
-    @Test
-    void testTieringStampsPartitionBucketCountAcrossRounds() throws Exception {
-        // After ALTER bucket.num=8: files tiered for the "old" partition are stamped with its
-        // actual count 4 (writer override) while the "new" partition inherits the schema value 8;
-        // a second tiering round passes Paimon's native bucket-count check (historical 4 ==
-        // writer 4), and all rows of both partitions stay readable via bucket-aware reads.
-        int schemaBucketCount = 8;
-        int oldPartitionBucketCount = 4;
-        int recordsPerBucketPerRound = 2;
+    @ParameterizedTest
+    @CsvSource({"8, false, false", "2, false, false", "2, true, false", "2, true, true"})
+    void testTieringStampsPartitionBucketCountAcrossRounds(
+            int schemaBucketCount, boolean primaryKey, boolean autoCompaction) throws Exception {
+        // A four-bucket partition can outlive an ALTER to eight or override a default of two.
         TablePath tablePath = TablePath.of("paimon", "test_partition_bucket_count_stamp");
-        createTable(
-                tablePath,
-                false,
-                true,
-                schemaBucketCount,
-                Collections.singletonMap(CoreOptions.BUCKET_KEY.key(), "c1"));
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET_KEY.key(), "c1");
+        if (autoCompaction) {
+            // Even these small writes must compact before the commit.
+            options.put(CoreOptions.COMPACTION_FORCE_UP_LEVEL_0.key(), "true");
+            options.put(CoreOptions.COMMIT_FORCE_COMPACT.key(), "true");
+        }
+        createTable(tablePath, primaryKey, true, schemaBucketCount, options);
 
+        org.apache.fluss.metadata.Schema.Builder schema =
+                org.apache.fluss.metadata.Schema.newBuilder()
+                        .column("c1", org.apache.fluss.types.DataTypes.INT())
+                        .column("c2", org.apache.fluss.types.DataTypes.STRING())
+                        .column("c3", org.apache.fluss.types.DataTypes.STRING());
+        if (primaryKey) {
+            schema.primaryKey("c1", "c3");
+        }
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(
-                                org.apache.fluss.metadata.Schema.newBuilder()
-                                        .column("c1", org.apache.fluss.types.DataTypes.INT())
-                                        .column("c2", org.apache.fluss.types.DataTypes.STRING())
-                                        .column("c3", org.apache.fluss.types.DataTypes.STRING())
-                                        .build())
+                        .schema(schema.build())
                         .partitionedBy("c3")
                         .distributedBy(schemaBucketCount, "c1")
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, autoCompaction)
                         .build();
         TableInfo tableInfo =
                 TableInfo.of(tablePath, 0, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
 
-        // two independent tiering rounds against the SAME partitions; each round creates fresh
-        // writers and its own committer, exactly as TieringCommitOperator does
+        // Reopen the writers and committer so the second round sees the first round's files.
         for (int round = 0; round < 2; round++) {
-            List<PaimonWriteResult> paimonWriteResults = new ArrayList<>();
-            // "old" partition: created before the ALTER, still routes by its original bucket count
-            for (int bucket = 0; bucket < oldPartitionBucketCount; bucket++) {
-                try (LakeWriter<PaimonWriteResult> lakeWriter =
-                        createLakeWriter(
-                                tablePath, bucket, "old", 1L, tableInfo, oldPartitionBucketCount)) {
-                    for (LogRecord logRecord :
-                            genLogTableRecords("old", bucket, recordsPerBucketPerRound).f0) {
-                        lakeWriter.write(logRecord);
-                    }
-                    paimonWriteResults.add(lakeWriter.complete());
-                }
-            }
-            // "new" partition: created after the ALTER, routes by the schema bucket count
-            for (int bucket = 0; bucket < schemaBucketCount; bucket++) {
-                try (LakeWriter<PaimonWriteResult> lakeWriter =
-                        createLakeWriter(tablePath, bucket, "new", 2L, tableInfo, null)) {
-                    for (LogRecord logRecord :
-                            genLogTableRecords("new", bucket, recordsPerBucketPerRound).f0) {
-                        lakeWriter.write(logRecord);
-                    }
-                    paimonWriteResults.add(lakeWriter.complete());
-                }
-            }
-            try (LakeCommitter<PaimonWriteResult, PaimonCommittable> lakeCommitter =
+            List<PaimonWriteResult> results = new ArrayList<>();
+            writePartitionRound(tableInfo, "custom", 1L, 4, round, results);
+            writePartitionRound(tableInfo, "inherited", 2L, schemaBucketCount, round, results);
+            try (LakeCommitter<PaimonWriteResult, PaimonCommittable> committer =
                     createLakeCommitter(tablePath, tableInfo, new Configuration())) {
-                PaimonCommittable committable = lakeCommitter.toCommittable(paimonWriteResults);
-                lakeCommitter.commit(
-                        committable,
+                committer.commit(
+                        committer.toCommittable(results),
                         new CommitContext(Collections.emptyMap(), Collections.emptyMap()));
             }
+
+            FileStoreTable table = (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
+            assertThat(table.schema().options())
+                    .containsEntry(CoreOptions.BUCKET.key(), String.valueOf(schemaBucketCount));
+            if (autoCompaction) {
+                assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                        .isEqualTo(Snapshot.CommitKind.COMPACT);
+            }
+            assertPartitionRows(table, "custom", 4, round, autoCompaction);
+            assertPartitionRows(table, "inherited", schemaBucketCount, round, autoCompaction);
         }
-
-        // files of BOTH rounds carry each partition's actual bucket count
-        assertThat(totalBucketsOfPartition(tablePath, "old"))
-                .containsExactly(oldPartitionBucketCount);
-        assertThat(totalBucketsOfPartition(tablePath, "new")).containsExactly(schemaBucketCount);
-
-        // both partitions must stay fully readable through the bucket-aware read path, each
-        // holding exactly its own (rounds * records * bucketCount) rows
-        assertThat(rowCountOfPartition(tablePath, "old"))
-                .isEqualTo(2 * recordsPerBucketPerRound * oldPartitionBucketCount);
-        assertThat(rowCountOfPartition(tablePath, "new"))
-                .isEqualTo(2 * recordsPerBucketPerRound * schemaBucketCount);
     }
 
-    private int rowCountOfPartition(TablePath tablePath, String partition) throws Exception {
-        FileStoreTable fileStoreTable =
-                (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
-        ReadBuilder readBuilder =
-                fileStoreTable
-                        .newReadBuilder()
-                        .withPartitionFilter(Collections.singletonMap("c3", partition));
-        int rowCount = 0;
-        try (CloseableIterator<InternalRow> iterator =
-                readBuilder
-                        .newRead()
-                        .createReader(readBuilder.newScan().plan().splits())
-                        .toCloseableIterator()) {
-            while (iterator.hasNext()) {
-                iterator.next();
-                rowCount++;
+    private void writePartitionRound(
+            TableInfo tableInfo,
+            String partition,
+            long partitionId,
+            int bucketCount,
+            int round,
+            List<PaimonWriteResult> results)
+            throws Exception {
+        for (int bucket = 0; bucket < bucketCount; bucket++) {
+            try (LakeWriter<PaimonWriteResult> writer =
+                    createLakeWriter(
+                            tableInfo.getTablePath(),
+                            bucket,
+                            partition,
+                            partitionId,
+                            tableInfo,
+                            bucketCount)) {
+                int key = 2 * bucket;
+                if (!tableInfo.hasPrimaryKey()) {
+                    writer.write(
+                            toRecord(round, row(key, "round" + round, partition), APPEND_ONLY));
+                } else if (round == 0) {
+                    writer.write(toRecord(0, row(key, "original", partition), INSERT));
+                    writer.write(toRecord(1, row(key + 1, "removed", partition), INSERT));
+                } else {
+                    writer.write(toRecord(2, row(key, "original", partition), UPDATE_BEFORE));
+                    writer.write(toRecord(3, row(key, "updated", partition), UPDATE_AFTER));
+                    writer.write(toRecord(4, row(key + 1, "removed", partition), DELETE));
+                }
+                results.add(writer.complete());
             }
         }
-        return rowCount;
     }
 
-    private Set<Integer> totalBucketsOfPartition(TablePath tablePath, String partition)
+    private void assertPartitionRows(
+            FileStoreTable table, String partition, int bucketCount, int round, boolean compacted)
             throws Exception {
-        FileStoreTable fileStoreTable =
-                (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
-        List<Split> splits =
-                fileStoreTable
-                        .newReadBuilder()
-                        .withPartitionFilter(Collections.singletonMap("c3", partition))
-                        .newScan()
-                        .plan()
-                        .splits();
-        assertThat(splits).isNotEmpty();
-        Set<Integer> totalBuckets = new HashSet<>();
+        ReadBuilder reader =
+                table.newReadBuilder()
+                        .withPartitionFilter(Collections.singletonMap("c3", partition));
+        List<Split> splits = reader.newScan().plan().splits();
         for (Split split : splits) {
-            totalBuckets.add(((DataSplit) split).totalBuckets());
+            DataSplit data = (DataSplit) split;
+            assertThat(data.totalBuckets()).isEqualTo(bucketCount);
+            if (compacted) {
+                assertThat(data.dataFiles())
+                        .isNotEmpty()
+                        .allSatisfy(file -> assertThat(file.level()).isPositive());
+            }
         }
-        return totalBuckets;
+
+        List<Tuple2<Integer, String>> actualRows = readRows(reader, splits);
+        List<Tuple2<Integer, String>> expectedRows = new ArrayList<>();
+        for (int bucket = 0; bucket < bucketCount; bucket++) {
+            int key = 2 * bucket;
+            List<Tuple2<Integer, String>> expected = new ArrayList<>();
+            if (table.primaryKeys().isEmpty()) {
+                expected.add(Tuple2.of(key, "round0"));
+                if (round == 1) {
+                    expected.add(Tuple2.of(key, "round1"));
+                }
+            } else if (round == 0) {
+                expected.add(Tuple2.of(key, "original"));
+                expected.add(Tuple2.of(key + 1, "removed"));
+            } else {
+                expected.add(Tuple2.of(key, "updated"));
+            }
+            List<Split> bucketSplits = reader.withBucket(bucket).newScan().plan().splits();
+            assertThat(readRows(reader, bucketSplits))
+                    .containsExactlyInAnyOrderElementsOf(expected);
+            expectedRows.addAll(expected);
+        }
+        assertThat(actualRows).containsExactlyInAnyOrderElementsOf(expectedRows);
+    }
+
+    private List<Tuple2<Integer, String>> readRows(ReadBuilder reader, List<Split> splits)
+            throws Exception {
+        List<Tuple2<Integer, String>> rows = new ArrayList<>();
+        try (CloseableIterator<InternalRow> iterator =
+                reader.newRead().createReader(splits).toCloseableIterator()) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                rows.add(Tuple2.of(row.getInt(0), row.getString(1).toString()));
+            }
+        }
+        return rows;
     }
 
     @ParameterizedTest

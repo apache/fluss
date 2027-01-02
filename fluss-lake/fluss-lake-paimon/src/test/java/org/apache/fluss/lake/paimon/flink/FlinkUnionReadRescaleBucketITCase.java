@@ -41,16 +41,20 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertRowResultsIgnoreOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsWithTimeout;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -74,6 +78,83 @@ class FlinkUnionReadRescaleBucketITCase extends FlinkUnionReadTestBase {
     @BeforeAll
     protected static void beforeAll() {
         FlinkUnionReadTestBase.beforeAll();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, true"})
+    void testUnionReadWithExplicitPartitionBucketCount(boolean primaryKey, boolean streaming)
+            throws Exception {
+        String tableName = tableNames.tableName("explicit_partition_buckets");
+        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        if (primaryKey) {
+            createPartitionedPkTable(tablePath, OLD_BUCKET_NUM);
+        } else {
+            createPartitionedLogTable(tablePath, OLD_BUCKET_NUM);
+        }
+        admin.createPartition(
+                        tablePath,
+                        new PartitionSpec(Collections.singletonMap("c", "custom")),
+                        NEW_BUCKET_NUM,
+                        false)
+                .get();
+        createPartition(tablePath, "inherited");
+
+        long tableId = admin.getTableInfo(tablePath).get().getTableId();
+        List<Row> expectedRows = new ArrayList<>();
+        JobClient jobClient = buildTieringJob(execEnv);
+        try {
+            for (int round = 0; round < 2; round++) {
+                expectedRows.addAll(
+                        writeRound(
+                                tablePath,
+                                !primaryKey,
+                                round * RECORDS_PER_ROUND,
+                                "custom",
+                                "inherited"));
+                waitUntilPartitionBucketsSynced(tablePath, tableId);
+                FileStoreTable table = (FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath));
+                assertThat(table.schema().options())
+                        .containsEntry(CoreOptions.BUCKET.key(), String.valueOf(OLD_BUCKET_NUM));
+                assertThat(totalBucketsOfPartition(tablePath, "inherited"))
+                        .containsExactly(OLD_BUCKET_NUM);
+                assertThat(totalBucketsOfPartition(tablePath, "custom"))
+                        .containsExactly(NEW_BUCKET_NUM);
+                assertThat(
+                                table.newReadBuilder()
+                                        .withPartitionFilter(
+                                                Collections.singletonMap("c", "custom"))
+                                        .newScan()
+                                        .plan()
+                                        .splits())
+                        .extracting(split -> ((DataSplit) split).bucket())
+                        .contains(NEW_BUCKET_NUM - 1);
+            }
+        } finally {
+            jobClient.cancel().get();
+        }
+
+        String query = "select * from " + tableName;
+        if (streaming) {
+            try (CloseableIterator<Row> stream = streamTEnv.executeSql(query).collect()) {
+                assertRowResultsIgnoreOrder(stream, expectedRows, false);
+                List<Row> tail =
+                        writeRound(
+                                tablePath,
+                                !primaryKey,
+                                2 * RECORDS_PER_ROUND,
+                                "custom",
+                                "inherited");
+                assertRowResultsIgnoreOrder(stream, tail, false);
+            }
+        } else {
+            assertThat(CollectionUtil.iteratorToList(batchTEnv.executeSql(query).collect()))
+                    .containsExactlyInAnyOrderElementsOf(expectedRows);
+            expectedRows.addAll(
+                    writeRound(
+                            tablePath, !primaryKey, 2 * RECORDS_PER_ROUND, "custom", "inherited"));
+            assertThat(CollectionUtil.iteratorToList(batchTEnv.executeSql(query).collect()))
+                    .containsExactlyInAnyOrderElementsOf(expectedRows);
+        }
     }
 
     @Test
@@ -428,28 +509,32 @@ class FlinkUnionReadRescaleBucketITCase extends FlinkUnionReadTestBase {
 
     private void writeUpsertRows(TablePath tablePath, String partition, int keyOffset)
             throws Exception {
-        List<InternalRow> rows = new ArrayList<>();
-        for (int i = keyOffset; i < keyOffset + RECORDS_PER_ROUND; i++) {
-            rows.add(row(i, "v" + i, partition));
-        }
-        writeRows(tablePath, rows, false);
+        writeRound(tablePath, false, keyOffset, partition);
     }
 
     private List<Row> writeRows(TablePath tablePath, String partition, int keyOffset)
             throws Exception {
+        return writeRound(tablePath, true, keyOffset, partition);
+    }
+
+    private List<Row> writeRound(
+            TablePath tablePath, boolean append, int keyOffset, String... partitions)
+            throws Exception {
         List<InternalRow> rows = new ArrayList<>();
         List<Row> flinkRows = new ArrayList<>();
-        for (int i = keyOffset; i < keyOffset + RECORDS_PER_ROUND; i++) {
-            rows.add(row(i, "v" + i, partition));
-            flinkRows.add(Row.of(i, "v" + i, partition));
+        for (String partition : partitions) {
+            for (int i = keyOffset; i < keyOffset + RECORDS_PER_ROUND; i++) {
+                rows.add(row(i, "v" + i, partition));
+                flinkRows.add(Row.of(i, "v" + i, partition));
+            }
         }
-        writeRows(tablePath, rows, true);
+        writeRows(tablePath, rows, append);
         return flinkRows;
     }
 
     private Map<String, Integer> bucketCountByPartitionName(TablePath tablePath) throws Exception {
         List<PartitionInfo> partitionInfos = admin.listPartitionInfos(tablePath).get();
-        Map<String, Integer> bucketCountByName = new java.util.HashMap<>();
+        Map<String, Integer> bucketCountByName = new HashMap<>();
         for (PartitionInfo partitionInfo : partitionInfos) {
             bucketCountByName.put(partitionInfo.getPartitionName(), partitionInfo.getBucketCount());
         }
@@ -458,11 +543,11 @@ class FlinkUnionReadRescaleBucketITCase extends FlinkUnionReadTestBase {
 
     private void waitUntilPartitionBucketsSynced(TablePath tablePath, long tableId)
             throws Exception {
-        // empty buckets never get a tiering split (nothing to tier), so only wait for the lake
-        // sync marker on buckets that actually contain data
+        // Empty buckets never get a tiering split. For the others, a snapshot ID alone
+        // may belong to a previous round, so wait for the current end offset.
         BucketOffsetsRetrieverImpl bucketOffsetsRetriever =
                 new BucketOffsetsRetrieverImpl(admin, tablePath);
-        Set<TableBucket> tableBuckets = new HashSet<>();
+        Map<TableBucket, Long> expectedOffsets = new HashMap<>();
         for (PartitionInfo partitionInfo : admin.listPartitionInfos(tablePath).get()) {
             int bucketCount = partitionInfo.getBucketCount();
             List<Integer> buckets = new ArrayList<>();
@@ -474,12 +559,13 @@ class FlinkUnionReadRescaleBucketITCase extends FlinkUnionReadTestBase {
             for (int bucket = 0; bucket < bucketCount; bucket++) {
                 Long latestOffset = latestOffsets.get(bucket);
                 if (latestOffset != null && latestOffset > 0) {
-                    tableBuckets.add(
-                            new TableBucket(tableId, partitionInfo.getPartitionId(), bucket));
+                    expectedOffsets.put(
+                            new TableBucket(tableId, partitionInfo.getPartitionId(), bucket),
+                            latestOffset);
                 }
             }
         }
-        waitUntilBucketsSynced(tableBuckets);
+        assertReplicaStatus(expectedOffsets);
     }
 
     private Set<Integer> totalBucketsOfPartition(TablePath tablePath, String partition)

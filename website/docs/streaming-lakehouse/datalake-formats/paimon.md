@@ -375,7 +375,11 @@ To recover, make the two schemas consistent again. To keep the externally added 
 
 ## Rescaling Bucket Count
 
-For a datalake-enabled Fluss table with Paimon as the lake format, `ALTER TABLE ... SET ('bucket.num' = N)` is also propagated to the Paimon table: the `bucket` option of the Paimon table is updated as part of the same statement, before the Fluss-side metadata is committed (if the propagation fails, the whole `ALTER TABLE` fails and neither side is changed). As on the Fluss side, the new count applies only to partitions created afterwards — existing partitions keep their original bucket count, and no existing data or lake files are rewritten. See [Rescaling Bucket Count for Future Partitions](../../table-design/data-distribution/bucketing.md#rescaling-bucket-count-for-future-partitions) for the full semantics and constraints.
+For a Fluss table tiered to a fixed-bucket Paimon table, `ALTER TABLE ... SET ('bucket.num' = N)` is also propagated to the Paimon table: the `bucket` option of the Paimon table is updated as part of the same statement, before the Fluss-side metadata is committed (if the propagation fails, the whole `ALTER TABLE` fails and neither side is changed). As on the Fluss side, the new count applies only to partitions created afterwards — existing partitions keep their original bucket count, and no existing data or lake files are rewritten. See [Rescaling Bucket Count for Future Partitions](../../table-design/data-distribution/bucketing.md#rescaling-bucket-count-for-future-partitions) for the full semantics and constraints.
+
+[ADD PARTITION](../../engine-flink/ddl.md#add-partition) with an explicit `bucket.num` leaves the Paimon table's `bucket` option unchanged. For fixed-bucket tables, tiering uses the partition's actual count, even when it exceeds the table default. Bucket-unaware tables keep their existing mode.
+
+Do not recreate a partition with the same name and a different bucket count while Paimon still contains data for the old partition or a tiering job can still commit its files. Fluss does not check for those files when creating a partition.
 
 ## Data Type Mapping
 

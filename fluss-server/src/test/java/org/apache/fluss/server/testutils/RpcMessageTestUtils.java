@@ -347,7 +347,8 @@ public class RpcMessageTestUtils {
         return listOffsetsRequest;
     }
 
-    private static CreatePartitionRequest newCreatePartitionRequest(
+    /** Builds a create-partition request that inherits the table's bucket count. */
+    public static CreatePartitionRequest newCreatePartitionRequest(
             TablePath tablePath, PartitionSpec partitionSpec, boolean ignoreIfNotExists) {
         CreatePartitionRequest createPartitionRequest =
                 new CreatePartitionRequest().setIgnoreIfNotExists(ignoreIfNotExists);

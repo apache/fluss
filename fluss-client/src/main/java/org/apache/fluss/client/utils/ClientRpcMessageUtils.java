@@ -501,10 +501,17 @@ public class ClientRpcMessageUtils {
         return listOffsetsRequest;
     }
 
+    /** Omit the bucket count only when the server should use the table default. */
     public static CreatePartitionRequest makeCreatePartitionRequest(
-            TablePath tablePath, PartitionSpec partitionSpec, boolean ignoreIfNotExists) {
+            TablePath tablePath,
+            PartitionSpec partitionSpec,
+            @Nullable Integer bucketCount,
+            boolean ignoreIfExists) {
         CreatePartitionRequest createPartitionRequest =
-                new CreatePartitionRequest().setIgnoreIfNotExists(ignoreIfNotExists);
+                new CreatePartitionRequest().setIgnoreIfNotExists(ignoreIfExists);
+        if (bucketCount != null) {
+            createPartitionRequest.setBucketCount(bucketCount);
+        }
         createPartitionRequest
                 .setTablePath()
                 .setDatabaseName(tablePath.getDatabaseName())

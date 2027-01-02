@@ -125,6 +125,7 @@ import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
 import static org.apache.flink.util.Preconditions.checkArgument;
 import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ALTER_DISALLOW_OPTIONS;
+import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_NUMBER;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SECONDARY_INDEX_PREFIX;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.supportIndex;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.withIndex;
@@ -880,8 +881,8 @@ public class FlinkCatalog extends AbstractCatalog {
     public void createPartition(
             ObjectPath objectPath,
             CatalogPartitionSpec catalogPartitionSpec,
-            CatalogPartition catalogPartition,
-            boolean b)
+            @Nullable CatalogPartition catalogPartition,
+            boolean ignoreIfExists)
             throws TableNotExistException, TableNotPartitionedException,
                     PartitionSpecInvalidException, PartitionAlreadyExistsException,
                     CatalogException {
@@ -895,8 +896,13 @@ public class FlinkCatalog extends AbstractCatalog {
         }
         TablePath tablePath = toTablePath(objectPath);
         PartitionSpec partitionSpec = new PartitionSpec(catalogPartitionSpec.getPartitionSpec());
+        Integer bucketCount = getPartitionBucketCount(catalogPartition);
         try {
-            admin.createPartition(tablePath, partitionSpec, b).get();
+            if (bucketCount == null) {
+                admin.createPartition(tablePath, partitionSpec, ignoreIfExists).get();
+            } else {
+                admin.createPartition(tablePath, partitionSpec, bucketCount, ignoreIfExists).get();
+            }
         } catch (Exception e) {
             Throwable t = ExceptionUtils.stripExecutionException(e);
             if (isTableNotExist(t)) {
@@ -932,6 +938,32 @@ public class FlinkCatalog extends AbstractCatalog {
                                 catalogPartitionSpec, objectPath, getName()),
                         t);
             }
+        }
+    }
+
+    @Nullable
+    private static Integer getPartitionBucketCount(@Nullable CatalogPartition partition) {
+        Map<String, String> properties = partition == null ? null : partition.getProperties();
+        if (properties == null || properties.isEmpty()) {
+            return null;
+        }
+        Set<String> unsupported = new LinkedHashSet<>(properties.keySet());
+        unsupported.remove(BUCKET_NUMBER.key());
+        if (!unsupported.isEmpty()) {
+            throw new CatalogException(
+                    String.format(
+                            "Unsupported partition properties %s. Only '%s' is supported.",
+                            unsupported, BUCKET_NUMBER.key()));
+        }
+        String value = properties.get(BUCKET_NUMBER.key());
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new CatalogException(
+                    String.format(
+                            "Expected an integer for partition property '%s', got '%s'.",
+                            BUCKET_NUMBER.key(), value),
+                    e);
         }
     }
 
