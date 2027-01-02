@@ -333,6 +333,7 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
             .AddColumn("arr_map",
                        DataType::Array(DataType::Map(DataType::String(), DataType::Int())))
             .AddColumn("arr_row", DataType::Array(row_seq_label))
+            .AddColumn("arr_arr_row", DataType::Array(DataType::Array(row_seq_label)))
             .AddColumn("r_deep",
                        DataType::Row({{"inner", DataType::Row({{"n", DataType::Int()}})}}))
             .AddColumn("r_with_arr",
@@ -444,6 +445,17 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
             a.SetRow(0, std::move(e0));
             a.SetRow(1, std::move(e1));
             row.Set("arr_row", std::move(a));
+        }
+        // array<array<row<seq,label>>>
+        {
+            fluss::GenericRow e(2);
+            e.SetInt32(0, 3);
+            e.SetString(1, "three");
+            fluss::ArrayWriter inner(1, row_seq_label);
+            inner.SetRow(0, std::move(e));
+            fluss::ArrayWriter a(1, DataType::Array(row_seq_label));
+            a.SetArray(0, std::move(inner));
+            row.Set("arr_arr_row", std::move(a));
         }
         // row<inner: row<n>>
         {
@@ -559,6 +571,14 @@ TEST_F(KvTableTest, LookupComplexTypesMatrix) {
         auto e = a.At(0);
         EXPECT_EQ(e.KeyAt(0).GetString(), "p");
         EXPECT_EQ(e.ValueAt(0).GetInt32(), 5);
+    }
+    // array<array<row<seq,label>>>
+    {
+        auto a = result.GetValue("arr_arr_row");
+        ASSERT_EQ(a.Size(), 1u);
+        ASSERT_EQ(a.At(0).Size(), 1u);
+        EXPECT_EQ(a.At(0).At(0).Field(0).GetInt32(), 3);
+        EXPECT_EQ(a.At(0).At(0).Field(1).GetString(), "three");
     }
     // array<row<seq,label>>
     {

@@ -874,7 +874,10 @@ pub fn core_scan_batches_to_ffi(
 #[cfg(test)]
 mod tests {
     use super::{resolve_dense_row_types, resolve_row_types};
+    use crate::{ArrayWriterInner, MapWriterInner};
     use fluss::metadata::{DataField, DataType, DataTypes, DecimalType, RowType, Schema};
+    use fluss::row::binary_array::FlussArrayWriter;
+    use fluss::row::binary_map::FlussMapWriter;
     use fluss::row::{Datum, Decimal, GenericRow};
     use std::borrow::Cow;
 
@@ -1261,5 +1264,178 @@ mod tests {
         // Errors report the schema position, as full-row resolution does.
         let error = resolve_dense_row_types(&row, Some(&schema), &[1]).unwrap_err();
         assert!(error.to_string().contains("Column 1"), "{error}");
+    }
+
+    fn array_writer(size: usize, element_type: &DataType) -> ArrayWriterInner {
+        ArrayWriterInner {
+            writer: Some(FlussArrayWriter::new(size, element_type)),
+            completed: None,
+            element_type: element_type.clone(),
+            num_elements: size,
+        }
+    }
+
+    fn map_writer(key_type: &DataType, value_type: &DataType) -> MapWriterInner {
+        MapWriterInner {
+            writer: Some(FlussMapWriter::new(1, key_type, value_type)),
+            completed: None,
+            key_type: key_type.clone(),
+            value_type: value_type.clone(),
+            pending_key: None,
+            pending_value: None,
+        }
+    }
+
+    /// Puts an array of `actual` and maps with `actual` as key and as value into
+    /// array and map writers declared with `expected`.
+    fn nest(expected: &DataType, actual: &DataType) -> Vec<Result<(), String>> {
+        let string = DataTypes::string();
+        let array = DataTypes::array(expected.clone());
+        let by_value = DataTypes::map(string.clone(), expected.clone());
+        let by_key = DataTypes::map(expected.clone(), string.clone());
+        vec![
+            array_writer(1, &array).aw_set_array(0, &mut array_writer(1, actual)),
+            map_writer(&string, &array).mw_value_array(&mut array_writer(1, actual)),
+            array_writer(1, &by_value).aw_set_map(0, &mut map_writer(&string, actual)),
+            map_writer(&string, &by_value).mw_value_map(&mut map_writer(&string, actual)),
+            array_writer(1, &by_key).aw_set_map(0, &mut map_writer(actual, &string)),
+            map_writer(&string, &by_key).mw_value_map(&mut map_writer(actual, &string)),
+        ]
+    }
+
+    fn row_of(fields: &[(&str, DataType)]) -> DataType {
+        DataTypes::row(
+            fields
+                .iter()
+                .map(|(name, dt)| DataField::new(*name, dt.clone(), None))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn nested_writers_accept_same_types() {
+        let (int, string) = (DataTypes::int(), DataTypes::string());
+        let row = row_of(&[("a", int.clone()), ("v", DataTypes::variant())]);
+        let map = DataTypes::map(string.clone(), int.clone());
+        let same = [
+            int.clone(),
+            DataTypes::decimal(10, 2),
+            DataTypes::binary(4),
+            DataTypes::variant(),
+            row.clone(),
+            map.clone(),
+            DataTypes::array(row.clone()),
+            row_of(&[("r", row), ("m", map.clone())]),
+        ];
+        for dt in &same {
+            for result in nest(dt, dt) {
+                assert_eq!(result, Ok(()), "{dt}");
+            }
+        }
+
+        let different_spelling = [
+            // Nullability and ROW field names don't change the encoding.
+            (int.clone(), int.as_non_nullable()),
+            (
+                row_of(&[("a", int.clone())]),
+                row_of(&[("b", int.as_non_nullable())]),
+            ),
+            (
+                map,
+                DataTypes::map(string.as_non_nullable(), int.as_non_nullable()),
+            ),
+            // What a type looks like after going through Arrow in C++.
+            (string, DataTypes::char(5)),
+            (
+                DataTypes::timestamp_with_precision(3),
+                DataTypes::timestamp_with_precision(1),
+            ),
+            (
+                DataTypes::timestamp_ltz_with_precision(9),
+                DataTypes::timestamp_ltz_with_precision(7),
+            ),
+        ];
+        for (a, b) in &different_spelling {
+            for result in nest(a, b).into_iter().chain(nest(b, a)) {
+                assert_eq!(result, Ok(()), "{a} and {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_writers_reject_other_types() {
+        let (int, bigint) = (DataTypes::int(), DataTypes::bigint());
+        let string = DataTypes::string();
+        let cases = [
+            (bigint.clone(), int.clone()),
+            (string.clone(), DataTypes::bytes()),
+            (DataTypes::decimal(10, 2), DataTypes::decimal(10, 3)),
+            (DataTypes::decimal(10, 2), DataTypes::decimal(20, 2)),
+            (
+                DataTypes::timestamp_with_precision(3),
+                DataTypes::timestamp_with_precision(4),
+            ),
+            (
+                DataTypes::timestamp_with_precision(6),
+                DataTypes::timestamp_ltz_with_precision(6),
+            ),
+            (
+                DataTypes::array(bigint.clone()),
+                DataTypes::array(int.clone()),
+            ),
+            (
+                DataTypes::map(string.clone(), bigint.clone()),
+                DataTypes::map(string.clone(), int.clone()),
+            ),
+            (
+                DataTypes::map(bigint.clone(), string.clone()),
+                DataTypes::map(int.clone(), string.clone()),
+            ),
+            (
+                row_of(&[("a", int.clone()), ("b", bigint.clone())]),
+                row_of(&[("a", int.clone()), ("b", int.clone())]),
+            ),
+            (
+                row_of(&[("a", int.clone()), ("b", int.clone())]),
+                row_of(&[("a", int.clone())]),
+            ),
+            (row_of(&[("a", int.clone())]), int.clone()),
+        ];
+        for (a, b) in &cases {
+            for result in nest(a, b).into_iter().chain(nest(b, a)) {
+                let error = result.expect_err(&format!("{a} and {b}"));
+                assert!(error.contains("type mismatch: expected"), "{error}");
+            }
+        }
+
+        // The entry type itself is neither a MAP nor an ARRAY.
+        let mut map = map_writer(&string, &int);
+        let error = map
+            .mw_value_map(&mut map_writer(&string, &int))
+            .unwrap_err();
+        assert!(error.contains("expected MAP value, got INT"), "{error}");
+        let error = map.mw_value_array(&mut array_writer(1, &int)).unwrap_err();
+        assert!(error.contains("expected ARRAY value, got INT"), "{error}");
+    }
+
+    #[test]
+    fn nested_writer_survives_type_mismatch() {
+        let (int, string) = (DataTypes::int(), DataTypes::string());
+        let mut nested = array_writer(2, &int);
+        nested.aw_set_i32(0, 1).unwrap();
+
+        let mut wrong = map_writer(&string, &DataTypes::array(DataTypes::bigint()));
+        wrong.mw_value_array(&mut nested).unwrap_err();
+
+        // The refused writer isn't finished, so it can still be filled and used.
+        nested.aw_set_i32(1, 2).unwrap();
+        let mut map = map_writer(&string, &DataTypes::array(int));
+        map.mw_key_str("k").unwrap();
+        map.mw_value_array(&mut nested).unwrap();
+        map.mw_commit().unwrap();
+        map.complete_if_needed().unwrap();
+        let values = map.completed.unwrap().value_array().get_array(0).unwrap();
+        assert_eq!(values.get_int(0).unwrap(), 1);
+        assert_eq!(values.get_int(1).unwrap(), 2);
     }
 }
