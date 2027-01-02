@@ -64,6 +64,7 @@ abstract class DeletionVectorManagerTestBase {
 
     protected @TempDir File tempDir;
     protected TestingLakePositionIndex lakeIndex;
+    protected DeletionVectorScheduler deletionVectorScheduler;
     protected DeletionVectorManager manager;
     protected long logEndOffset;
     protected long highWatermark;
@@ -87,14 +88,16 @@ abstract class DeletionVectorManagerTestBase {
     }
 
     private DeletionVectorManager openManager() throws IOException {
+        deletionVectorScheduler =
+                new DeletionVectorScheduler(
+                        scheduler, loadScheduler, rebuildScheduler, checkpointScheduler);
         return DeletionVectorManager.open(
                 BUCKET,
                 new File(tempDir, "kv"),
                 null,
                 null,
                 () -> highWatermark,
-                new DeletionVectorScheduler(
-                        scheduler, loadScheduler, rebuildScheduler, checkpointScheduler),
+                deletionVectorScheduler,
                 new PositionIndexLoader(BUCKET, lakeIndex.store(), this::readRegisteredSnapshots),
                 new PendingDeletesRebuilder(
                         log.newReader(this::runDuringNextRebuild), TestingKvLog.TABLE_INFO));
@@ -104,6 +107,8 @@ abstract class DeletionVectorManagerTestBase {
     protected void changeLeader() throws IOException {
         manager.close();
         runAllTasks();
+        // the old leader retires its last checkpoint
+        loadScheduler.runNext();
         manager = openManager();
         manager.setReadBarrierOffset(logEndOffset);
         manager.markNeedsRebuild(highWatermark);

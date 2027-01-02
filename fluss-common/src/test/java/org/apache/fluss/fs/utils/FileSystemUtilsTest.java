@@ -35,6 +35,7 @@ import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** Tests for {@link FileSystemUtils}. */
 class FileSystemUtilsTest {
@@ -66,6 +67,23 @@ class FileSystemUtilsTest {
         FileSystemUtils.writeBytes(file, bytes("3"), FileSystem.WriteMode.OVERWRITE);
         assertThat(FileSystemUtils.readBytes(file)).isEqualTo(bytes("3"));
         assertThat(FileSystemUtils.readBytesIfExists(file)).isEqualTo(bytes("3"));
+    }
+
+    @Test
+    void testListStatusIfExists() throws Exception {
+        assertThat(FileSystemUtils.listStatusIfExists(path("gone"))).isEmpty();
+
+        File dir = Files.createDirectory(tempDir.resolve("dir")).toFile();
+        try {
+            assertThat(dir.setReadable(false)).isTrue();
+            assumeThat(dir.canRead()).isFalse();
+
+            assertThatThrownBy(() -> FileSystemUtils.listStatusIfExists(path("dir")))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Could not list");
+        } finally {
+            assertThat(dir.setReadable(true)).isTrue();
+        }
     }
 
     @Test

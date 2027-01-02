@@ -19,7 +19,6 @@
 package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
@@ -47,8 +46,8 @@ import java.util.Objects;
  * instead of treating missing data as empty.
  *
  * <p>A checkpoint is one bucket's full index at a registration, so the registrations before it can
- * be dropped. Everything is found by name: a registration names its delta manifest, and a
- * checkpoint lives under the delta of its registration.
+ * be dropped. Readers find everything by name: a registration names its delta manifest, and the
+ * manifest of a checkpoint lies under the delta of its registration.
  */
 @Internal
 public interface PositionIndexStore {
@@ -89,8 +88,9 @@ public interface PositionIndexStore {
     void deleteStaged(StagedBucketDelta staged) throws IOException;
 
     /**
-     * Deletes the delta at {@code manifest} and all of its bucket checkpoints. Only a delta that no
-     * registration names may be deleted. Deleting a delta that does not exist does nothing.
+     * Deletes the delta at {@code manifest} and its checkpoints, but only their retired SSTs, as
+     * later checkpoints can use the others. Only a delta that no registration names may be deleted.
+     * Deleting a delta that does not exist does nothing.
      */
     void deleteDelta(String manifest) throws IOException;
 
@@ -111,7 +111,7 @@ public interface PositionIndexStore {
      * missing.
      *
      * @param localDir the directory to download under, such as next to the RocksDB instance that
-     *     ingests the files, so ingestion moves them instead of copying
+     *     opens the files, so that they can be moved instead of copied
      */
     LocalBucketCheckpoint readCheckpoint(IndexCheckpoint checkpoint, File localDir)
             throws IOException;
@@ -121,15 +121,25 @@ public interface PositionIndexStore {
      * checkpoint already. Writers never replace a checkpoint, even an incomplete one. Only the
      * retention manager may delete a checkpoint after its registration is removed.
      *
-     * @param localIndexSst the SST of the index, or null for an empty index
-     * @param dataFileNamesById the data files the index uses, by their file ids
+     * @param previousCheckpoint the last one that the same RocksDB instance has stored, or null.
+     *     Its SSTs are not uploaded again, and those that the new checkpoint doesn't use are
+     *     retired. It must not be passed again, as a failed call can still have stored a checkpoint
+     *     that uses them
+     * @return the checkpoint, or null if there is one already
      */
-    void writeCheckpoint(
+    @Nullable
+    IndexCheckpoint writeCheckpoint(
             RegisteredIndexDelta registeredDelta,
             TableBucket bucket,
-            @Nullable File localIndexSst,
-            Map<Long, String> dataFileNamesById)
+            LocalBucketCheckpoint checkpoint,
+            @Nullable IndexCheckpoint previousCheckpoint)
             throws IOException;
+
+    /**
+     * Records that no later checkpoint uses the SSTs of {@code checkpoint}, so that {@link
+     * #deleteDelta} deletes them with its delta. If this fails, they stay.
+     */
+    void retireCheckpoint(IndexCheckpoint checkpoint);
 
     // ------------------------------------------------------------------------------------------
     // Writers and values
@@ -387,17 +397,16 @@ public interface PositionIndexStore {
     /** A bucket's complete checkpoint: its full index at the registration of a delta. */
     final class IndexCheckpoint {
         private final RegisteredIndexDelta registeredDelta;
-        // the directory of the checkpoint, under its bucket
-        private final FsPath dir;
+        private final TableBucket bucket;
         // the manifest read when the checkpoint was found
         private final RowPosCheckpointManifest manifest;
 
         IndexCheckpoint(
                 RegisteredIndexDelta registeredDelta,
-                FsPath dir,
+                TableBucket bucket,
                 RowPosCheckpointManifest manifest) {
             this.registeredDelta = registeredDelta;
-            this.dir = dir;
+            this.bucket = bucket;
             this.manifest = manifest;
         }
 
@@ -411,8 +420,8 @@ public interface PositionIndexStore {
             return registeredDelta.getSnapshotId();
         }
 
-        FsPath getDir() {
-            return dir;
+        TableBucket getBucket() {
+            return bucket;
         }
 
         RowPosCheckpointManifest getManifest() {
@@ -421,33 +430,23 @@ public interface PositionIndexStore {
 
         @Override
         public String toString() {
-            return "checkpoint@" + registeredDelta.getSnapshotId() + " (" + dir + ")";
+            return "checkpoint@" + registeredDelta.getSnapshotId() + " (" + bucket + ")";
         }
     }
 
-    /** A bucket's checkpoint, downloaded into a local directory it owns. */
+    /** A bucket's checkpoint in a local directory it owns, downloaded or to be stored. */
     final class LocalBucketCheckpoint implements Closeable {
-        @Nullable private final File localDir;
-        private final List<String> localSstPaths;
+        private final File localDir;
         private final Map<Long, String> dataFileNamesById;
 
-        /**
-         * Creates a downloaded checkpoint.
-         *
-         * @param localDir the directory of the local SSTs, deleted on close; null if there are none
-         */
-        LocalBucketCheckpoint(
-                @Nullable File localDir,
-                List<String> localSstPaths,
-                Map<Long, String> dataFileNamesById) {
+        public LocalBucketCheckpoint(File localDir, Map<Long, String> dataFileNamesById) {
             this.localDir = localDir;
-            this.localSstPaths = localSstPaths;
             this.dataFileNamesById = dataFileNamesById;
         }
 
-        /** Returns the local SSTs to ingest, none for an empty index. */
-        public List<String> getLocalSstPaths() {
-            return localSstPaths;
+        /** Returns the directory of the RocksDB checkpoint. */
+        public File getLocalDir() {
+            return localDir;
         }
 
         /** Returns the data files the index uses, by their file ids. */
@@ -455,12 +454,10 @@ public interface PositionIndexStore {
             return dataFileNamesById;
         }
 
-        /** Deletes the local SSTs. */
+        /** Deletes the local files. */
         @Override
         public void close() {
-            if (localDir != null) {
-                FileUtils.deleteDirectoryQuietly(localDir);
-            }
+            FileUtils.deleteDirectoryQuietly(localDir);
         }
     }
 }

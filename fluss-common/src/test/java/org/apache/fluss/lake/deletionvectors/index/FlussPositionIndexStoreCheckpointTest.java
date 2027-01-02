@@ -23,14 +23,14 @@ import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
-import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
+import org.apache.fluss.lake.deletionvectors.index.RowPosCheckpointManifest.CheckpointFileEntry;
 import org.apache.fluss.metadata.TableBucket;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -38,7 +38,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -71,87 +70,96 @@ class FlussPositionIndexStoreCheckpointTest {
     @Test
     void testCheckpointRoundTrip() throws Exception {
         TableBucket bucket = new TableBucket(TABLE_ID, 9L, 1);
-        appendEmpty(3);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
+        appendEmpty(2);
 
-        store.writeCheckpoint(
-                registeredDeltas.get(0), bucket, sst, Collections.singletonMap(1L, "a"));
-        // an empty index
-        store.writeCheckpoint(registeredDeltas.get(2), bucket, null, Collections.emptyMap());
+        IndexCheckpoint written =
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), bucket, local("a", "1.sst", "CURRENT"), null);
 
         assertThat(store.getCheckpoint(bucket, registeredDeltas.get(1))).isNull();
         assertThat(store.getCheckpoint(new TableBucket(TABLE_ID, 9L, 0), registeredDeltas.get(0)))
                 .isNull();
 
-        IndexCheckpoint full = store.getCheckpoint(bucket, registeredDeltas.get(0));
-        assertThat(full.getRegisteredDelta()).isEqualTo(registeredDeltas.get(0));
-        assertThat(full.getSnapshotId()).isEqualTo(registeredDeltas.get(0).getSnapshotId());
-        assertThat(full.toString())
+        IndexCheckpoint found = store.getCheckpoint(bucket, registeredDeltas.get(0));
+        assertThat(found.getManifest()).isEqualTo(written.getManifest());
+        assertThat(found.getRegisteredDelta()).isEqualTo(registeredDeltas.get(0));
+        assertThat(found.getSnapshotId()).isEqualTo(registeredDeltas.get(0).getSnapshotId());
+        assertThat(found.toString())
                 .startsWith("checkpoint@" + registeredDeltas.get(0).getSnapshotId() + " (");
-        try (LocalBucketCheckpoint local = store.readCheckpoint(full, dl())) {
-            assertThat(local.getDataFileNamesById()).containsOnly(entry(1L, "a"));
-            assertThat(Files.readAllBytes(Paths.get(local.getLocalSstPaths().get(0))))
-                    .containsExactly(1, 2, 3);
-        }
-        try (LocalBucketCheckpoint empty =
-                store.readCheckpoint(store.getCheckpoint(bucket, registeredDeltas.get(2)), dl())) {
-            assertThat(empty.getLocalSstPaths()).isEmpty();
-            assertThat(empty.getDataFileNamesById()).isEmpty();
-        }
+        assertCheckpoint(bucket, registeredDeltas.get(0), "a", "1.sst", "CURRENT");
+    }
+
+    /** RocksDB never changes an SST, but it does write to its other files. */
+    @Test
+    void testUploadsOnlyNewSsts() throws Exception {
+        appendEmpty(3);
+        IndexCheckpoint first =
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), B0, local("a", "1.sst", "2.sst", "CURRENT"), null);
+        IndexCheckpoint second =
+                store.writeCheckpoint(
+                        registeredDeltas.get(1),
+                        B0,
+                        local("b", "2.sst", "3.sst", "CURRENT"),
+                        first);
+
+        assertThat(list(sharedDir())).hasSize(3);
+        assertThat(remoteName(second, "2.sst")).isEqualTo(remoteName(first, "2.sst"));
+        assertCheckpoint(B0, registeredDeltas.get(0), "a", "1.sst", "2.sst", "CURRENT");
+        assertCheckpoint(B0, registeredDeltas.get(1), "b", "2.sst", "3.sst", "CURRENT");
+
+        // of another RocksDB instance, whose SSTs can have the same names
+        store.writeCheckpoint(registeredDeltas.get(2), B0, local("c", "2.sst"), null);
+        assertThat(list(sharedDir())).hasSize(4);
     }
 
     /** A downloaded checkpoint owns a new directory under the given one, deleted on close. */
     @Test
     void testEachCheckpointDownloadHasADirectoryOfItsOwn() throws Exception {
         appendEmpty(1);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1}).toFile();
-        store.writeCheckpoint(registeredDeltas.get(0), B0, sst, Collections.singletonMap(1L, "a"));
-        IndexCheckpoint checkpoint = store.getCheckpoint(B0, registeredDeltas.get(0));
+        IndexCheckpoint checkpoint =
+                store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
         File localDir = dl();
 
         LocalBucketCheckpoint one = store.readCheckpoint(checkpoint, localDir);
         LocalBucketCheckpoint two = store.readCheckpoint(checkpoint, localDir);
-        Path oneSst = Paths.get(one.getLocalSstPaths().get(0));
-        Path twoSst = Paths.get(two.getLocalSstPaths().get(0));
-        assertThat(oneSst.getParent()).isNotEqualTo(twoSst.getParent());
-        assertThat(oneSst.getParent().getParent()).isEqualTo(localDir.toPath());
-        assertThat(two.getDataFileNamesById()).containsOnly(entry(1L, "a"));
+        assertThat(one.getLocalDir()).isNotEqualTo(two.getLocalDir()).hasParent(localDir);
 
         one.close();
-        assertThat(oneSst.getParent()).doesNotExist();
-        assertThat(twoSst).exists();
+        assertThat(one.getLocalDir()).doesNotExist();
+        assertThat(two.getLocalDir()).isNotEmptyDirectory();
         two.close();
-        assertThat(list(localDir.toPath())).isEmpty();
+        assertThat(localDir).isEmptyDirectory();
     }
 
     @Test
     void testMissingCheckpointDataFailsTheRead() throws Exception {
         appendEmpty(1);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1}).toFile();
-        store.writeCheckpoint(registeredDeltas.get(0), B0, sst, Collections.singletonMap(1L, "a"));
-        IndexCheckpoint checkpoint = store.getCheckpoint(B0, registeredDeltas.get(0));
+        IndexCheckpoint checkpoint =
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), B0, local("a", "1.sst", "2.sst"), null);
         File localDir = dl();
 
-        // an index with an SST is never read as an empty index, and the failed read leaves nothing
-        Files.delete(checkpointSst(B0, registeredDeltas.get(0)));
+        // the failed read leaves nothing
+        Files.delete(sharedDir().resolve(remoteName(checkpoint, "2.sst")));
         assertThatThrownBy(() -> store.readCheckpoint(checkpoint, localDir))
                 .isInstanceOf(FileNotFoundException.class);
-        assertThat(list(localDir.toPath())).isEmpty();
+        assertThat(localDir).isEmptyDirectory();
     }
 
     @Test
-    void testCheckpointSstOfAnotherSizeFailsTheRead() throws Exception {
+    void testCheckpointFileSizeMismatch() throws Exception {
         appendEmpty(1);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2}).toFile();
-        store.writeCheckpoint(registeredDeltas.get(0), B0, sst, Collections.emptyMap());
-        Files.write(checkpointSst(B0, registeredDeltas.get(0)), new byte[] {1});
-        IndexCheckpoint checkpoint = store.getCheckpoint(B0, registeredDeltas.get(0));
+        IndexCheckpoint checkpoint =
+                store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
+        Files.write(sharedDir().resolve(remoteName(checkpoint, "1.sst")), new byte[] {1});
         File localDir = dl();
 
         assertThatThrownBy(() -> store.readCheckpoint(checkpoint, localDir))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("has 1 bytes, but its rowpos-checkpoint.manifest lists 2");
-        assertThat(list(localDir.toPath())).isEmpty();
+                .hasMessageContaining("has 1 bytes, but the rowpos-checkpoint.manifest in ")
+                .hasMessageContaining(" lists 5");
+        assertThat(localDir).isEmptyDirectory();
     }
 
     /**
@@ -161,17 +169,12 @@ class FlussPositionIndexStoreCheckpointTest {
     @Test
     void testSecondWriterOfACheckpointWritesNothing() throws Exception {
         appendEmpty(1);
-        File first = Files.write(tempDir.resolve("first.sst"), new byte[] {1}).toFile();
-        File second = Files.write(tempDir.resolve("second.sst"), new byte[] {2, 2}).toFile();
-        store.writeCheckpoint(
-                registeredDeltas.get(0), B0, first, Collections.singletonMap(1L, "a"));
-        store.writeCheckpoint(
-                registeredDeltas.get(0), B0, second, Collections.singletonMap(2L, "b"));
+        store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
+        assertThat(store.writeCheckpoint(registeredDeltas.get(0), B0, local("b", "2.sst"), null))
+                .isNull();
 
-        assertFirstCheckpoint(registeredDeltas.get(0));
-        assertThat(list(checkpointDir(B0, registeredDeltas.get(0))))
-                .filteredOn(f -> f.toString().endsWith(".sst"))
-                .hasSize(1);
+        assertCheckpoint(B0, registeredDeltas.get(0), "a", "1.sst");
+        assertThat(list(sharedDir())).hasSize(1);
     }
 
     /**
@@ -181,8 +184,8 @@ class FlussPositionIndexStoreCheckpointTest {
     @Test
     void testIncompleteCheckpointIsSkippedAndNeverReplaced() throws Exception {
         appendEmpty(2);
-        store.writeCheckpoint(registeredDeltas.get(0), B0, null, Collections.singletonMap(1L, "a"));
-        store.writeCheckpoint(registeredDeltas.get(1), B0, null, Collections.singletonMap(2L, "b"));
+        store.writeCheckpoint(registeredDeltas.get(0), B0, local("a"), null);
+        store.writeCheckpoint(registeredDeltas.get(1), B0, local("b"), null);
         Path cutShort = manifestPath(B0, registeredDeltas.get(0));
         String text = read(cutShort);
         // truncated inside the record of a data file
@@ -191,69 +194,53 @@ class FlussPositionIndexStoreCheckpointTest {
         Path newer = manifestPath(B0, registeredDeltas.get(1));
         byte[] newerFormat = bytes("{\"version\":2,\"layout\":\"future\"}");
         Files.write(newer, newerFormat);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1}).toFile();
 
-        store.writeCheckpoint(registeredDeltas.get(0), B0, sst, Collections.singletonMap(3L, "c"));
-        store.writeCheckpoint(registeredDeltas.get(1), B0, sst, Collections.singletonMap(3L, "c"));
+        store.writeCheckpoint(registeredDeltas.get(0), B0, local("c", "1.sst"), null);
+        store.writeCheckpoint(registeredDeltas.get(1), B0, local("c", "1.sst"), null);
 
         assertThat(store.getCheckpoint(B0, registeredDeltas.get(0))).isNull();
         assertThat(store.getCheckpoint(B0, registeredDeltas.get(1))).isNull();
         assertThat(Files.readAllBytes(cutShort)).isEqualTo(truncated);
         assertThat(Files.readAllBytes(newer)).isEqualTo(newerFormat);
-        assertThat(list(checkpointDir(B0, registeredDeltas.get(0)))).containsExactly(cutShort);
-        assertThat(list(checkpointDir(B0, registeredDeltas.get(1)))).containsExactly(newer);
+        assertThat(list(sharedDir())).isEmpty();
     }
 
     /**
      * Two writers of a checkpoint both find no manifest, and the first publishes while the second
-     * uploads its SST. The second then leaves the first one's checkpoint whole.
+     * uploads its files. The second then leaves the first one's checkpoint whole.
      */
     @Test
     void testLateWriterOfACheckpointLeavesTheFirstOneWhole() throws Exception {
         useTestFileSystem();
         appendEmpty(1);
-        File firstSst = Files.write(tempDir.resolve("first.sst"), new byte[] {1}).toFile();
-        File lateSst = Files.write(tempDir.resolve("late.sst"), new byte[] {2, 2}).toFile();
-        // the late writer uploads its SST after it found no manifest
+        LocalBucketCheckpoint first = local("a", "1.sst");
+        LocalBucketCheckpoint late = local("b", "2.sst");
+        // the late writer uploads its file after it found no manifest
         TestFileSystem.beforeCreate(
                 path -> {
-                    if (path.getName().endsWith(".sst")) {
-                        TestFileSystem.beforeCreate(null);
-                        store.writeCheckpoint(
-                                registeredDeltas.get(0),
-                                B0,
-                                firstSst,
-                                Collections.singletonMap(1L, "a"));
-                    }
+                    TestFileSystem.beforeCreate(null);
+                    store.writeCheckpoint(registeredDeltas.get(0), B0, first, null);
                 });
         try {
-            store.writeCheckpoint(
-                    registeredDeltas.get(0), B0, lateSst, Collections.singletonMap(2L, "b"));
+            assertThat(store.writeCheckpoint(registeredDeltas.get(0), B0, late, null)).isNull();
         } finally {
             TestFileSystem.beforeCreate(null);
         }
 
-        assertFirstCheckpoint(registeredDeltas.get(0));
+        assertCheckpoint(B0, registeredDeltas.get(0), "a", "1.sst");
     }
 
     /** Writing, finding and reading a checkpoint never lists the store. */
     @Test
     void testWritingFindingAndReadingACheckpointListNothing() throws Exception {
         useTestFileSystem();
-        RegisteredIndexDelta registeredDelta = registeredDeltas.appendEmpty();
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
+        appendEmpty(1);
 
         TestFileSystem.recordWrites(true);
         TestFileSystem.recordLists(true);
         try {
-            store.writeCheckpoint(
-                    registeredDelta, B0, sst, Collections.singletonMap(0L, "a.parquet"));
-            IndexCheckpoint checkpoint = store.getCheckpoint(B0, registeredDelta);
-            try (LocalBucketCheckpoint local = store.readCheckpoint(checkpoint, dl())) {
-                assertThat(local.getDataFileNamesById()).containsOnly(entry(0L, "a.parquet"));
-                assertThat(Files.readAllBytes(Paths.get(local.getLocalSstPaths().get(0))))
-                        .containsExactly(1, 2, 3);
-            }
+            store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
+            assertCheckpoint(B0, registeredDeltas.get(0), "a", "1.sst");
             assertThat(TestFileSystem.getRecordedWrites()).noneMatch(op -> op.startsWith("list "));
         } finally {
             TestFileSystem.recordLists(false);
@@ -261,15 +248,15 @@ class FlussPositionIndexStoreCheckpointTest {
         }
     }
 
+    /** Their SSTs stay if no record retires them, for example after a crash. */
     @Test
     void testDeleteDeltaDeletesItsCheckpoints() throws Exception {
         RegisteredIndexDelta dropped = registeredDeltas.appendEmpty();
         RegisteredIndexDelta kept = registeredDeltas.appendEmpty();
         TableBucket other = new TableBucket(TABLE_ID, 1);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1}).toFile();
-        store.writeCheckpoint(dropped, B0, sst, Collections.emptyMap());
-        store.writeCheckpoint(dropped, other, null, Collections.emptyMap());
-        store.writeCheckpoint(kept, B0, sst, Collections.emptyMap());
+        store.writeCheckpoint(dropped, B0, local("a", "1.sst"), null);
+        store.writeCheckpoint(dropped, other, local("a"), null);
+        store.writeCheckpoint(kept, B0, local("a"), null);
 
         store.deleteDelta(dropped.getManifest());
 
@@ -277,16 +264,164 @@ class FlussPositionIndexStoreCheckpointTest {
         assertThat(store.getCheckpoint(other, dropped)).isNull();
         assertThat(deltaDir(dropped.getManifest())).doesNotExist();
         assertThat(store.getCheckpoint(B0, kept)).isNotNull();
+        assertThat(list(sharedDir())).hasSize(1);
+    }
+
+    /** The next checkpoint retires the SSTs that it doesn't use, {@code retireCheckpoint} all. */
+    @Test
+    void testDeleteDeltaDeletesRetiredSsts() throws Exception {
+        appendEmpty(2);
+        TableBucket partitioned = new TableBucket(TABLE_ID, 7L, 2);
+        IndexCheckpoint first =
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), B0, local("a", "1.sst", "2.sst"), null);
+        IndexCheckpoint second =
+                store.writeCheckpoint(
+                        registeredDeltas.get(1), B0, local("b", "2.sst", "3.sst"), first);
+        store.retireCheckpoint(
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), partitioned, local("c", "1.sst", "2.sst"), null));
+        assertCheckpoint(B0, registeredDeltas.get(0), "a", "1.sst", "2.sst");
+        assertCheckpoint(partitioned, registeredDeltas.get(0), "c", "1.sst", "2.sst");
+
+        store.deleteDelta(registeredDeltas.get(0).getManifest());
+
+        assertThat(list(sharedDir()))
+                .extracting(file -> file.getFileName().toString())
+                .containsExactlyInAnyOrder(
+                        remoteName(second, "2.sst"), remoteName(second, "3.sst"));
+        assertCheckpoint(B0, registeredDeltas.get(1), "b", "2.sst", "3.sst");
+        assertThat(list(root.resolve("rowPos/shared/7/2"))).isEmpty();
+    }
+
+    /** The previous delta can be deleted right after publishing, so the record comes first. */
+    @Test
+    void testRetiresSstsBeforeCheckpointIsPublished() throws Exception {
+        useTestFileSystem();
+        appendEmpty(2);
+        IndexCheckpoint previous =
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), B0, local("a", "1.sst", "2.sst"), null);
+        TestFileSystem.beforeCreate(
+                path -> {
+                    if (path.getName().equals(RowPosCheckpointManifest.FILE_NAME)) {
+                        TestFileSystem.beforeCreate(null);
+                        store.deleteDelta(registeredDeltas.get(0).getManifest());
+                    }
+                });
+        try {
+            store.writeCheckpoint(
+                    registeredDeltas.get(1), B0, local("b", "2.sst", "3.sst"), previous);
+        } finally {
+            TestFileSystem.beforeCreate(null);
+        }
+
+        assertThat(list(sharedDir())).hasSize(2);
+        assertCheckpoint(B0, registeredDeltas.get(1), "b", "2.sst", "3.sst");
+    }
+
+    @Test
+    void testNothingToRetire() throws Exception {
+        appendEmpty(2);
+        IndexCheckpoint first =
+                store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
+        store.writeCheckpoint(registeredDeltas.get(1), B0, local("b", "1.sst", "2.sst"), first);
+        assertThat(retiredDir(registeredDeltas.get(0))).doesNotExist();
+    }
+
+    /** A new leader has stored the checkpoint already, so the old one reuses nothing. */
+    @Test
+    void testRetiresPreviousIfCheckpointExists() throws Exception {
+        appendEmpty(2);
+        IndexCheckpoint previous =
+                store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
+        store.writeCheckpoint(registeredDeltas.get(1), B0, local("b", "1.sst"), null);
+        assertThat(
+                        store.writeCheckpoint(
+                                registeredDeltas.get(1), B0, local("c", "1.sst"), previous))
+                .isNull();
+        store.deleteDelta(registeredDeltas.get(0).getManifest());
+
+        assertThat(list(sharedDir())).hasSize(1);
+        assertCheckpoint(B0, registeredDeltas.get(1), "b", "1.sst");
+    }
+
+    /** The next checkpoint is stored, and the SSTs of the previous one stay. */
+    @Test
+    void testFailedRetirementRecord() throws Exception {
+        useTestFileSystem();
+        appendEmpty(2);
+        IndexCheckpoint first =
+                store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null);
+        TestFileSystem.beforeCreate(
+                path -> {
+                    if (path.getParent().getName().equals("retired")) {
+                        throw new IOException("Injected create failure");
+                    }
+                });
+        try {
+            store.writeCheckpoint(registeredDeltas.get(1), B0, local("b", "2.sst"), first);
+        } finally {
+            TestFileSystem.beforeCreate(null);
+        }
+        store.deleteDelta(registeredDeltas.get(0).getManifest());
+
+        assertThat(list(sharedDir())).hasSize(2);
+        assertCheckpoint(B0, registeredDeltas.get(1), "b", "2.sst");
+    }
+
+    @Test
+    void testDeleteDeltaWithTruncatedRetirementRecord() throws Exception {
+        appendEmpty(1);
+        store.retireCheckpoint(
+                store.writeCheckpoint(registeredDeltas.get(0), B0, local("a", "1.sst"), null));
+        Path record = list(retiredDir(registeredDeltas.get(0))).get(0);
+        String json = read(record);
+        Files.write(record, bytes(json.substring(0, json.length() - 1)));
+
+        store.deleteDelta(registeredDeltas.get(0).getManifest());
+
+        assertThat(list(sharedDir())).hasSize(1);
+        assertThat(deltaDir(registeredDeltas.get(0).getManifest())).doesNotExist();
+    }
+
+    /** The records stay with the remaining SSTs, so the deletion can be repeated. */
+    @Test
+    void testFailedDeleteOfRetiredSsts() throws Exception {
+        useTestFileSystem();
+        appendEmpty(1);
+        String delta = registeredDeltas.get(0).getManifest();
+        store.retireCheckpoint(
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), B0, local("a", "1.sst", "2.sst"), null));
+        TestFileSystem.failNextDeleteUnder(new FsPath(TestFileSystem.SCHEME + "://" + sharedDir()));
+
+        assertThatThrownBy(() -> store.deleteDelta(delta))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Injected delete failure");
+        store.deleteDelta(delta);
+
+        assertThat(list(sharedDir())).isEmpty();
+        assertThat(deltaDir(delta)).doesNotExist();
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"../a.sst", "dir/a.sst", "dir\\a.sst", "file:a.sst", "other.txt"})
-    void testCheckpointRejectsInvalidSstName(String name) throws Exception {
+    @CsvSource({
+        "../a.sst, a",
+        "dir/a.sst, a",
+        "dir\\a.sst, a",
+        "file:a.sst, a",
+        "a.sst, ../a",
+        "a.sst, dir/a"
+    })
+    void testCheckpointRejectsInvalidFileName(String localName, String remoteName)
+            throws Exception {
         RegisteredIndexDelta delta = registeredDeltas.appendEmpty();
         Files.createDirectories(checkpointDir(B0, delta));
         RowPosCheckpointManifest manifest =
                 new RowPosCheckpointManifest(
-                        Collections.singletonList(new SstFileEntry(name, 1)),
+                        Collections.singletonList(
+                                new CheckpointFileEntry(localName, remoteName, 1)),
                         Collections.emptyMap());
         Files.write(manifestPath(B0, delta), manifest.toJsonBytes());
         assertThat(store.getCheckpoint(B0, delta)).isNull();
@@ -295,19 +430,23 @@ class FlussPositionIndexStoreCheckpointTest {
     @Test
     void testCheckpointLayout() throws Exception {
         appendEmpty(1);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
-        store.writeCheckpoint(
-                registeredDeltas.get(0), B0, sst, Collections.singletonMap(1L, "a.parquet"));
+        IndexCheckpoint checkpoint =
+                store.writeCheckpoint(
+                        registeredDeltas.get(0), B0, local("a", "1.sst", "CURRENT"), null);
 
-        Path sstPath = checkpointSst(B0, registeredDeltas.get(0));
-        String sstName = sstPath.getFileName().toString();
-        assertThat(sstName).matches("[0-9a-f]{16}\\.sst");
         assertThat(list(checkpointDir(B0, registeredDeltas.get(0))))
-                .extracting(p -> p.getFileName().toString())
-                .containsExactlyInAnyOrder(sstName, RowPosCheckpointManifest.FILE_NAME);
-        // the checkpoints of a partition's buckets are under the partition
+                .containsExactlyInAnyOrder(
+                        manifestPath(B0, registeredDeltas.get(0)),
+                        checkpointDir(B0, registeredDeltas.get(0))
+                                .resolve(remoteName(checkpoint, "CURRENT")));
+        assertThat(list(sharedDir()))
+                .containsExactly(sharedDir().resolve(remoteName(checkpoint, "1.sst")));
+        store.retireCheckpoint(checkpoint);
+        assertThat(list(retiredDir(registeredDeltas.get(0)))).hasSize(1);
+        // the files of a partition's buckets are under the partition
         TableBucket partitioned = new TableBucket(TABLE_ID, 7L, 2);
-        store.writeCheckpoint(registeredDeltas.get(0), partitioned, null, Collections.emptyMap());
+        store.writeCheckpoint(registeredDeltas.get(0), partitioned, local("a", "1.sst"), null);
+        assertThat(list(root.resolve("rowPos/shared/7/2"))).hasSize(1);
         assertThat(
                         deltaDir(registeredDeltas.get(0).getManifest())
                                 .resolve("checkpoints/7/2")
@@ -323,7 +462,7 @@ class FlussPositionIndexStoreCheckpointTest {
                         new FsPath(Files.createDirectories(tempDir.resolve("other")).toUri()));
         RegisteredIndexDelta foreign = new TestingRegisteredIndexDeltas(other).appendEmpty();
 
-        assertThatThrownBy(() -> store.writeCheckpoint(foreign, B0, null, Collections.emptyMap()))
+        assertThatThrownBy(() -> store.writeCheckpoint(foreign, B0, local("a"), null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("is not a delta manifest of the position index");
         assertThatThrownBy(() -> store.getCheckpoint(B0, foreign))
@@ -348,14 +487,40 @@ class FlussPositionIndexStoreCheckpointTest {
         registeredDeltas = new TestingRegisteredIndexDeltas(store);
     }
 
-    /** Asserts that the bucket's checkpoint is the first writer's: file 1 and a one-byte SST. */
-    private void assertFirstCheckpoint(RegisteredIndexDelta registeredDelta) throws IOException {
-        try (LocalBucketCheckpoint local =
-                store.readCheckpoint(store.getCheckpoint(B0, registeredDelta), dl())) {
-            assertThat(local.getDataFileNamesById()).containsOnly(entry(1L, "a"));
-            assertThat(Files.readAllBytes(Paths.get(local.getLocalSstPaths().get(0))))
-                    .containsExactly(1);
+    /** Returns a local checkpoint with {@code files}, which contain their names. */
+    private LocalBucketCheckpoint local(String dataFile, String... files) throws IOException {
+        File dir = dl();
+        for (String file : files) {
+            Files.write(dir.toPath().resolve(file), bytes(file));
         }
+        return new LocalBucketCheckpoint(dir, Collections.singletonMap(1L, dataFile));
+    }
+
+    /** Asserts that the bucket's checkpoint is the one of {@link #local}. */
+    private void assertCheckpoint(
+            TableBucket bucket, RegisteredIndexDelta delta, String dataFile, String... files)
+            throws IOException {
+        try (LocalBucketCheckpoint local =
+                store.readCheckpoint(store.getCheckpoint(bucket, delta), dl())) {
+            assertThat(local.getDataFileNamesById()).containsOnly(entry(1L, dataFile));
+            assertThat(local.getLocalDir().list()).containsExactlyInAnyOrder(files);
+            for (String file : files) {
+                assertThat(new File(local.getLocalDir(), file)).hasContent(file);
+            }
+        }
+    }
+
+    private static String remoteName(IndexCheckpoint checkpoint, String localName) {
+        return checkpoint.getManifest().getCheckpointFiles().stream()
+                .filter(file -> file.getLocalName().equals(localName))
+                .map(CheckpointFileEntry::getRemoteName)
+                .findFirst()
+                .get();
+    }
+
+    /** Returns the directory of the SSTs of {@link #B0}. */
+    private Path sharedDir() {
+        return root.resolve("rowPos/shared/0");
     }
 
     private Path checkpointDir(TableBucket bucket, RegisteredIndexDelta registeredDelta) {
@@ -366,17 +531,12 @@ class FlussPositionIndexStoreCheckpointTest {
         return dir.resolve(String.valueOf(bucket.getBucket()));
     }
 
-    private Path manifestPath(TableBucket bucket, RegisteredIndexDelta registeredDelta) {
-        return checkpointDir(bucket, registeredDelta).resolve(RowPosCheckpointManifest.FILE_NAME);
+    private Path retiredDir(RegisteredIndexDelta registeredDelta) {
+        return deltaDir(registeredDelta.getManifest()).resolve("retired");
     }
 
-    private Path checkpointSst(TableBucket bucket, RegisteredIndexDelta registeredDelta)
-            throws IOException {
-        Path dir = checkpointDir(bucket, registeredDelta);
-        return list(dir).stream()
-                .filter(p -> p.getFileName().toString().endsWith(".sst"))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no SST in " + dir));
+    private Path manifestPath(TableBucket bucket, RegisteredIndexDelta registeredDelta) {
+        return checkpointDir(bucket, registeredDelta).resolve(RowPosCheckpointManifest.FILE_NAME);
     }
 
     private File dl() throws IOException {

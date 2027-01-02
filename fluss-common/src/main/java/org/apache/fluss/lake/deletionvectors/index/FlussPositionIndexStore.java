@@ -34,7 +34,6 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 
@@ -162,6 +161,8 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     @Override
     public void deleteDelta(String manifest) throws IOException {
         long deltaId = layout.parseAndValidateDeltaId(manifest);
+        // first, as the records are deleted with the delta
+        checkpoints.deleteRetiredSsts(manifest);
         // A reader fails on a delta without its manifest instead of reading part of it.
         deleteOrThrow(layout.deltaManifestPath(deltaId), false);
         deleteOrThrow(layout.deltaDir(deltaId), true);
@@ -181,13 +182,19 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     }
 
     @Override
-    public void writeCheckpoint(
+    @Nullable
+    public IndexCheckpoint writeCheckpoint(
             RegisteredIndexDelta registeredDelta,
             TableBucket bucket,
-            @Nullable File localIndexSst,
-            Map<Long, String> dataFileNamesById)
+            LocalBucketCheckpoint checkpoint,
+            @Nullable IndexCheckpoint previousCheckpoint)
             throws IOException {
-        checkpoints.writeCheckpoint(registeredDelta, bucket, localIndexSst, dataFileNamesById);
+        return checkpoints.writeCheckpoint(registeredDelta, bucket, checkpoint, previousCheckpoint);
+    }
+
+    @Override
+    public void retireCheckpoint(IndexCheckpoint checkpoint) {
+        checkpoints.retireCheckpoint(checkpoint);
     }
 
     /** Creates a local directory for temporary files, under {@code parent} if it is not null. */

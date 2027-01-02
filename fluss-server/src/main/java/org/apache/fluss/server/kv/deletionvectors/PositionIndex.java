@@ -18,18 +18,16 @@
 package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.lake.deletionvectors.FilePos;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
-import org.apache.fluss.server.utils.ResourceGuard;
+import org.apache.fluss.utils.FileUtils;
 
 import io.github.fluss_contrib.rocksdb.Cache;
-import io.github.fluss_contrib.rocksdb.EnvOptions;
+import io.github.fluss_contrib.rocksdb.Checkpoint;
 import io.github.fluss_contrib.rocksdb.IngestExternalFileOptions;
-import io.github.fluss_contrib.rocksdb.Options;
-import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
-import io.github.fluss_contrib.rocksdb.SstFileWriter;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
@@ -40,12 +38,13 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -60,57 +59,88 @@ final class PositionIndex implements Closeable {
 
     private static final int MAX_DELTAS_BETWEEN_CHECKPOINTS = 50;
 
-    private final RocksDBInstance rocksDB;
+    // each RocksDB instance has its own directory in it
+    private final File dir;
+    @Nullable private final Cache blockCache;
+    @Nullable private final WriteBufferManager writeBufferManager;
+
+    private RocksDBInstance rocksDB;
     private final Map<Long, String> dataFileNamesById = new HashMap<>();
-    // a close waits for a running checkpoint
-    private final ResourceGuard guard = new ResourceGuard();
+
+    // The last checkpoint that this RocksDB instance has stored, whose SSTs the next one reuses.
+    // Not set while the next one is written or after it failed, nor for a loaded checkpoint, whose
+    // SSTs belong to another instance.
+    @Nullable private IndexCheckpoint previousCheckpoint;
 
     // of the last checkpoint, 0 if there is none
     private long checkpointBytes;
     private int deltasSinceCheckpoint;
     private long deltaBytesSinceCheckpoint;
 
-    private PositionIndex(RocksDBInstance rocksDB) {
-        this.rocksDB = rocksDB;
+    private PositionIndex(
+            File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
+            throws IOException {
+        this.dir = dir;
+        this.blockCache = blockCache;
+        this.writeBufferManager = writeBufferManager;
+        this.rocksDB = openRocksDB(null);
     }
 
-    /** Opens the index of an empty lake in {@code dir}; see {@link RocksDBInstance#openEmpty}. */
+    /** Opens the index of an empty lake in {@code dir}, whose files it deletes. */
     static PositionIndex open(
             File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
-        return new PositionIndex(RocksDBInstance.openEmpty(dir, blockCache, writeBufferManager));
+        FileUtils.deleteDirectory(dir);
+        return new PositionIndex(dir, blockCache, writeBufferManager);
     }
 
     /**
      * Loads {@code checkpoint}, if there is one, and the deltas after it into this index. It must
-     * be empty, as keys deleted before the checkpoint would stay in it. A failure changes nothing.
+     * be empty, as only a bucket that isn't in the lake can start over. A failure changes nothing.
      */
     void initialize(@Nullable LocalBucketCheckpoint checkpoint, List<LocalBucketDelta> deltas)
             throws IOException {
         checkState(isEmpty(), "A position index with rows can't be initialized.");
-        List<String> checkpointSstPaths =
-                checkpoint == null ? Collections.emptyList() : checkpoint.getLocalSstPaths();
+        // before their files are moved
+        long loadedCheckpointBytes = checkpoint == null ? 0 : sizeOf(checkpoint.getLocalDir());
         List<String> deltaSstPaths = localSstPathsOf(deltas);
-        long loadedCheckpointBytes = sizeOf(checkpointSstPaths);
         long deltaBytes = sizeOf(deltaSstPaths);
-        List<String> localSstPaths = new ArrayList<>(checkpointSstPaths);
-        localSstPaths.addAll(deltaSstPaths);
-        ingestSsts(localSstPaths);
+        RocksDBInstance newRocksDB = openRocksDB(checkpoint);
+        try {
+            ingestSsts(newRocksDB, deltaSstPaths);
+        } catch (Throwable t) {
+            newRocksDB.close();
+            throw t;
+        }
+        rocksDB.close();
+        rocksDB = newRocksDB;
         dataFileNamesById.clear();
         if (checkpoint != null) {
             dataFileNamesById.putAll(checkpoint.getDataFileNamesById());
         }
         updateDataFileNames(deltas);
+        previousCheckpoint = null;
         checkpointBytes = loadedCheckpointBytes;
         deltasSinceCheckpoint = deltas.size();
         deltaBytesSinceCheckpoint = deltaBytes;
+    }
+
+    /** Opens {@code checkpoint}, whose files it moves, or an empty instance if there is none. */
+    private RocksDBInstance openRocksDB(@Nullable LocalBucketCheckpoint checkpoint)
+            throws IOException {
+        File instanceDir = new File(dir, UUID.randomUUID().toString());
+        if (checkpoint == null) {
+            return RocksDBInstance.openEmpty(instanceDir, blockCache, writeBufferManager);
+        }
+        Files.move(checkpoint.getLocalDir().toPath(), instanceDir.toPath());
+        return RocksDBInstance.openCheckpoint(instanceDir, blockCache, writeBufferManager);
     }
 
     /** Ingests {@code deltas} in order. A failure changes nothing. */
     void ingest(List<LocalBucketDelta> deltas) throws IOException {
         List<String> deltaSstPaths = localSstPathsOf(deltas);
         long deltaBytes = sizeOf(deltaSstPaths);
-        ingestSsts(deltaSstPaths);
+        ingestSsts(rocksDB, deltaSstPaths);
         updateDataFileNames(deltas);
         deltasSinceCheckpoint += deltas.size();
         deltaBytesSinceCheckpoint += deltaBytes;
@@ -124,8 +154,9 @@ final class PositionIndex implements Closeable {
         }
     }
 
-    /** Moves the SSTs into the index in one atomic call, in which the later ones win. */
-    private void ingestSsts(List<String> localSstPaths) throws IOException {
+    /** Moves the SSTs into {@code rocksDB} in one atomic call, in which the later ones win. */
+    private static void ingestSsts(RocksDBInstance rocksDB, List<String> localSstPaths)
+            throws IOException {
         if (localSstPaths.isEmpty()) {
             return;
         }
@@ -156,6 +187,12 @@ final class PositionIndex implements Closeable {
         return files.stream().mapToLong(file -> new File(file).length()).sum();
     }
 
+    private static long sizeOf(File dir) throws IOException {
+        return Arrays.stream(FileUtils.listDirectory(dir.toPath()))
+                .mapToLong(file -> file.toFile().length())
+                .sum();
+    }
+
     boolean needsCheckpoint() {
         // Bounds the number of deltas, so that idle buckets don't prevent the coordinator from
         // trimming the index history.
@@ -167,15 +204,33 @@ final class PositionIndex implements Closeable {
         return deltaBytesSinceCheckpoint > 0 && deltaBytesSinceCheckpoint >= checkpointBytes;
     }
 
-    CheckpointWriter newCheckpointWriter() throws IOException {
-        return new CheckpointWriter();
+    @Nullable
+    IndexCheckpoint getAndClearPreviousCheckpoint() {
+        IndexCheckpoint checkpoint = previousCheckpoint;
+        previousCheckpoint = null;
+        return checkpoint;
     }
 
-    /** Counts only the deltas after the checkpoint of {@code writer} from now on. */
-    void completeCheckpoint(CheckpointWriter writer) {
-        checkpointBytes = writer.sstBytes;
-        deltasSinceCheckpoint -= writer.deltas;
-        deltaBytesSinceCheckpoint -= writer.deltaBytes;
+    /** Links the files of the index in {@code checkpointDir}, which must not exist. */
+    PendingCheckpoint createCheckpoint(File checkpointDir) throws IOException {
+        try (Checkpoint checkpoint = Checkpoint.create(rocksDB.db())) {
+            checkpoint.createCheckpoint(checkpointDir.getPath());
+        } catch (RocksDBException e) {
+            throw new IOException("Failed to create a checkpoint of the position index", e);
+        }
+        return new PendingCheckpoint(checkpointDir);
+    }
+
+    /** Counts only the deltas after {@code checkpoint} from now on. */
+    void completeCheckpoint(PendingCheckpoint checkpoint, IndexCheckpoint storedCheckpoint) {
+        if (checkpoint.rocksDB != rocksDB) {
+            // initialized again meanwhile
+            return;
+        }
+        previousCheckpoint = storedCheckpoint;
+        checkpointBytes = checkpoint.bytes;
+        deltasSinceCheckpoint -= checkpoint.deltas;
+        deltaBytesSinceCheckpoint -= checkpoint.deltaBytes;
     }
 
     /**
@@ -209,63 +264,24 @@ final class PositionIndex implements Closeable {
 
     @Override
     public void close() {
-        guard.close();
         rocksDB.close();
     }
 
-    /** Writes the index as it was when this writer was created. */
-    final class CheckpointWriter implements Closeable {
-        private final ResourceGuard.Lease lease;
-        private final ReadOptions readOptions;
-        private final RocksIteratorWrapper iterator;
-        final Map<Long, String> dataFileNamesById;
+    /** A local checkpoint that isn't stored yet. */
+    final class PendingCheckpoint {
+        final LocalBucketCheckpoint localCheckpoint;
+        private final RocksDBInstance rocksDB;
+        private final long bytes;
         private final int deltas;
         private final long deltaBytes;
-        private long sstBytes;
 
-        private CheckpointWriter() throws IOException {
-            // before the native resources, as it fails if the index is closing
-            lease = guard.acquireResource();
-            // must not evict the KV tablet's blocks from the cache they share
-            readOptions = new ReadOptions().setFillCache(false);
-            iterator =
-                    new RocksIteratorWrapper(
-                            rocksDB.db().newIterator(rocksDB.cfHandle(), readOptions));
-            dataFileNamesById = new HashMap<>(PositionIndex.this.dataFileNamesById);
+        private PendingCheckpoint(File checkpointDir) throws IOException {
+            localCheckpoint =
+                    new LocalBucketCheckpoint(checkpointDir, new HashMap<>(dataFileNamesById));
+            rocksDB = PositionIndex.this.rocksDB;
+            bytes = sizeOf(checkpointDir);
             deltas = deltasSinceCheckpoint;
             deltaBytes = deltaBytesSinceCheckpoint;
-        }
-
-        /** Writes the index to an SST in {@code dir}, or returns null if it is empty. */
-        @Nullable
-        File writeSst(File dir) throws IOException {
-            iterator.seekToFirst();
-            if (!iterator.isValid()) {
-                return null;
-            }
-            Files.createDirectories(dir.toPath());
-            File sst = new File(dir, "index.sst");
-            try (EnvOptions envOptions = new EnvOptions();
-                    Options options = new Options();
-                    SstFileWriter writer = new SstFileWriter(envOptions, options)) {
-                writer.open(sst.getPath());
-                for (; iterator.isValid(); iterator.next()) {
-                    checkState(!guard.isClosed(), "The position index is closing.");
-                    writer.put(iterator.key(), iterator.value());
-                }
-                writer.finish();
-            } catch (RocksDBException e) {
-                throw new IOException("Failed to write the index SST " + sst, e);
-            }
-            sstBytes = sst.length();
-            return sst;
-        }
-
-        @Override
-        public void close() {
-            iterator.close();
-            readOptions.close();
-            lease.close();
         }
     }
 }

@@ -51,8 +51,9 @@ import static org.apache.fluss.lake.committer.LakeCommitResult.KEEP_ALL_PREVIOUS
  * from primary keys to data files and row positions.
  *
  * <p>A checkpoint holds one bucket's full index after applying a particular delta. Its manifest
- * lists the index SSTs and maps file IDs to data files. Recovery locates the checkpoint by bucket
- * and delta ID, then replays that bucket's changes from later deltas in registration order.
+ * lists the files of the bucket's RocksDB and maps file IDs to data files. Recovery locates the
+ * checkpoint by bucket and delta ID, then replays that bucket's changes from later deltas in
+ * registration order.
  *
  * <p>The delta manifest path registered in ZooKeeper supplies the same {@code deltaId} used in the
  * checkpoint path. This lets us look up a bucket's checkpoint without listing directories, even if
@@ -83,7 +84,8 @@ import static org.apache.fluss.lake.committer.LakeCommitResult.KEEP_ALL_PREVIOUS
  *
  * <p>The asynchronous check only identifies the first registration to keep. A later registration
  * drops the older entries in the same ZooKeeper write that appends its snapshot. Only after that
- * write succeeds can cleanup delete the unreferenced offsets, checkpoints and deltas.
+ * write succeeds can cleanup delete the unreferenced offsets, checkpoints and deltas. Checkpoints
+ * share SSTs, so it deletes only those that the leaders have recorded as retired.
  */
 final class PositionIndexRetentionManager {
     private static final Logger LOG = LoggerFactory.getLogger(PositionIndexRetentionManager.class);

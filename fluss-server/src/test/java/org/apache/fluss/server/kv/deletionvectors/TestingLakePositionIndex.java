@@ -19,10 +19,12 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
@@ -33,9 +35,15 @@ import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
+import io.github.fluss_contrib.rocksdb.Checkpoint;
+import io.github.fluss_contrib.rocksdb.RocksDBException;
+
+import javax.annotation.Nullable;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -57,7 +65,9 @@ final class TestingLakePositionIndex {
     TestingLakePositionIndex(TableBucket bucket, File dir) {
         this.bucket = bucket;
         this.dir = dir;
-        this.store = new FlussPositionIndexStore(new FsPath(new File(dir, "lake").toURI()), dir);
+        this.store =
+                new FlussPositionIndexStore(
+                        new FsPath(TestFileSystem.SCHEME + "://" + new File(dir, "lake")), dir);
         this.registeredDeltas = new TestingRegisteredIndexDeltas(store);
     }
 
@@ -84,7 +94,7 @@ final class TestingLakePositionIndex {
 
     /**
      * Drops the registered lake snapshots before the latest one with a checkpoint, and deletes
-     * their deltas. Returns how many there were.
+     * their files. Returns how many there were.
      */
     int dropSnapshotsBeforeTheLatestCheckpoint() throws IOException {
         for (int i = registeredSnapshots.size() - 1; i > 0; i--) {
@@ -100,16 +110,39 @@ final class TestingLakePositionIndex {
         return 0;
     }
 
-    /** Writes a checkpoint of the index at the lake snapshot of {@code delta}. */
-    void writeCheckpoint(
-            RegisteredIndexDelta delta, File localIndexSst, Map<Long, String> dataFileNamesById)
+    /** Stores {@code checkpoint} as the one at the lake snapshot of {@code delta}. */
+    @Nullable
+    IndexCheckpoint writeCheckpoint(
+            RegisteredIndexDelta delta,
+            LocalBucketCheckpoint checkpoint,
+            @Nullable IndexCheckpoint previousCheckpoint)
             throws IOException {
-        store.writeCheckpoint(delta, bucket, localIndexSst, dataFileNamesById);
+        return store.writeCheckpoint(delta, bucket, checkpoint, previousCheckpoint);
+    }
+
+    /** Stores a checkpoint without rows, as another leader would. */
+    void writeEmptyCheckpoint(RegisteredIndexDelta delta, Map<Long, String> dataFileNamesById)
+            throws IOException {
+        File tempDir = Files.createTempDirectory(dir.toPath(), "empty").toFile();
+        File checkpointDir = new File(tempDir, "checkpoint");
+        try (RocksDBInstance rocksDB =
+                        RocksDBInstance.openEmpty(new File(tempDir, "db"), null, null);
+                Checkpoint checkpoint = Checkpoint.create(rocksDB.db())) {
+            checkpoint.createCheckpoint(checkpointDir.getPath());
+        } catch (RocksDBException e) {
+            throw new IOException(e);
+        }
+        writeCheckpoint(delta, new LocalBucketCheckpoint(checkpointDir, dataFileNamesById), null);
     }
 
     /** Downloads the checkpoint of the index at the lake snapshot of {@code delta}. */
     LocalBucketCheckpoint readCheckpoint(RegisteredIndexDelta delta) throws IOException {
         return store.readCheckpoint(store.getCheckpoint(bucket, delta), new File(dir, "downloads"));
+    }
+
+    /** Returns the names of the remote SSTs of all checkpoints. */
+    String[] sharedSsts() {
+        return new File(dir, "lake/rowPos/shared/" + bucket.getBucket()).list();
     }
 
     boolean hasCheckpoint(RegisteredIndexDelta delta) throws IOException {

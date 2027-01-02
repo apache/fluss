@@ -23,9 +23,10 @@ import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.server.kv.deletionvectors.PositionIndex.CheckpointWriter;
+import org.apache.fluss.server.kv.deletionvectors.PositionIndex.PendingCheckpoint;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader.LoadedSnapshot;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader.SnapshotMetadata;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
@@ -347,33 +348,52 @@ public final class DeletionVectorManager implements Closeable {
     private void writeCheckpointOfCurrentSnapshot(File tempDir) throws IOException {
         long startTimeMs = System.currentTimeMillis();
         RegisteredIndexDelta checkpointedDelta;
-        CheckpointWriter writer;
+        PendingCheckpoint checkpoint;
+        IndexCheckpoint previousCheckpoint;
         synchronized (this) {
             if (closed) {
                 return;
             }
             checkpointedDelta = currentSnapshot.registeredDelta;
-            writer = positionIndex.newCheckpointWriter();
+            checkpoint = positionIndex.createCheckpoint(tempDir);
+            // Cleared even if this checkpoint fails, as it can still have been stored and use these
+            // SSTs.
+            previousCheckpoint = positionIndex.getAndClearPreviousCheckpoint();
         }
-        File localIndexSst;
-        try {
-            localIndexSst = writer.writeSst(tempDir);
-        } finally {
-            // before the upload, which a close of the bucket must not wait for
-            writer.close();
+        // writes remote files, so without the lock
+        IndexCheckpoint storedCheckpoint =
+                positionIndexLoader
+                        .store()
+                        .writeCheckpoint(
+                                checkpointedDelta,
+                                tableBucket,
+                                checkpoint.localCheckpoint,
+                                previousCheckpoint);
+        if (storedCheckpoint == null) {
+            // It can be incomplete, so the next lake snapshot writes another one.
+            LOG.info(
+                    "There is already a checkpoint of the position index of {} at lake snapshot {}.",
+                    tableBucket,
+                    checkpointedDelta.getSnapshotId());
+            return;
         }
-        positionIndexLoader
-                .store()
-                .writeCheckpoint(
-                        checkpointedDelta, tableBucket, localIndexSst, writer.dataFileNamesById);
         synchronized (this) {
-            positionIndex.completeCheckpoint(writer);
+            if (closed) {
+                // stored too late for close() to retire it
+                scheduler.scheduleRetireCheckpoint(this, storedCheckpoint);
+            } else {
+                positionIndex.completeCheckpoint(checkpoint, storedCheckpoint);
+            }
         }
         LOG.info(
                 "Wrote a checkpoint of the position index of {} at lake snapshot {} in {} ms.",
                 tableBucket,
                 checkpointedDelta.getSnapshotId(),
                 System.currentTimeMillis() - startTimeMs);
+    }
+
+    void retireCheckpoint(IndexCheckpoint checkpoint) {
+        positionIndexLoader.store().retireCheckpoint(checkpoint);
     }
 
     /**
@@ -534,6 +554,11 @@ public final class DeletionVectorManager implements Closeable {
             return;
         }
         closed = true;
+        IndexCheckpoint previousCheckpoint = positionIndex.getAndClearPreviousCheckpoint();
+        if (previousCheckpoint != null) {
+            // no later checkpoint reuses its SSTs
+            scheduler.scheduleRetireCheckpoint(this, previousCheckpoint);
+        }
         IOUtils.closeQuietly(pendingDeletesRebuilder);
         pendingDeletesStore.close();
         positionIndex.close();

@@ -31,6 +31,7 @@ import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.Schema;
@@ -57,11 +58,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -85,6 +88,8 @@ class LakeTableHelperTest {
 
     private static ZooKeeperClient zookeeperClient;
     private static String remoteDataDir;
+
+    @TempDir private File tempDir;
 
     @BeforeAll
     static void beforeAll() {
@@ -651,7 +656,8 @@ class LakeTableHelperTest {
     void testRetentionNeedsCheckpointsOfLivePartitions(
             boolean idleCheckpoint, int expiredPartitions) throws Exception {
         long tableId = 43;
-        TablePath path = TablePath.of("test_db", "retention");
+        TablePath path =
+                TablePath.of("test_db", "retention_" + idleCheckpoint + "_" + expiredPartitions);
         zookeeperClient.registerTable(path, createTableReg(tableId));
         FsPath dir = lakeDir(path, tableId);
         FlussPositionIndexStore store = new FlussPositionIndexStore(dir);
@@ -711,13 +717,13 @@ class LakeTableHelperTest {
 
         // R21 succeeds while the check triggered by R20 is still pending.
         assertThat(history(tableId)).hasSize(21);
-        store.writeCheckpoint(deltas.get(0), a, null, Collections.emptyMap());
-        store.writeCheckpoint(deltas.get(16), a, null, Collections.emptyMap());
+        store.writeCheckpoint(deltas.get(0), a, emptyCheckpoint(), null);
+        store.writeCheckpoint(deltas.get(16), a, emptyCheckpoint(), null);
         if (idleCheckpoint) {
-            store.writeCheckpoint(deltas.get(19), b, null, Collections.emptyMap());
+            store.writeCheckpoint(deltas.get(19), b, emptyCheckpoint(), null);
         }
         if (expiredPartitions > 0) {
-            store.writeCheckpoint(deltas.get(0), b, null, Collections.emptyMap());
+            store.writeCheckpoint(deltas.get(0), b, emptyCheckpoint(), null);
             // The old ID remains in the offsets even when the partition name is reused.
             zookeeperClient.deletePartition(path, "p2");
             zookeeperClient.deletePartitionAssignment(22L);
@@ -776,6 +782,10 @@ class LakeTableHelperTest {
             assertThat(store.getCheckpoint(b, deltas.get(19))).isNotNull();
         }
         assertThat(store.readDeltaManifest(deltas.get(17).getManifest())).isNotNull();
+    }
+
+    private LocalBucketCheckpoint emptyCheckpoint() {
+        return new LocalBucketCheckpoint(tempDir, Collections.emptyMap());
     }
 
     private static List<Long> history(long tableId) throws Exception {

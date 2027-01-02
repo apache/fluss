@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** Downloads what moves a bucket's {@link PositionIndex} to the latest registered lake snapshot. */
 @Internal
@@ -86,15 +87,15 @@ public final class PositionIndexLoader {
         // The history always has the current snapshot of a bucket that is in the lake. The leader
         // of a bucket that isn't can fall behind it, but its index is still empty, so it can
         // start over. PositionIndex#initialize checks this.
-        return loadInitialSnapshot(registeredDeltas, lakeSnapshotEndOffset, localDir);
+        return loadInitialSnapshot(lakeTable, registeredDeltas, lakeSnapshotEndOffset, localDir);
     }
 
-    /**
-     * Loads the latest checkpoint and the deltas after it. Without a checkpoint, the history still
-     * has all deltas of the bucket.
-     */
+    /** Loads the latest checkpoint and the deltas after it, or all deltas if there is none. */
     private LoadedSnapshot loadInitialSnapshot(
-            List<RegisteredIndexDelta> registeredDeltas, long lakeSnapshotEndOffset, File localDir)
+            LakeTable lakeTable,
+            List<RegisteredIndexDelta> registeredDeltas,
+            long lakeSnapshotEndOffset,
+            File localDir)
             throws IOException {
         SnapshotMetadata metadata = new SnapshotMetadata(registeredDeltas);
         for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
@@ -110,12 +111,35 @@ public final class PositionIndexLoader {
                                 localDir));
             }
         }
+        checkNoDeltaDropped(lakeTable, registeredDeltas.get(0));
         return new LoadedSnapshot(
                 metadata,
                 lakeSnapshotEndOffset,
                 true,
                 null,
                 downloadDeltas(registeredDeltas, localDir));
+    }
+
+    /**
+     * Old deltas are only dropped once every bucket in the lake has a checkpoint. So a bucket
+     * without one either came to the lake later, or its checkpoint is lost or in a format this
+     * release cannot read.
+     */
+    private void checkNoDeltaDropped(LakeTable lakeTable, RegisteredIndexDelta oldestDelta)
+            throws IOException {
+        if (oldestDelta.getParentSnapshotId() == EMPTY_LAKE) {
+            return;
+        }
+        long endOffset =
+                lakeTable
+                        .getOrReadTableSnapshot(oldestDelta.getSnapshotId())
+                        .getLogEndOffset(tableBucket)
+                        .orElse(0L);
+        checkState(
+                endOffset == 0,
+                "Bucket %s has no readable checkpoint of its position index, and its older deltas"
+                        + " have been dropped.",
+                tableBucket);
     }
 
     PositionIndexStore store() {
