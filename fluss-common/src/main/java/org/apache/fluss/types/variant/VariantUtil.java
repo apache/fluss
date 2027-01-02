@@ -369,6 +369,13 @@ public final class VariantUtil {
     /**
      * Finds the field ID for a given field name in the metadata dictionary.
      *
+     * <p>A sorted dictionary is searched in the unsigned UTF-8 order required by Parquet Variant
+     * first. If the name is not found, the search is repeated in UTF-16 code-unit order, because
+     * some writers (including Flink 2.3) set the sorted flag on dictionaries ordered that way. The
+     * two orders differ only when names mix characters in U+E000..U+FFFF with supplementary
+     * characters. This only makes Fluss read such bytes; Fluss itself always writes UTF-8 order,
+     * and readers that assume UTF-16 order need separate handling.
+     *
      * @return the field ID, or -1 if not found
      */
     public static int findFieldId(byte[] metadata, String fieldName) {
@@ -377,7 +384,10 @@ public final class VariantUtil {
         byte[] nameBytes = encodeUtf8(fieldName);
 
         if (sorted) {
-            return binarySearchFieldName(metadata, dictSize, nameBytes);
+            int fieldId = binarySearchFieldName(metadata, dictSize, nameBytes);
+            return fieldId >= 0
+                    ? fieldId
+                    : binarySearchFieldNameUtf16(metadata, dictSize, fieldName);
         } else {
             return linearSearchFieldName(metadata, dictSize, nameBytes);
         }
@@ -386,6 +396,10 @@ public final class VariantUtil {
     /**
      * Finds the value offset by binary searching the field names. Dictionary IDs themselves need
      * not be ordered when the metadata dictionary is unsorted.
+     *
+     * <p>Object fields are searched in unsigned UTF-8 name order first, then in UTF-16 code-unit
+     * order for objects written by UTF-16-ordering writers such as Flink 2.3 (see {@link
+     * #findFieldId}).
      *
      * @return the value offset within the value byte array, or -1 if field ID not found
      */
@@ -1040,6 +1054,36 @@ public final class VariantUtil {
             int strLen = strEnd - strStart;
 
             int cmp = compareBytes(metadata, strBytesStart + strStart, strLen, nameBytes);
+            if (cmp < 0) {
+                lo = mid + 1;
+            } else if (cmp > 0) {
+                hi = mid - 1;
+            } else {
+                return mid;
+            }
+        }
+        return -1;
+    }
+
+    /** Binary searches a dictionary ordered by UTF-16 code units, as written by Flink 2.3. */
+    private static int binarySearchFieldNameUtf16(byte[] metadata, int dictSize, String fieldName) {
+        int offsetSize = metadataOffsetSize(metadata);
+        int offsetsStart = 1 + offsetSize;
+        int strBytesStart = metadataStringStart(metadata, dictSize, offsetSize);
+        int lo = 0, hi = dictSize - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int strStart = readUnsignedLE(metadata, offsetsStart + mid * offsetSize, offsetSize);
+            int strEnd =
+                    readUnsignedLE(metadata, offsetsStart + (mid + 1) * offsetSize, offsetSize);
+            checkMetadataStringRange(metadata, strBytesStart, offsetSize, strStart, strEnd);
+            String midName =
+                    new String(
+                            metadata,
+                            strBytesStart + strStart,
+                            strEnd - strStart,
+                            StandardCharsets.UTF_8);
+            int cmp = midName.compareTo(fieldName);
             if (cmp < 0) {
                 lo = mid + 1;
             } else if (cmp > 0) {
