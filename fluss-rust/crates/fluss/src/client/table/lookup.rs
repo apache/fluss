@@ -22,7 +22,7 @@ use crate::client::lookup::LookupClient;
 use crate::client::metadata::Metadata;
 use crate::client::table::kv_value_decoder::KvValueDecoder;
 use crate::client::table::partition_getter::PartitionGetter;
-use crate::error::{Error, Result};
+use crate::error::{Error, FlussError, Result};
 use crate::metadata::{
     PhysicalTablePath, RowType, TableBucket, TableInfo, TableOrPartition, TablePath,
 };
@@ -269,47 +269,40 @@ impl Lookuper {
             None => pk_bytes.clone(),
         };
 
-        let (partition_id, bucket_count) = if let Some(ref partition_getter) = self.partition_getter
-        {
-            let partition_name = partition_getter.get_partition(row)?;
-            let physical_table_path = PhysicalTablePath::of_partitioned(
-                Arc::clone(&self.table_path),
-                Some(partition_name),
-            );
-            let Some(partition_id) = self
-                .metadata
-                .check_and_update_partition_metadata(&physical_table_path)
-                .await?
+        let partition_path = partition_path(&self.table_path, &self.partition_getter, row)?;
+        let mut dropped_partition = None;
+        let result = loop {
+            let Some((partition_id, bucket_count)) = resolve_routing(
+                &self.metadata,
+                &self.table_info,
+                partition_path.as_ref(),
+                dropped_partition,
+            )
+            .await?
             else {
                 return Ok(self.schema_ctx.empty_result());
             };
-            let bucket_count = partition_bucket_count(
-                &self.metadata,
-                &self.table_info,
-                physical_table_path,
-                partition_id,
-            )
-            .await?;
-            (Some(partition_id), bucket_count)
-        } else {
-            // A non-partitioned table never changes `bucket.num`.
-            (None, self.table_info.num_buckets)
+            let bucket_id = self.bucketing_function.bucketing(&bk_bytes, bucket_count)?;
+            let table_id = self.table_info.get_table_id();
+            let table_bucket = TableBucket::new_with_partition(table_id, partition_id, bucket_id);
+
+            // Use the batched lookup client
+            let result = self
+                .lookup_client
+                .lookup(
+                    self.table_path.as_ref().clone(),
+                    table_bucket,
+                    bucket_count,
+                    pk_bytes.clone(),
+                )
+                .await;
+            match result {
+                Err(e) if dropped_partition.is_none() && is_dropped(partition_id, &e) => {
+                    dropped_partition = partition_id;
+                }
+                result => break result?,
+            }
         };
-        let bucket_id = self.bucketing_function.bucketing(&bk_bytes, bucket_count)?;
-
-        let table_id = self.table_info.get_table_id();
-        let table_bucket = TableBucket::new_with_partition(table_id, partition_id, bucket_id);
-
-        // Use the batched lookup client
-        let result = self
-            .lookup_client
-            .lookup(
-                self.table_path.as_ref().clone(),
-                table_bucket,
-                bucket_count,
-                pk_bytes,
-            )
-            .await?;
 
         let rows = match result {
             Some(value_bytes) => vec![value_bytes],
@@ -514,46 +507,39 @@ impl PrefixKeyLookuper {
             None => prefix_bytes.clone(),
         };
 
-        let (partition_id, bucket_count) = if let Some(ref partition_getter) = self.partition_getter
-        {
-            let partition_name = partition_getter.get_partition(row)?;
-            let physical_table_path = PhysicalTablePath::of_partitioned(
-                Arc::clone(&self.table_path),
-                Some(partition_name),
-            );
-            let Some(partition_id) = self
-                .metadata
-                .check_and_update_partition_metadata(&physical_table_path)
-                .await?
+        let partition_path = partition_path(&self.table_path, &self.partition_getter, row)?;
+        let mut dropped_partition = None;
+        let rows = loop {
+            let Some((partition_id, bucket_count)) = resolve_routing(
+                &self.metadata,
+                &self.table_info,
+                partition_path.as_ref(),
+                dropped_partition,
+            )
+            .await?
             else {
                 return Ok(self.schema_ctx.empty_result());
             };
-            let bucket_count = partition_bucket_count(
-                &self.metadata,
-                &self.table_info,
-                physical_table_path,
-                partition_id,
-            )
-            .await?;
-            (Some(partition_id), bucket_count)
-        } else {
-            // A non-partitioned table never changes `bucket.num`.
-            (None, self.table_info.num_buckets)
+            let bucket_id = self.bucketing_function.bucketing(&bk_bytes, bucket_count)?;
+            let table_id = self.table_info.get_table_id();
+            let table_bucket = TableBucket::new_with_partition(table_id, partition_id, bucket_id);
+
+            let result = self
+                .lookup_client
+                .prefix_lookup(
+                    self.table_path.as_ref().clone(),
+                    table_bucket,
+                    bucket_count,
+                    prefix_bytes.clone(),
+                )
+                .await;
+            match result {
+                Err(e) if dropped_partition.is_none() && is_dropped(partition_id, &e) => {
+                    dropped_partition = partition_id;
+                }
+                result => break result?,
+            }
         };
-        let bucket_id = self.bucketing_function.bucketing(&bk_bytes, bucket_count)?;
-
-        let table_id = self.table_info.get_table_id();
-        let table_bucket = TableBucket::new_with_partition(table_id, partition_id, bucket_id);
-
-        let rows = self
-            .lookup_client
-            .prefix_lookup(
-                self.table_path.as_ref().clone(),
-                table_bucket,
-                bucket_count,
-                prefix_bytes,
-            )
-            .await?;
 
         self.schema_ctx.build_result(rows).await
     }
@@ -563,11 +549,77 @@ impl PrefixKeyLookuper {
     }
 }
 
+/// The partition a lookup of `row` goes to; `None` if the table is not partitioned.
+fn partition_path(
+    table_path: &Arc<TablePath>,
+    partition_getter: &Option<PartitionGetter>,
+    row: &dyn InternalRow,
+) -> Result<Option<PhysicalTablePath>> {
+    let Some(partition_getter) = partition_getter else {
+        return Ok(None);
+    };
+    let partition_name = partition_getter.get_partition(row)?;
+    Ok(Some(PhysicalTablePath::of_partitioned(
+        Arc::clone(table_path),
+        Some(partition_name),
+    )))
+}
+
+/// Returns the partition id and the bucket count that route a lookup, or `None` if the partition
+/// does not exist. The cache keeps the id of a dropped partition until a lookup fails with it;
+/// passed as `dropped_partition`, it is replaced by the one of the partition recreated since.
+async fn resolve_routing(
+    metadata: &Metadata,
+    table_info: &TableInfo,
+    partition_path: Option<&PhysicalTablePath>,
+    dropped_partition: Option<PartitionId>,
+) -> Result<Option<(Option<PartitionId>, i32)>> {
+    let Some(partition_path) = partition_path else {
+        // A non-partitioned table never changes `bucket.num`.
+        return Ok(Some((None, table_info.num_buckets)));
+    };
+    let partition_id = match dropped_partition {
+        None => {
+            metadata
+                .check_and_update_partition_metadata(partition_path)
+                .await?
+        }
+        Some(dropped_id) => {
+            metadata
+                .replace_dropped_partition(partition_path, dropped_id)
+                .await?
+        }
+    };
+    let Some(partition_id) = partition_id else {
+        // The path now names another table, so the missing partition says nothing about this one.
+        // An older cached id may come from a stale metadata response.
+        if let Some(table_id) = metadata
+            .get_cluster()
+            .get_table_id(&table_info.table_path)
+            .filter(|table_id| *table_id > table_info.table_id)
+        {
+            return Err(Error::table_not_exist(format!(
+                "Table {} with id {} no longer exists; its current id is {table_id}",
+                table_info.table_path, table_info.table_id
+            )));
+        }
+        return Ok(None);
+    };
+    let bucket_count =
+        partition_bucket_count(metadata, table_info, partition_path, partition_id).await?;
+    Ok(Some((Some(partition_id), bucket_count)))
+}
+
+/// Whether `error`, returned by a lookup to `partition_id`, says that the partition was dropped.
+fn is_dropped(partition_id: Option<PartitionId>, error: &Error) -> bool {
+    partition_id.is_some() && error.api_error() == Some(FlussError::PartitionNotExists)
+}
+
 /// Refreshes the partition's metadata when its bucket count is not cached.
 async fn partition_bucket_count(
     metadata: &Metadata,
     table_info: &TableInfo,
-    physical_table_path: PhysicalTablePath,
+    physical_table_path: &PhysicalTablePath,
     partition_id: PartitionId,
 ) -> Result<i32> {
     if let Some(count) = metadata
@@ -577,7 +629,7 @@ async fn partition_bucket_count(
         return Ok(count);
     }
     metadata
-        .update_physical_table_metadata(&[Arc::new(physical_table_path)])
+        .update_physical_table_metadata(&[Arc::new(physical_table_path.clone())])
         .await?;
     let cluster = metadata.get_cluster();
     let current = cluster

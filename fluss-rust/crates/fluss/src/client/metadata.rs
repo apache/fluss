@@ -610,15 +610,57 @@ impl Metadata {
         if let Some(id) = self.get_cluster().get_partition_id(physical_table_path) {
             return Ok(Some(id));
         }
-        let path = Arc::new(physical_table_path.clone());
-        match self.update_physical_table_metadata(&[path]).await {
-            Ok(()) => {}
-            Err(e) if matches!(e.api_error(), Some(FlussError::PartitionNotExists)) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
+        self.refresh_partition_id(physical_table_path).await
+    }
+
+    /// Resolves `partition_path` again after the server answered that `dropped_id`, which the cache
+    /// had for it, no longer exists. Returns the id of the partition recreated under the path, or
+    /// `None` if there is none.
+    pub(crate) async fn replace_dropped_partition(
+        &self,
+        partition_path: &PhysicalTablePath,
+        dropped_id: PartitionId,
+    ) -> Result<Option<PartitionId>> {
+        // Another lookup may already have found the new partition.
+        let cached_id = self.get_cluster().get_partition_id(partition_path);
+        if cached_id.is_some_and(|id| id != dropped_id) {
+            return Ok(cached_id);
         }
-        Ok(self.get_cluster().get_partition_id(physical_table_path))
+        // The table goes first, in a request of its own, as a missing partition fails a request as
+        // a whole. This finds a table recreated under the same path, whose partitions the metadata
+        // can't place otherwise.
+        self.update_table_metadata(partition_path.get_table_path())
+            .await?;
+        let partition_id = self.refresh_partition_id(partition_path).await?;
+        if partition_id.is_none() {
+            self.invalidate(|cluster| {
+                (cluster.get_partition_id(partition_path) == Some(dropped_id))
+                    .then(|| cluster.evict_partition(partition_path))
+            });
+        }
+        Ok(partition_id)
+    }
+
+    async fn refresh_partition_id(
+        &self,
+        partition_path: &PhysicalTablePath,
+    ) -> Result<Option<PartitionId>> {
+        match self
+            .update_physical_table_metadata(&[Arc::new(partition_path.clone())])
+            .await
+        {
+            Err(e) if e.api_error() == Some(FlussError::PartitionNotExists) => return Ok(None),
+            result => result?,
+        }
+        // The server reports a missing partition as an error. It omits one the client may not
+        // describe, and a refresh through the bootstrap servers only discovers servers.
+        self.get_cluster()
+            .get_partition_id(partition_path)
+            .map(Some)
+            .ok_or_else(|| Error::UnexpectedError {
+                message: format!("The refreshed metadata does not list partition {partition_path}"),
+                source: None,
+            })
     }
 
     pub(crate) async fn get_connection(

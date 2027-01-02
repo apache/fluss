@@ -132,6 +132,27 @@ impl Cluster {
         )
     }
 
+    /// Returns a copy without `partition_path`'s id, bucket count and bucket locations. Used once
+    /// the partition is known to be dropped.
+    pub fn evict_partition(&self, partition_path: &PhysicalTablePath) -> Self {
+        let mut partitions_id_by_path = self.partitions_id_by_path.clone();
+        let mut bucket_count_by_table_or_partition =
+            self.bucket_count_by_table_or_partition.clone();
+        if let Some(partition_id) = partitions_id_by_path.remove(partition_path) {
+            bucket_count_by_table_or_partition.remove(&TableOrPartition::Partition(partition_id));
+        }
+
+        Cluster::new(
+            self.coordinator_server.clone(),
+            self.alive_tablet_servers_by_id.clone(),
+            self.filter_bucket_locations_by_physical_path(&HashSet::from([partition_path.clone()])),
+            self.table_id_by_path.clone(),
+            self.table_info_by_path.clone(),
+            partitions_id_by_path,
+            bucket_count_by_table_or_partition,
+        )
+    }
+
     /// Returns a copy that has no leader for those of `table_buckets` that `server_id` leads, or
     /// `None` if it leads none of them, e.g. because another failed lookup already dropped them.
     /// The buckets stay listed for their table or partition, like other buckets without a leader.
@@ -890,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn test_evict_table_removes_all_table_state() {
+    fn test_evict_removes_all_state_of_a_table_or_partition() {
         let table_path_a = Arc::new(TablePath::new("db", "table_a"));
         let table_path_b = Arc::new(TablePath::new("db", "table_b"));
         let partition_a = Arc::new(PhysicalTablePath::of_partitioned(
@@ -938,6 +959,16 @@ mod tests {
                 (TableOrPartition::Table(2), 1),
             ]),
         );
+
+        let without_partition = cluster.evict_partition(partition_a.as_ref());
+        assert_eq!(without_partition.get_partition_id(&partition_a), None);
+        assert_eq!(
+            without_partition.bucket_count(TableOrPartition::Partition(10)),
+            None
+        );
+        assert!(without_partition.leader_for(&bucket_a).is_none());
+        assert_eq!(without_partition.get_table_id(&table_path_a), Some(1));
+        assert!(without_partition.leader_for(&bucket_b).is_some());
 
         let updated_cluster = cluster.evict_table(table_path_a.as_ref());
 

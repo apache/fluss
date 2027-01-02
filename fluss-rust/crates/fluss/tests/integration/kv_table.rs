@@ -27,7 +27,9 @@ mod kv_table_test {
     use fluss::client::{FlussConnection, TableUpsert, UpsertWriter};
     use fluss::config::Config;
     use fluss::error::FlussError;
-    use fluss::metadata::{DataField, DataTypes, Schema, TableDescriptor, TablePath};
+    use fluss::metadata::{
+        DataField, DataTypes, PartitionSpec, PhysicalTablePath, Schema, TableDescriptor, TablePath,
+    };
     use fluss::row::binary_array::FlussArrayWriter;
     use fluss::row::binary_map::FlussMapWriter;
     use fluss::row::{
@@ -35,6 +37,8 @@ mod kv_table_test {
         TimestampLtz, TimestampNtz,
     };
     use futures::stream::{FuturesUnordered, StreamExt};
+    use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn make_key(id: i32) -> GenericRow<'static> {
@@ -199,6 +203,136 @@ mod kv_table_test {
     #[tokio::test]
     async fn lookup_after_table_recreated() {
         assert_lookup_fails_after_drop("test_lookup_after_table_recreated", true).await;
+    }
+
+    /// A dropped partition must read as empty, and a recreated one be found, by lookupers that
+    /// cached the id of the dropped one.
+    #[tokio::test]
+    async fn lookup_after_partition_recreated() {
+        let cluster = get_shared_cluster();
+        let admin_connection = cluster.get_fluss_connection().await;
+        let admin = admin_connection.get_admin().unwrap();
+        let table_path = TablePath::new("fluss", "test_lookup_after_partition_recreated");
+        let table_descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("region", DataTypes::string())
+                    .column("id", DataTypes::int())
+                    .column("seq", DataTypes::int())
+                    .primary_key(vec!["region", "id", "seq"])
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            )
+            .partitioned_by(vec!["region"])
+            .distributed_by(Some(3), vec!["id".to_string()])
+            .build()
+            .unwrap();
+        create_table(&admin, &table_path, &table_descriptor).await;
+
+        let key = |fields: usize, seq: i32| {
+            let mut row = GenericRow::new(fields);
+            row.set_field(0, "US");
+            row.set_field(1, 1);
+            if fields == 3 {
+                row.set_field(2, seq);
+            }
+            row
+        };
+        // Each partition holds a row of its own, `seq`, that tells it from the ones before.
+        let create_partition_with = async |seq: i32| {
+            create_partitions(&admin, &table_path, "region", &["US"]).await;
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    // The tablet servers learn about a dropped partition asynchronously, so the
+                    // write may still go to it. A new connection each time asks them again.
+                    let connection = cluster.get_fluss_connection().await;
+                    let table = connection.get_table(&table_path).await.unwrap();
+                    let writer = table.new_upsert().unwrap().create_writer().unwrap();
+                    let written = writer.upsert(&key(3, seq)).unwrap().await.is_ok();
+                    let connection = cluster.get_fluss_connection().await;
+                    let table = connection.get_table(&table_path).await.unwrap();
+                    let partitions = admin.list_partition_infos(&table_path).await.unwrap();
+                    let lookuper = table.new_lookup().unwrap().create_lookuper().unwrap();
+                    let found = lookuper.lookup(&key(3, seq)).await;
+                    let path = PhysicalTablePath::of_partitioned(
+                        Arc::new(table_path.clone()),
+                        Some("US".to_string()),
+                    );
+                    let resolved = connection
+                        .get_metadata()
+                        .get_cluster()
+                        .get_partition_id(&path);
+                    if written
+                        && resolved == Some(partitions[0].get_partition_id())
+                        && found.is_ok_and(|found| found.get_single_row().unwrap().is_some())
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("row {seq} should reach the new partition"));
+        };
+        create_partition_with(1).await;
+
+        // A connection each, so that one lookup doesn't refresh the partition for the other.
+        let primary_connection = cluster.get_fluss_connection().await;
+        let table = primary_connection.get_table(&table_path).await.unwrap();
+        let primary = table.new_lookup().unwrap().create_lookuper().unwrap();
+        let prefix_connection = cluster.get_fluss_connection().await;
+        let table = prefix_connection.get_table(&table_path).await.unwrap();
+        let prefix = table
+            .new_lookup()
+            .unwrap()
+            .lookup_by(vec!["region".to_string(), "id".to_string()])
+            .create_lookuper()
+            .unwrap();
+        // Waits until the lookups of row `seq` and of all rows find `expected`.
+        let wait_for_rows = async |seq: i32, expected: &[i32]| {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let (primary_key, prefix_key) = (key(3, seq), key(2, seq));
+                    let (by_key, by_prefix) =
+                        tokio::join!(primary.lookup(&primary_key), prefix.lookup(&prefix_key));
+                    // The tablet servers learn about a dropped partition asynchronously.
+                    if [by_key, by_prefix].iter().all(|result| {
+                        result.as_ref().is_ok_and(|result| {
+                            let rows = result.get_rows().unwrap();
+                            let found: Vec<_> =
+                                rows.iter().map(|row| row.get_int(2).unwrap()).collect();
+                            found == expected
+                        })
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("lookups of {seq} should find {expected:?}"));
+        };
+        let spec = PartitionSpec::new(HashMap::from([("region", "US")]));
+        wait_for_rows(1, &[1]).await;
+
+        // Recreated before any lookup notices the drop.
+        admin
+            .drop_partition(&table_path, &spec, false)
+            .await
+            .unwrap();
+        create_partition_with(2).await;
+        wait_for_rows(2, &[2]).await;
+
+        admin
+            .drop_partition(&table_path, &spec, false)
+            .await
+            .unwrap();
+        wait_for_rows(2, &[]).await;
+        create_partition_with(3).await;
+        wait_for_rows(3, &[3]).await;
+
+        admin.drop_table(&table_path, false).await.unwrap();
     }
 
     async fn assert_lookup_fails_after_drop(table_name: &str, recreate: bool) {
