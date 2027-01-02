@@ -1033,7 +1033,8 @@ impl RemoteLogDownloader {
             local_file.write_all(&chunk).await?;
         }
 
-        local_file.sync_all().await?;
+        // The file is temporary, so it doesn't have to reach the disk.
+        local_file.flush().await?;
         Ok(())
     }
 }

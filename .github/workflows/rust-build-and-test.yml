@@ -107,8 +107,8 @@ jobs:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      - name: Check default features on the declared MSRV
-        run: cargo +1.95.0 check -p fluss-lake -p fluss-datafusion --locked --all-targets
+      - name: Check without optional features on the declared MSRV
+        run: cargo +1.95.0 check -p fluss-lake -p fluss-datafusion --no-default-features --locked --all-targets
 
       # Compile integration targets without starting Docker or Java services.
       - name: Check all features on the declared MSRV

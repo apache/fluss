@@ -16,17 +16,33 @@
 
 //! Fluss databases and tables as DataFusion schemas and tables.
 
+use crate::boundary::ShareReadBoundary;
 use crate::{FlussTableProvider, external};
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::error::Result;
 use datafusion::logical_expr::TableType;
+use datafusion::prelude::SessionContext;
 use fluss::client::FlussConnection;
 use fluss::error::FlussError;
 use fluss::metadata::TablePath;
 use futures::{StreamExt, TryStreamExt};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, RwLock};
+
+/// `orders$lake` is the part of the table `orders` that is already in the lake.
+const LAKE_SUFFIX: &str = "$lake";
+
+/// Can hold credentials, so `Debug` prints only the names.
+#[derive(Clone, Default)]
+struct LakeProperties(HashMap<String, String>);
+
+impl Debug for LakeProperties {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
 
 /// A Fluss cluster as a DataFusion catalog.
 ///
@@ -38,13 +54,41 @@ pub struct FlussCatalogProvider {
     connection: Arc<FlussConnection>,
     /// Table names by database.
     names: RwLock<BTreeMap<String, Vec<String>>>,
+    lake_properties: LakeProperties,
 }
 
 impl FlussCatalogProvider {
     /// Creates the catalog and lists its databases and tables.
     pub async fn try_new(connection: Arc<FlussConnection>) -> Result<Self> {
         let names = RwLock::new(list_names(&connection).await?);
-        Ok(Self { connection, names })
+        Ok(Self {
+            connection,
+            names,
+            lake_properties: LakeProperties::default(),
+        })
+    }
+
+    /// Sets properties for reading lake files, such as storage credentials.
+    ///
+    /// They override the properties of the tables and have the same names, for example
+    /// `table.datalake.paimon.s3.access-key`.
+    pub fn with_lake_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.lake_properties = LakeProperties(properties);
+        self
+    }
+
+    /// Adds the catalog to the session as `name`.
+    ///
+    /// Use this instead of [`SessionContext::register_catalog`]: it also lets a query that uses a
+    /// table more than once read the same rows each time.
+    pub fn register(self: Arc<Self>, ctx: &SessionContext, name: &str) {
+        ctx.register_catalog(name, self);
+        let state = ctx.state();
+        let mut rules = state.optimizers().iter();
+        if !rules.any(|rule| rule.name() == ShareReadBoundary::NAME) {
+            ctx.add_analyzer_rule(Arc::new(ShareReadBoundary));
+            ctx.add_optimizer_rule(Arc::new(ShareReadBoundary));
+        }
     }
 
     /// Lists the databases and tables again.
@@ -67,6 +111,7 @@ impl CatalogProvider for FlussCatalogProvider {
             connection: self.connection.clone(),
             database: name.to_string(),
             tables: tables.unwrap_or_default(),
+            lake_properties: self.lake_properties.clone(),
         }))
     }
 }
@@ -95,6 +140,7 @@ pub struct FlussSchemaProvider {
     database: String,
     /// Listed table names, see [`FlussCatalogProvider`].
     tables: Vec<String>,
+    lake_properties: LakeProperties,
 }
 
 #[async_trait]
@@ -105,6 +151,11 @@ impl SchemaProvider for FlussSchemaProvider {
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         let admin = self.connection.get_admin().map_err(external)?;
+        // Fluss doesn't allow `$` in table names.
+        let (name, lake_only) = match name.strip_suffix(LAKE_SUFFIX) {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
         let table_path = TablePath::new(self.database.as_str(), name);
         let table_info = match admin.get_table_info(&table_path).await {
             Ok(table_info) => table_info,
@@ -118,7 +169,9 @@ impl SchemaProvider for FlussSchemaProvider {
             }
             Err(error) => return Err(external(error)),
         };
-        let table = FlussTableProvider::try_new(self.connection.clone(), table_info)?;
+        let table = FlussTableProvider::try_new(self.connection.clone(), table_info)?
+            .with_lake_properties(self.lake_properties.0.clone())
+            .with_lake_only(lake_only);
         Ok(Some(Arc::new(table)))
     }
 
@@ -129,5 +182,17 @@ impl SchemaProvider for FlussSchemaProvider {
 
     fn table_exist(&self, name: &str) -> bool {
         self.tables.iter().any(|table| table == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lake_property_values_are_not_printed() {
+        let properties = HashMap::from([("secret-key".to_string(), "hidden".to_string())]);
+        let printed = format!("{:?}", LakeProperties(properties));
+        assert_eq!(printed, r#"{"secret-key"}"#);
     }
 }

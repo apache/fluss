@@ -70,6 +70,18 @@ pub struct KvSnapshotReaderOptions {
     pub lease_mode: KvSnapshotLeaseMode,
 }
 
+/// Call after looking up a schema: that goes by table path, so a replacement table can answer.
+async fn reject_replaced_table(admin: &FlussAdmin, table_info: &TableInfo) -> Result<()> {
+    // `get_table_info` also refreshes the routing of all buckets.
+    let live = admin.fetch_table_info(&table_info.table_path).await?;
+    if live.table_id != table_info.table_id {
+        return Err(snapshot_error(
+            "Table was replaced while resolving snapshot schemas",
+        ));
+    }
+    Ok(())
+}
+
 fn snapshot_error(message: impl Into<String>) -> Error {
     Error::UnexpectedError {
         message: message.into(),
@@ -257,6 +269,10 @@ impl FlussTable<'_> {
                 let lease = owned.as_ref().or_else(|| planned.as_ref().map(|p| &p.lease));
                 let result = async {
                     let target_schema = schema_getter.get_schema(i32::from(target_id)).await?;
+                    // The schema that came with the table isn't looked up.
+                    if i32::from(target_id) != table_info.get_schema_id() {
+                        reject_replaced_table(&admin, &table_info).await?;
+                    }
                     if let Some(fields) = &options.projected_fields {
                         for &index in fields {
                             if index >= target_schema.row_type().fields().len() {
@@ -316,13 +332,6 @@ impl FlussTable<'_> {
                             .map_err(|e| {
                                 snapshot_error(format!("Snapshot open task failed: {e}"))
                             })??;
-                    if admin.get_table_info(&table_info.table_path).await?.table_id
-                        != bucket.table_id()
-                    {
-                        return Err(snapshot_error(
-                            "Table was replaced while resolving snapshot schemas",
-                        ));
-                    }
                     if let Some(lease) = lease {
                         lease.check()?;
                     }
@@ -497,19 +506,9 @@ impl ReadState {
 
     async fn resolve_decoder(&self, id: i16) -> Result<()> {
         self.decoder.ensure_decoder(&self.schema_getter, id).await?;
-        // Schema lookup is by table path. Reject a replacement table's schema before decoding;
-        // the failed read closes the reader, so its cached decoder is never used.
-        if id != self.target_schema_id
-            && self
-                .admin
-                .get_table_info(&self.table_info.table_path)
-                .await?
-                .table_id
-                != self.table_info.table_id
-        {
-            return Err(snapshot_error(
-                "Table was replaced while resolving snapshot schemas",
-            ));
+        // The failed read closes the reader, so a wrong cached decoder is never used.
+        if id != self.target_schema_id {
+            reject_replaced_table(&self.admin, &self.table_info).await?;
         }
         Ok(())
     }

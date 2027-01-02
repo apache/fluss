@@ -84,45 +84,7 @@ impl FlussLakeStreamReader {
         if let Some(budget) = &self.memory_budget {
             reader = reader.with_memory_budget(budget.clone());
         }
-        #[cfg(feature = "kv-snapshot")]
-        {
-            use fluss::metadata::{KvSnapshotLeaseForBucket, KvSnapshotLeaseForTable};
-            let buckets: Vec<_> = snapshots.collect();
-            if !buckets.is_empty() {
-                let entries = buckets
-                    .iter()
-                    .map(|(b, id)| KvSnapshotLeaseForBucket {
-                        partition_id: b.partition_id(),
-                        bucket_id: b.bucket_id(),
-                        snapshot_id: *id,
-                    })
-                    .collect();
-                let admin = self
-                    .scan
-                    .connection()
-                    .get_admin()
-                    .map_err(|e| execution_client_error("open bootstrap lease admin", e))?;
-                let guard = Arc::new(
-                    fluss::client::KvSnapshotReadLease::acquire(
-                        admin,
-                        KvSnapshotLeaseForTable {
-                            table_id: buckets[0].0.table_id(),
-                            bucket_snapshots: entries,
-                        },
-                    )
-                    .await
-                    .map_err(|e| execution_client_error("protect queued KV snapshots", e))?,
-                );
-                reader
-                    .resources
-                    .queued_kv
-                    .lock()
-                    .unwrap()
-                    .extend(buckets.into_iter().map(|(b, _)| (b, guard.clone())));
-            }
-        }
-        #[cfg(not(feature = "kv-snapshot"))]
-        let _ = snapshots;
+        reader.lease(snapshots).await?;
         Ok(reader)
     }
 }

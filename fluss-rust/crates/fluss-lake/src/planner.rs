@@ -370,11 +370,14 @@ fn plan_bucket_splits(
     if lake_bucket.splits.is_empty() && !include_log_tail && !kv_snapshot {
         return Ok(Vec::new());
     }
+    // Preserve live partition identity, but never attach its tail to a lake task.
+    let mut lake_range = bucket_range.clone();
+    lake_range.stop_offset = lake_range.start_offset;
     if !primary_key_indexes.is_empty() {
         let statistics = split_statistics(bucket_range, include_log_tail, &lake_bucket);
         return Ok(vec![create_logical_split(
             table_info,
-            bucket_range,
+            if lake_only { &lake_range } else { bucket_range },
             snapshot_id,
             lake_bucket.splits,
             primary_key_indexes.to_vec(),
@@ -383,9 +386,6 @@ fn plan_bucket_splits(
     }
 
     let mut splits = Vec::with_capacity(lake_bucket.splits.len() + usize::from(include_log_tail));
-    // Preserve live partition identity, but never attach its tail to a lake task.
-    let mut lake_range = bucket_range.clone();
-    lake_range.stop_offset = lake_range.start_offset;
     for (index, task) in lake_bucket.splits.into_iter().enumerate() {
         splits.push(append_lake_split(
             table_info,
@@ -1008,7 +1008,7 @@ mod tests {
             assert!(splits[0].is_primary_key());
             assert_eq!(descriptor.lake_splits().len(), 2);
             assert_eq!(descriptor.start_offset(), 6);
-            assert_eq!(descriptor.stop_offset(), 10);
+            assert_eq!(descriptor.stop_offset(), if lake_only { 6 } else { 10 });
             assert_eq!(
                 splits[0].estimated_rows(),
                 Some(if lake_only { 6 } else { 10 })

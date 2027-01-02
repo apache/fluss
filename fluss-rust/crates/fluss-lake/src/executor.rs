@@ -25,6 +25,8 @@ use crate::{
 };
 use arrow::compute::filter_record_batch;
 use arrow::record_batch::RecordBatch;
+#[cfg(feature = "kv-snapshot")]
+use fluss::client::KvSnapshotReadLease;
 use fluss::client::{BoundedLogReadRange, DeduplicateCurrentView, FlussTable, ReadMemoryBudget};
 use fluss::error::Error as ClientError;
 use fluss::metadata::{RowType, TableInfo};
@@ -39,16 +41,25 @@ const DEFAULT_PK_BATCH_ROWS: usize = 4096;
 /// Resources shared only by tasks in one read attempt.
 #[derive(Default)]
 pub(crate) struct ReadResources {
-    metadata: OnceCell<TableInfo>,
-    binding: std::sync::OnceLock<(fluss::TableId, i32, Arc<BoundScan>)>,
-    lake_source: OnceCell<Arc<dyn crate::LakeSource>>,
+    metadata: Arc<OnceCell<TableInfo>>,
+    binding: Arc<std::sync::OnceLock<(fluss::TableId, i32, Arc<BoundScan>)>>,
+    lake_source: Arc<OnceCell<Arc<dyn crate::LakeSource>>>,
     #[cfg(feature = "kv-snapshot")]
     pub(crate) queued_kv: std::sync::Mutex<
-        std::collections::HashMap<
-            fluss::metadata::TableBucket,
-            Arc<fluss::client::KvSnapshotReadLease>,
-        >,
+        std::collections::HashMap<fluss::metadata::TableBucket, Arc<KvSnapshotReadLease>>,
     >,
+}
+
+impl ReadResources {
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            metadata: self.metadata.clone(),
+            binding: self.binding.clone(),
+            lake_source: self.lake_source.clone(),
+            #[cfg(feature = "kv-snapshot")]
+            queued_kv: self.queued_kv.lock().unwrap().clone().into(),
+        }
+    }
 }
 
 /// Executes a frozen task using the reader's immutable scan configuration.
@@ -66,9 +77,7 @@ pub(crate) fn execute_split(
     let descriptor = split.descriptor();
     #[cfg(not(feature = "kv-snapshot"))]
     if descriptor.kv_snapshot_id().is_some() {
-        return Err(FlussLakeError::PlanningFailed(
-            "KV snapshot baseline execution requires the fluss-lake kv-snapshot feature".into(),
-        ));
+        return Err(kv_snapshot_feature_missing());
     }
     if scan.lake_only()
         && (descriptor.start_offset() != descriptor.stop_offset()
@@ -97,13 +106,30 @@ pub(crate) fn execute_split(
     if split.is_empty() {
         return Ok(Box::pin(futures::stream::empty()));
     }
+    // Moves to the stream, so a read that ends early releases its snapshots even if the reader
+    // is kept.
+    #[cfg(feature = "kv-snapshot")]
+    let lease = resources
+        .queued_kv
+        .lock()
+        .unwrap()
+        .remove(descriptor.table_bucket());
     Ok(lazy_stream(open_logical_stream(
         split.clone(),
         bound,
         scan.clone(),
         resources,
         memory_budget,
+        #[cfg(feature = "kv-snapshot")]
+        lease,
     )))
+}
+
+#[cfg(not(feature = "kv-snapshot"))]
+pub(crate) fn kv_snapshot_feature_missing() -> FlussLakeError {
+    FlussLakeError::PlanningFailed(
+        "KV snapshot baseline execution requires the fluss-lake kv-snapshot feature".into(),
+    )
 }
 
 async fn open_logical_stream(
@@ -112,6 +138,7 @@ async fn open_logical_stream(
     scan: Arc<FlussLakeScan>,
     resources: Arc<ReadResources>,
     memory_budget: Option<Arc<dyn ReadMemoryBudget>>,
+    #[cfg(feature = "kv-snapshot")] lease: Option<Arc<KvSnapshotReadLease>>,
 ) -> Result<RecordBatchStream> {
     // Share the live identity check within one read attempt, not across queries.
     // Task metadata remains fixed even if the live schema has changed.
@@ -162,7 +189,7 @@ async fn open_logical_stream(
                 id,
                 &physical.field_indexes,
                 pk_batch_size,
-                &resources,
+                lease,
             )
             .await?
         }
@@ -238,16 +265,15 @@ async fn open_kv_baseline(
     snapshot_id: i64,
     projection: &[usize],
     batch_size: usize,
-    resources: &ReadResources,
+    lease: Option<Arc<KvSnapshotReadLease>>,
 ) -> Result<RecordBatchStream> {
     let bucket = descriptor.table_bucket().clone();
     let options = fluss::client::KvSnapshotReaderOptions {
         projected_fields: Some(projection.to_vec()),
         ..Default::default()
     };
-    let queued = resources.queued_kv.lock().unwrap().remove(&bucket);
-    let reader = match queued {
-        Some(guard) => guard.open_reader(table, bucket, snapshot_id, options).await,
+    let reader = match lease {
+        Some(lease) => lease.open_reader(table, bucket, snapshot_id, options).await,
         None => {
             table
                 .create_kv_snapshot_reader_with_options(bucket, snapshot_id, options)

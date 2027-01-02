@@ -29,7 +29,12 @@ keywords = { workspace = true }
 categories = { workspace = true }
 
 [features]
+# Without them, a table stops being readable once it has a KV snapshot or a lake snapshot.
+default = ["iceberg", "kv-snapshot", "paimon"]
+iceberg = ["fluss-lake/iceberg"]
 integration_tests = ["fluss/integration_tests"]
+kv-snapshot = ["fluss-lake/kv-snapshot"]
+paimon = ["fluss-lake/paimon"]
 
 [dependencies]
 async-trait = "0.1"
@@ -38,8 +43,8 @@ datafusion = { version = "55.3", default-features = false }
 fluss = { package = "fluss-rs", path = "../fluss" }
 fluss-lake = { path = "../fluss-lake" }
 futures = "0.3"
+tokio = { workspace = true }
 
 [dev-dependencies]
 datafusion = { version = "55.3", default-features = false, features = ["sql"] }
 fluss-test-cluster = { path = "../fluss-test-cluster" }
-tokio = { workspace = true }

@@ -16,8 +16,10 @@
 
 #![doc = include_str!("../README.md")]
 
+mod boundary;
 mod catalog;
 mod filter;
+mod memory;
 mod scan;
 mod sink;
 mod table;
@@ -40,7 +42,7 @@ pub async fn register_fluss(
     connection: Arc<FlussConnection>,
 ) -> Result<Arc<FlussCatalogProvider>> {
     let catalog = Arc::new(FlussCatalogProvider::try_new(connection).await?);
-    ctx.register_catalog(name, catalog.clone());
+    catalog.clone().register(ctx, name);
     Ok(catalog)
 }
 
