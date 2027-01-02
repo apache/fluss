@@ -409,6 +409,11 @@ public class TestAdminAdapter implements Admin {
     }
 
     @Override
+    public CompletableFuture<List<String>> listPositionIndexDeltaManifestPaths(long tableId) {
+        throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
+    }
+
+    @Override
     public AlterConsumerGroupOffsetsResult alterConsumerGroupOffsets(
             String groupId, Map<TableBucket, OffsetMetadata> newOffsets) {
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");

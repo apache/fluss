@@ -1147,4 +1147,12 @@ public interface Admin extends AutoCloseable {
      * @since 1.1
      */
     CompletableFuture<String> getPositionIndexDeltaManifestPath(long tableId, long snapshotId);
+
+    /**
+     * Lists the position index delta manifests registered for the given table, oldest first.
+     *
+     * @return the manifest paths, empty for a table without a position index
+     * @since 1.1
+     */
+    CompletableFuture<List<String>> listPositionIndexDeltaManifestPaths(long tableId);
 }
