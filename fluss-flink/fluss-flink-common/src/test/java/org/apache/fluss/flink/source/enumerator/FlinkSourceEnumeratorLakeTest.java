@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.source.enumerator;
 
+import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.config.ConfigOptions;
@@ -48,23 +49,108 @@ import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.mocks.MockSplitEnumeratorContext;
 import org.apache.flink.table.data.RowData;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
 import static org.apache.fluss.flink.utils.FlinkTestBase.createPartitions;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests partition pruning with the shared historical partition in a lake-enabled cluster. */
+/** Tests split discovery with the shared historical partition in a lake-enabled cluster. */
 class FlinkSourceEnumeratorLakeTest extends TieringTestBase {
 
     private static final long DEFAULT_SCAN_PARTITION_DISCOVERY_INTERVAL_MS = 10000L;
+
+    @ParameterizedTest
+    @CsvSource({"true, true", "false, true", "false, false"})
+    void testGroupOffsetsWithHistoricalPartitionEnabled(boolean hasPrimaryKey, boolean streaming)
+            throws Throwable {
+        TableDescriptor descriptor =
+                TableDescriptor.builder(DEFAULT_AUTO_PARTITIONED_PK_TABLE_DESCRIPTOR)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 1)
+                        .build();
+        long tableId = createPartitionedTable(defaultTablePath, descriptor);
+        Map<String, Long> partitions =
+                FLUSS_CLUSTER_EXTENSION.waitUntilPartitionAllReady(defaultTablePath, 2);
+        assertThat(partitions).containsKey(PartitionUtils.HISTORICAL_PARTITION_VALUE);
+
+        String groupId = tableNames.tableName("historical-offsets");
+        Map<TableBucket, OffsetMetadata> committed = new HashMap<>();
+        Map<TableBucket, Long> expected = new HashMap<>();
+        for (Map.Entry<String, Long> partition : partitions.entrySet()) {
+            boolean historical =
+                    PartitionUtils.HISTORICAL_PARTITION_VALUE.equals(partition.getKey());
+            if (!streaming && historical) {
+                // Only streaming discovery includes the historical partition.
+                continue;
+            }
+            if (!streaming) {
+                // Batch scans fetch the stopping offsets from the bucket leaders.
+                FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, partition.getValue());
+            }
+            long offset = historical ? 42L : 7L;
+            TableBucket first = new TableBucket(tableId, partition.getValue(), 0);
+            committed.put(first, new OffsetMetadata(offset));
+            expected.put(first, offset);
+            for (int bucket = 1; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+                expected.put(
+                        new TableBucket(tableId, partition.getValue(), bucket), EARLIEST_OFFSET);
+            }
+        }
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(admin.alterConsumerGroupOffsets(groupId, committed).all())
+                                .succeedsWithin(Duration.ofSeconds(10)));
+
+        // The base table only supports group offsets in streaming mode. Its $changelog
+        // source reads log splits in both streaming and batch mode.
+        try (MockSplitEnumeratorContext<SourceSplitBase> context =
+                        new MockSplitEnumeratorContext<>(1);
+                FlinkSourceEnumerator enumerator =
+                        new FlinkSourceEnumerator(
+                                defaultTablePath,
+                                clientConf,
+                                hasPrimaryKey,
+                                true,
+                                context,
+                                OffsetsInitializer.committed(groupId),
+                                0L,
+                                streaming,
+                                null,
+                                null,
+                                LeaseContext.DEFAULT,
+                                false)) {
+            enumerator.start();
+            registerReader(context, enumerator, 0);
+            if (streaming) {
+                context.runNextOneTimeCallable(); // discover partitions
+            }
+            context.runNextOneTimeCallable(); // initialize splits
+            List<SourceSplitBase> splits = assignedSplits(context);
+            assertThat(splits)
+                    .extracting(split -> split.asLogSplit().getStoppingOffset())
+                    .containsOnly(streaming ? Optional.empty() : Optional.of(0L));
+            Map<TableBucket, Long> actual =
+                    splits.stream()
+                            .collect(
+                                    Collectors.toMap(
+                                            SourceSplitBase::getTableBucket,
+                                            split -> split.asLogSplit().getStartingOffset()));
+            assertThat(actual).isEqualTo(expected);
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})

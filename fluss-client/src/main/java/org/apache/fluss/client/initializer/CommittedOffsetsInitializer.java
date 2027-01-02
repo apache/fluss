@@ -52,8 +52,16 @@ class CommittedOffsetsInitializer implements OffsetsInitializer {
             @Nullable String partitionName,
             Collection<Integer> buckets,
             BucketOffsetsRetriever bucketOffsetsRetriever) {
-        Map<Integer, Long> committed =
-                bucketOffsetsRetriever.committedOffsets(groupId, partitionName, buckets);
+        throw new UnsupportedOperationException(
+                "Committed offsets require an OffsetInitializationContext with the discovered IDs.");
+    }
+
+    @Override
+    public Map<Integer, Long> getBucketOffsets(
+            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
+        Map<Integer, Long> committed = bucketOffsetsRetriever.committedOffsets(groupId, context);
+        Collection<Integer> buckets = context.getBuckets();
+        String partitionName = context.getPartitionName();
 
         // Buckets whose committed offset is missing (never committed) or negative follow the
         // configured reset policy.

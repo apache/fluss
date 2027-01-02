@@ -40,11 +40,24 @@ public interface OffsetsInitializer extends Serializable {
      * @param buckets the fluss buckets to get the starting offsets.
      * @param bucketOffsetsRetriever a helper to retrieve information of the fluss buckets.
      * @return A mapping from fluss bucket to their offsets to start scanning from.
+     * @throws UnsupportedOperationException if the initializer requires the discovered table and
+     *     partition IDs. Use {@link #getBucketOffsets(OffsetInitializationContext,
+     *     BucketOffsetsRetriever)} for committed offsets.
      */
     Map<Integer, Long> getBucketOffsets(
             @Nullable String partitionName,
             Collection<Integer> buckets,
             BucketOffsetsRetriever bucketOffsetsRetriever);
+
+    /**
+     * Initializes buckets with the identity discovered by the source. Initializers that only need
+     * the partition name keep their existing lookup.
+     */
+    default Map<Integer, Long> getBucketOffsets(
+            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
+        return getBucketOffsets(
+                context.getPartitionName(), context.getBuckets(), bucketOffsetsRetriever);
+    }
 
     /**
      * An interface that provides necessary information to the {@link OffsetsInitializer} to get the
@@ -61,19 +74,10 @@ public interface OffsetsInitializer extends Serializable {
                 @Nullable String partitionName, Collection<Integer> buckets, long timestamp);
 
         /**
-         * Fetch the last committed offset of {@code groupId} for each of {@code buckets}. Buckets
-         * without a committed offset (never-committed) are absent from the returned map — the
-         * caller decides the fallback behavior.
-         *
-         * @param groupId the consumer group whose committed offsets should be fetched
-         * @param partitionName the partition name of the buckets if they are partitioned.
-         *     Otherwise, null.
-         * @param buckets the buckets whose committed offsets should be fetched
-         * @return a mapping from bucket to its committed offset; buckets without a committed offset
-         *     are absent
+         * Fetches the group's committed offsets using the discovered table and partition IDs.
+         * Buckets without a committed offset are absent from the returned map.
          */
-        Map<Integer, Long> committedOffsets(
-                String groupId, @Nullable String partitionName, Collection<Integer> buckets);
+        Map<Integer, Long> committedOffsets(String groupId, OffsetInitializationContext context);
     }
 
     // --------------- factory methods ---------------

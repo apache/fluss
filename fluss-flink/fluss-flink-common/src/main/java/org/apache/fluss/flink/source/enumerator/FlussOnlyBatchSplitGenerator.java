@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.source.enumerator;
 
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer.BucketOffsetsRetriever;
 import org.apache.fluss.client.metadata.KvSnapshots;
@@ -184,9 +185,15 @@ final class FlussOnlyBatchSplitGenerator {
         }
 
         if (!bucketsNeedInitOffset.isEmpty()) {
+            OffsetInitializationContext offsetContext =
+                    new OffsetInitializationContext(
+                            tableInfo.getTableId(),
+                            partitionId,
+                            partitionName,
+                            bucketsNeedInitOffset);
             Map<Integer, Long> startingOffsets =
                     startingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                            offsetContext, bucketOffsetsRetriever);
             Map<Integer, Long> stoppingOffsets =
                     stoppingOffsetsInitializer.getBucketOffsets(
                             partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
@@ -203,7 +210,7 @@ final class FlussOnlyBatchSplitGenerator {
                         bucketId);
                 splits.add(
                         new LogSplit(
-                                new TableBucket(tableInfo.getTableId(), partitionId, bucketId),
+                                offsetContext.getTableBucket(bucketId),
                                 partitionName,
                                 startingOffset,
                                 stoppingOffset));
