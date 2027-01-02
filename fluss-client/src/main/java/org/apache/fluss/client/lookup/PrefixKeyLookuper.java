@@ -23,6 +23,7 @@ import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -32,6 +33,7 @@ import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -41,6 +43,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
@@ -231,12 +234,27 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                         ? prefixKeyBytes
                         : bucketKeyEncoder.encodeKey(prefixKey);
 
+        String partitionName =
+                partitionGetter == null ? null : partitionGetter.getPartition(prefixKey);
+        return lookupPrefix(prefixKeyBytes, bucketKeyBytes, partitionName, true);
+    }
+
+    /**
+     * Sends the lookup to the table, or to the partition if {@code partitionName} is not null.
+     *
+     * @param retryIfDropped whether to resolve the partition again and retry once if the partition
+     *     with the cached id was dropped
+     */
+    private CompletableFuture<LookupResult> lookupPrefix(
+            byte[] prefixKeyBytes,
+            byte[] bucketKeyBytes,
+            @Nullable String partitionName,
+            boolean retryIfDropped) {
         Long partitionId = null;
         int bucketCount = numBuckets;
-        if (partitionGetter != null) {
+        if (partitionName != null) {
             try {
-                PartitionRoutingInfo routing =
-                        resolvePartitionRouting(partitionGetter.getPartition(prefixKey));
+                PartitionRoutingInfo routing = resolvePartitionRouting(partitionName);
                 partitionId = routing.getPartitionId();
                 bucketCount = routing.getBucketCount();
             } catch (PartitionNotExistException e) {
@@ -261,6 +279,17 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                         bucketCount)
                 .whenComplete(
                         (result, error) -> {
+                            if (partitionName != null
+                                    && error instanceof PartitionNotExistException
+                                    && handleDroppedPartition(
+                                            prefixKeyBytes,
+                                            bucketKeyBytes,
+                                            partitionName,
+                                            tableBucket.getPartitionId(),
+                                            retryIfDropped,
+                                            lookupFuture)) {
+                                return;
+                            }
                             if (error != null) {
                                 lookupFuture.completeExceptionally(
                                         new RuntimeException(
@@ -272,6 +301,49 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
                             }
                         });
         return lookupFuture;
+    }
+
+    /**
+     * Handles a lookup that failed because the partition with the cached id was dropped. Another
+     * partition may have been created under the same name, so the lookup is retried once if {@code
+     * retryIfDropped} is true. A partition that no longer exists has no rows.
+     *
+     * @return false if the refreshed metadata does not tell whether the partition exists, e.g.
+     *     because the refresh failed. The caller must then complete the future.
+     */
+    private boolean handleDroppedPartition(
+            byte[] prefixKeyBytes,
+            byte[] bucketKeyBytes,
+            String partitionName,
+            Long droppedPartitionId,
+            boolean retryIfDropped,
+            CompletableFuture<LookupResult> lookupFuture) {
+        PhysicalTablePath partitionPath =
+                PhysicalTablePath.of(tableInfo.getTablePath(), partitionName);
+        try {
+            // another lookup may have replaced the id already
+            if (metadataUpdater
+                    .getPartitionId(partitionPath)
+                    .equals(Optional.of(droppedPartitionId))) {
+                metadataUpdater.invalidPhysicalTableBucketAndPartitionMeta(
+                        Collections.singleton(partitionPath));
+            }
+            if (!retryIfDropped) {
+                lookupFuture.complete(new LookupResult(Collections.emptyList()));
+                return true;
+            }
+            if (!metadataUpdater.checkAndUpdatePartitionMetadata(partitionPath)) {
+                return false;
+            }
+            lookupPrefix(prefixKeyBytes, bucketKeyBytes, partitionName, false)
+                    .whenComplete(
+                            (result, error) -> FutureUtils.doForward(result, error, lookupFuture));
+        } catch (PartitionNotExistException e) {
+            lookupFuture.complete(new LookupResult(Collections.emptyList()));
+        } catch (Throwable t) {
+            lookupFuture.completeExceptionally(t);
+        }
+        return true;
     }
 
     /** Copies the key values that can be backed by mutable memory: strings and binaries. */

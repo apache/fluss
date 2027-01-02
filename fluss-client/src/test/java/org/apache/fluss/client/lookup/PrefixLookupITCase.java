@@ -31,6 +31,7 @@ import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -74,6 +75,7 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.CURRENT_KV_FORMAT_VERSION;
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -256,6 +258,57 @@ class PrefixLookupITCase {
             assertPrefixLookups(table, rows, "a", "b", "p");
             assertPrefixLookups(table, rows, "p", "a", "b", "c");
             assertThat(lookup(table, Arrays.asList("a", "b", "p"), 1L, "a", "p3")).isEmpty();
+        }
+    }
+
+    @Test
+    void testPrefixLookupAfterPartitionIsRecreated() throws Exception {
+        try (Table table = createTable("recreated_partition", null, 2, true, "a")) {
+            TablePath path = table.getTableInfo().getTablePath();
+            List<String> columns = Arrays.asList("a", "p");
+            write(table, Collections.singletonList(new Object[] {1L, "a", 1L, 1L, "old", "p1"}));
+            assertThat(lookup(table, columns, 1L, "p1")).containsExactly("1,a,1,1,old,p1");
+
+            PartitionSpec partition = new PartitionSpec(Collections.singletonMap("p", "p1"));
+            admin.dropPartition(path, partition, false).get();
+            admin.createPartition(path, partition, false).get();
+            long newPartitionId =
+                    FLUSS_CLUSTER_EXTENSION.waitUntilPartitionAllReady(path, 2).get("p1");
+            // until all servers know the new partition, a write can still reach the dropped one
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        try (Connection newConn =
+                                        ConnectionFactory.createConnection(
+                                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                                Table newTable = newConn.getTable(path)) {
+                            write(
+                                    newTable,
+                                    Collections.singletonList(
+                                            new Object[] {1L, "a", 1L, 1L, "new", "p1"}));
+                            assertThat(lookup(newTable, columns, 1L, "p1"))
+                                    .containsExactly("1,a,1,1,new,p1");
+                            assertThat(
+                                            ((FlussConnection) newConn)
+                                                    .getMetadataUpdater()
+                                                    .getPartitionId(
+                                                            PhysicalTablePath.of(path, "p1")))
+                                    .hasValue(newPartitionId);
+                        }
+                    });
+
+            // this connection has only seen the dropped partition
+            retry(
+                    Duration.ofMinutes(1),
+                    () ->
+                            assertThat(lookup(table, columns, 1L, "p1"))
+                                    .containsExactly("1,a,1,1,new,p1"));
+
+            // a dropped partition has no rows
+            admin.dropPartition(path, partition, false).get();
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> assertThat(lookup(table, columns, 1L, "p1")).isEmpty());
         }
     }
 
