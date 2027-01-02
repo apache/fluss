@@ -100,7 +100,7 @@ The most relevant deployment options:
 | `gateway.cluster.<id>.connect-timeout` | `10s` | Timeout for establishing the native Fluss client connection |
 | `gateway.cluster.<id>.connection.identity-mode` | `service` | `service` shares a connection across callers. `user` requires verified HTTP callers and SASL/PLAIN impersonation |
 | `gateway.cluster.<id>.connection.max` | `128` | Maximum cached connections and pending dials per logical cluster per instance. Connections draining after eviction no longer occupy a slot |
-| `gateway.cluster.<id>.connection.idle-timeout` | `10m` | Time since last acquisition before an unused connection can be reclaimed by a periodic scan or on a full cache |
+| `gateway.cluster.<id>.connection.idle-timeout` | `10m` | Time since last acquisition before periodic cleanup can reclaim an idle connection. A full cache can evict it sooner |
 | `gateway.cluster.<id>.connection.security.protocol` | `plaintext` | `plaintext` or `sasl` |
 | `gateway.cluster.<id>.connection.service.account` / `...service.secret` | — | SASL/PLAIN service credentials |
 | `gateway.metrics.exporter.prometheus.listen` | `127.0.0.1:9095` | Prometheus bind address. The container image sets `0.0.0.0:9095` |
