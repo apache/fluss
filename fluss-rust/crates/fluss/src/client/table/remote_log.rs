@@ -42,7 +42,7 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use uuid::Uuid;
 
 /// Default maximum number of remote log segments to prefetch
@@ -265,8 +265,6 @@ pub struct RemoteLogDownloadRequest {
     segment: RemoteLogSegment,
     remote_log_tablet_dir: String,
     result_sender: oneshot::Sender<Result<RemoteLogFile>>,
-    retry_count: u32,
-    next_retry_at: Option<tokio::time::Instant>,
 }
 
 impl RemoteLogDownloadRequest {
@@ -338,14 +336,12 @@ enum DownloadResult {
         result: RemoteLogFile,
         result_sender: oneshot::Sender<Result<RemoteLogFile>>,
     },
-    /// Download failed - re-queue request for retry (Java pattern)
-    FailedRetry { request: RemoteLogDownloadRequest },
     /// Download failed permanently after max retries - fail the future
     FailedPermanently {
         error: Error,
         result_sender: oneshot::Sender<Result<RemoteLogFile>>,
     },
-    /// Cancelled - don't deliver, don't re-queue
+    /// Cancelled - don't deliver
     Cancelled,
 }
 
@@ -462,36 +458,16 @@ struct DownloadCoordinator {
 
 impl DownloadCoordinator {
     /// Check if we should wait for recycle notification
-    /// Only wait if we're blocked on permits AND have pending work
+    /// Only wait if we have pending work and a free download slot. After `drain()` this means that
+    /// no permit was available. Don't check the permits again: one that was released since then
+    /// also sends a notification.
     fn should_wait_for_recycle(&self) -> bool {
-        !self.download_queue.is_empty()
-            && self.in_flight < self.max_concurrent_downloads
-            && self.prefetch_semaphore.available_permits() == 0
+        !self.download_queue.is_empty() && self.in_flight < self.max_concurrent_downloads
     }
 
-    /// Find the earliest retry deadline among pending requests
-    fn next_retry_deadline(&self) -> Option<tokio::time::Instant> {
-        self.download_queue
-            .iter()
-            .filter_map(|Reverse(req)| req.next_retry_at)
-            .min()
-    }
-}
-
-impl DownloadCoordinator {
     /// Try to start as many downloads as possible (event-driven drain)
     fn drain(&mut self) {
-        // Collect deferred requests (backoff not ready) to push back later
-        let mut deferred = Vec::new();
-        // Scan entire queue once to find ready requests (prevents head-of-line blocking)
-        // Bound to reasonable max to avoid excessive work if queue is huge
-        let max_scan = self.download_queue.len().min(100);
-        let mut scanned = 0;
-
-        while !self.download_queue.is_empty()
-            && self.in_flight < self.max_concurrent_downloads
-            && scanned < max_scan
-        {
+        while !self.download_queue.is_empty() && self.in_flight < self.max_concurrent_downloads {
             // Try acquire prefetch permit (non-blocking)
             let permit = match self.prefetch_semaphore.clone().try_acquire_owned() {
                 Ok(p) => p,
@@ -503,19 +479,6 @@ impl DownloadCoordinator {
                 drop(permit);
                 break;
             };
-
-            scanned += 1;
-
-            // Retry backoff check: defer if retry time hasn't arrived yet
-            if let Some(next_retry_at) = request.next_retry_at {
-                let now = tokio::time::Instant::now();
-                if next_retry_at > now {
-                    // Not ready for retry yet - defer and continue looking for ready requests
-                    drop(permit);
-                    deferred.push(request);
-                    continue; // Don't block - keep looking for ready requests
-                }
-            }
 
             // Cancellation check: skip if sender closed
             if request.result_sender.is_closed() {
@@ -534,120 +497,93 @@ impl DownloadCoordinator {
             });
             self.in_flight += 1;
         }
-
-        // Push deferred requests back to queue (maintains priority order)
-        if !deferred.is_empty() {
-            for req in deferred {
-                self.download_queue.push(Reverse(req));
-            }
-        }
     }
 }
 
-/// Spawn a download task that attempts download once
+/// Download a segment, with retries
 /// Matches Java's RemoteLogDownloader.java
 ///
-/// Benefits over infinite in-place retry:
-/// - Failed downloads don't block prefetch slots
-/// - Other segments can make progress while one is failing
-/// - Natural retry through coordinator re-picking from queue
+/// The task keeps its prefetch permit during the backoff. Otherwise later segments can take all
+/// permits, and they release them only after this segment is read, so neither side makes progress.
 async fn spawn_download_task(
-    request: RemoteLogDownloadRequest,
+    mut request: RemoteLogDownloadRequest,
     permit: tokio::sync::OwnedSemaphorePermit,
     fetcher: Arc<dyn RemoteLogFetcher>,
     recycle_notify: Arc<Notify>,
     metrics: Arc<ScannerMetrics>,
 ) -> DownloadResult {
-    // Check if receiver still alive (early cancellation check)
-    if request.result_sender.is_closed() {
-        drop(permit);
-        return DownloadResult::Cancelled;
-    }
-
-    // Java reference: RemoteLogDownloader.java increments `remoteFetchRequestCount`
-    // immediately before initiating the download. Each retry of the same segment
-    // counts as a separate request (matches Java behavior).
-    metrics.record_remote_fetch_request();
-
-    // Try download ONCE
-    let download_result = fetcher.fetch(&request).await;
-
-    match download_result {
-        Ok(fetch_result) => {
-            // Success - permit will be released on drop (FileSource handles file deletion)
-            metrics.record_remote_fetch_bytes(fetch_result.file_size as u64);
-            DownloadResult::Success {
-                result: RemoteLogFile {
-                    file_path: fetch_result.file_path,
-                    file_size: fetch_result.file_size,
-                    permit: PrefetchPermit::new(permit, recycle_notify.clone()),
-                },
-                result_sender: request.result_sender,
-            }
+    let mut retry_count = 0;
+    loop {
+        // Check if receiver still alive (early cancellation check)
+        if request.result_sender.is_closed() {
+            return DownloadResult::Cancelled;
         }
-        Err(_e) if request.result_sender.is_closed() => {
-            // Receiver dropped (cancelled) - release permit, don't re-queue
-            drop(permit);
-            DownloadResult::Cancelled
-        }
-        Err(FetchError::Credentials(error)) => {
-            metrics.record_remote_fetch_error();
-            DownloadResult::FailedPermanently {
-                error,
-                result_sender: request.result_sender,
-            }
-        }
-        Err(FetchError::Download(e)) => {
-            // Download failed - check if we should retry or give up
-            // Counted per attempt, so retries each contribute one error.
-            metrics.record_remote_fetch_error();
-            let retry_count = request.retry_count + 1;
 
-            if retry_count > MAX_RETRY_COUNT {
-                // Too many retries - give up and fail the future
-                log::error!(
-                    "Failed to download remote log segment {} after {} retries: {}. Giving up.",
-                    request.segment.segment_id,
-                    retry_count,
-                    e
-                );
-                drop(permit); // Release immediately
+        // Java reference: RemoteLogDownloader.java increments `remoteFetchRequestCount`
+        // immediately before initiating the download. Each retry of the same segment
+        // counts as a separate request (matches Java behavior).
+        metrics.record_remote_fetch_request();
 
-                DownloadResult::FailedPermanently {
-                    error: Error::UnexpectedError {
-                        message: format!(
-                            "Failed to download remote log segment after {retry_count} retries: {e}"
-                        ),
-                        source: Some(Box::new(e)),
+        let error = match fetcher.fetch(&request).await {
+            Ok(fetch_result) => {
+                // Success - permit will be released on drop (FileSource handles file deletion)
+                metrics.record_remote_fetch_bytes(fetch_result.file_size as u64);
+                return DownloadResult::Success {
+                    result: RemoteLogFile {
+                        file_path: fetch_result.file_path,
+                        file_size: fetch_result.file_size,
+                        permit: PrefetchPermit::new(permit, recycle_notify),
                     },
                     result_sender: request.result_sender,
-                }
-            } else {
-                // Retry with exponential backoff
-                let backoff_delay = calculate_backoff_delay(retry_count);
-                let next_retry_at = tokio::time::Instant::now() + backoff_delay;
-
-                log::warn!(
-                    "Failed to download remote log segment {}: {}. Retry {}/{} after {:?}",
-                    request.segment.segment_id,
-                    e,
-                    retry_count,
-                    MAX_RETRY_COUNT,
-                    backoff_delay
-                );
-                drop(permit); // Release immediately - critical!
-
-                // Update retry state
-                let mut retry_request = request;
-                retry_request.retry_count = retry_count;
-                retry_request.next_retry_at = Some(next_retry_at);
-
-                // Re-queue request to same priority queue
-                // Future stays with request, NOT completed - will complete on successful retry
-                DownloadResult::FailedRetry {
-                    request: retry_request,
-                }
+                };
             }
+            Err(_) if request.result_sender.is_closed() => return DownloadResult::Cancelled,
+            Err(FetchError::Credentials(error)) => {
+                metrics.record_remote_fetch_error();
+                return DownloadResult::FailedPermanently {
+                    error,
+                    result_sender: request.result_sender,
+                };
+            }
+            Err(FetchError::Download(error)) => error,
+        };
+
+        // Counted per attempt, so retries each contribute one error.
+        metrics.record_remote_fetch_error();
+        retry_count += 1;
+
+        if retry_count > MAX_RETRY_COUNT {
+            // Too many retries - give up and fail the future
+            log::error!(
+                "Failed to download remote log segment {} after {} retries: {}. Giving up.",
+                request.segment.segment_id,
+                retry_count,
+                error
+            );
+            return DownloadResult::FailedPermanently {
+                error: Error::UnexpectedError {
+                    message: format!(
+                        "Failed to download remote log segment after {retry_count} retries: {error}"
+                    ),
+                    source: Some(Box::new(error)),
+                },
+                result_sender: request.result_sender,
+            };
+        }
+
+        // Retry with exponential backoff
+        let backoff_delay = calculate_backoff_delay(retry_count);
+        log::warn!(
+            "Failed to download remote log segment {}: {}. Retry {}/{} after {:?}",
+            request.segment.segment_id,
+            error,
+            retry_count,
+            MAX_RETRY_COUNT,
+            backoff_delay
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(backoff_delay) => {}
+            _ = request.result_sender.closed() => return DownloadResult::Cancelled,
         }
     }
 }
@@ -660,16 +596,6 @@ async fn coordinator_loop(
     loop {
         // Drain once at start of iteration to process ready work
         coordinator.drain();
-
-        // Calculate sleep duration until next retry (if any deferred requests)
-        let next_retry_sleep = coordinator.next_retry_deadline().map(|deadline| {
-            let now = tokio::time::Instant::now();
-            if deadline > now {
-                deadline - now
-            } else {
-                tokio::time::Duration::from_millis(0) // Ready now
-            }
-        });
 
         tokio::select! {
             // Event 1: NewRequest
@@ -691,13 +617,6 @@ async fn coordinator_loop(
                         }
                         // Permit held in RemoteLogFile until consumed
                     }
-                    Ok(DownloadResult::FailedRetry { request }) => {
-                        // Re-queue immediately (don't block coordinator with sleep)
-                        // The retry time will be checked in drain() before processing
-                        // (Java line 177: segmentsToFetch.add(request))
-                        // Permit already released (Java line 174)
-                        coordinator.download_queue.push(Reverse(request));
-                    }
                     Ok(DownloadResult::FailedPermanently { error, result_sender }) => {
                         // Permanent failure - deliver error to future
                         if !result_sender.is_closed() {
@@ -717,17 +636,10 @@ async fn coordinator_loop(
                 continue;
             }
 
-            // Event 3: Recycled (only wait when blocked on permits with pending work)
+            // Event 3: Recycled (only wait with pending work and a free download slot)
             _ = coordinator.recycle_notify.notified(),
                 if coordinator.should_wait_for_recycle() => {
                 // Wake up to try draining
-                continue;
-            }
-
-            // Event 4: Retry timer - wake up when next retry is ready
-            _ = tokio::time::sleep(next_retry_sleep.unwrap_or(tokio::time::Duration::from_secs(3600))),
-                if next_retry_sleep.is_some() => {
-                // Wake up to retry deferred requests
                 continue;
             }
 
@@ -738,10 +650,19 @@ async fn coordinator_loop(
 
 type CompletionCallback = Box<dyn Fn() + Send + Sync>;
 
-/// Future for a remote log download request
+/// Future for a remote log download request. Dropping it cancels the request:
+/// a queued download does not start, and a failed one is not retried.
 pub struct RemoteLogDownloadFuture {
     result: Arc<Mutex<Option<Result<RemoteLogFile>>>>,
     completion_callbacks: Arc<Mutex<Vec<CompletionCallback>>>,
+    /// The task that owns the receiver. The coordinator sees the cancellation when it is gone.
+    receiver_task: AbortHandle,
+}
+
+impl Drop for RemoteLogDownloadFuture {
+    fn drop(&mut self) {
+        self.receiver_task.abort();
+    }
 }
 
 impl RemoteLogDownloadFuture {
@@ -753,7 +674,7 @@ impl RemoteLogDownloadFuture {
         let callbacks_clone = Arc::clone(&completion_callbacks);
 
         // Spawn a task to wait for the download and update result, then call callbacks
-        tokio::spawn(async move {
+        let receiver_task = tokio::spawn(async move {
             let download_result = match receiver.await {
                 Ok(Ok(path)) => Ok(path),
                 Ok(Err(e)) => Err(e),
@@ -778,11 +699,13 @@ impl RemoteLogDownloadFuture {
 
             // After calling callbacks, any new callbacks registered will see is_done() == true
             // and will be called immediately in on_complete()
-        });
+        })
+        .abort_handle();
 
         Self {
             result,
             completion_callbacks,
+            receiver_task,
         }
     }
 
@@ -915,8 +838,6 @@ impl RemoteLogDownloader {
             segment: segment.clone(),
             remote_log_tablet_dir: remote_log_tablet_dir.to_string(),
             result_sender,
-            retry_count: 0,
-            next_retry_at: None,
         };
 
         // Send to coordinator (non-blocking)
@@ -1180,7 +1101,7 @@ mod tests {
     }
 
     #[cfg(feature = "storage-fs")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn remote_log_directory_errors_use_existing_retry_and_terminal_error_path() -> Result<()>
     {
         let parent = tempfile::tempdir()?;
@@ -1201,23 +1122,9 @@ mod tests {
             segment,
             remote_log_tablet_dir: parent.path().to_string_lossy().into_owned(),
             result_sender: sender,
-            retry_count: 0,
-            next_retry_at: None,
         };
         let semaphore = Arc::new(Semaphore::new(1));
-        let result = spawn_download_task(
-            request,
-            semaphore.clone().acquire_owned().await.unwrap(),
-            Arc::clone(&fetcher),
-            Arc::new(Notify::new()),
-            metrics(),
-        )
-        .await;
-        let DownloadResult::FailedRetry { mut request } = result else {
-            panic!("Directory error must be retried")
-        };
-        assert_eq!(request.retry_count, 1);
-        request.retry_count = MAX_RETRY_COUNT;
+        let start = tokio::time::Instant::now();
         let result = spawn_download_task(
             request,
             semaphore.acquire_owned().await.unwrap(),
@@ -1226,6 +1133,7 @@ mod tests {
             metrics(),
         )
         .await;
+        assert!(start.elapsed() > Duration::from_secs(20), "must be retried");
         let DownloadResult::FailedPermanently {
             error,
             result_sender,
@@ -1258,8 +1166,6 @@ mod tests {
             segment: create_segment("segment", 0, 0, create_table_bucket(1, 0)),
             remote_log_tablet_dir: String::new(),
             result_sender,
-            retry_count: 0,
-            next_retry_at: None,
         };
         let permits = Arc::new(Semaphore::new(1));
         let result = spawn_download_task(
@@ -1490,8 +1396,6 @@ mod tests {
             remote_log_tablet_dir: "test_dir".to_string(),
             segment,
             result_sender,
-            retry_count: 0,
-            next_retry_at: None,
         }
     }
 
@@ -1703,5 +1607,133 @@ mod tests {
             0,
             "Cancellation should release resources"
         );
+    }
+
+    /// Records the start offset of every attempt and fails the first `failures` attempts for the
+    /// segment that starts at `failing_offset`.
+    struct FailingFetcher {
+        failing_offset: i64,
+        failures: Mutex<usize>,
+        attempts: Mutex<Vec<i64>>,
+    }
+
+    impl FailingFetcher {
+        fn new(failing_offset: i64, failures: usize) -> Arc<Self> {
+            Arc::new(Self {
+                failing_offset,
+                failures: Mutex::new(failures),
+                attempts: Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn wait_for_first_attempt(&self) {
+            while self.attempts.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    impl RemoteLogFetcher for FailingFetcher {
+        fn fetch(
+            &self,
+            request: &RemoteLogDownloadRequest,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<FetchResult, FetchError>> + Send>>
+        {
+            let offset = request.segment().start_offset;
+            self.attempts.lock().push(offset);
+            let mut failures = self.failures.lock();
+            if offset == self.failing_offset && *failures > 0 {
+                *failures -= 1;
+                return Box::pin(async {
+                    Err(Error::UnexpectedError {
+                        message: "Fake fetch failed".to_string(),
+                        source: None,
+                    }
+                    .into())
+                });
+            }
+            Box::pin(async {
+                Ok(FetchResult {
+                    file_path: PathBuf::new(),
+                    file_size: 0,
+                })
+            })
+        }
+    }
+
+    /// Waits for a download and drops its file, which releases the prefetch permit.
+    async fn read(future: &RemoteLogDownloadFuture) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !future.is_done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the segment is never downloaded");
+        future.take_remote_log_file().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_retried_while_later_segments_wait_to_be_read() {
+        // Two later segments are ready to download during the backoff, enough for both permits.
+        let fetcher = FailingFetcher::new(0, 1);
+        let downloader =
+            RemoteLogDownloader::new_with_fetcher(fetcher.clone(), 2, 2, metrics()).unwrap();
+        let bucket = create_table_bucket(1, 0);
+        let futures: Vec<_> = (0..4)
+            .map(|i| {
+                let segment = create_segment(&format!("seg{i}"), i, 1000, bucket.clone());
+                downloader.request_remote_log("dir", &segment)
+            })
+            .collect();
+
+        for future in &futures {
+            read(future).await;
+        }
+        assert_eq!(*fetcher.attempts.lock(), [0, 1, 0, 2, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_retry_releases_its_permit() {
+        let fetcher = FailingFetcher::new(0, usize::MAX);
+        let downloader =
+            RemoteLogDownloader::new_with_fetcher(fetcher.clone(), 1, 1, metrics()).unwrap();
+        let failing = create_segment("failing", 0, 1000, create_table_bucket(1, 0));
+        let failing = downloader.request_remote_log("dir", &failing);
+        fetcher.wait_for_first_attempt().await;
+        drop(failing);
+        let cancelled_at = tokio::time::Instant::now();
+
+        let next = create_segment("next", 100, 1000, create_table_bucket(1, 0));
+        read(&downloader.request_remote_log("dir", &next)).await;
+        assert_eq!(*fetcher.attempts.lock(), [0, 100]);
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(100),
+            "must not wait for the backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permit_released_after_drain_wakes_the_coordinator() {
+        let recycle_notify = Arc::new(Notify::new());
+        let prefetch_semaphore = Arc::new(Semaphore::new(1));
+        let permit = prefetch_semaphore.clone().try_acquire_owned().unwrap();
+        let permit = PrefetchPermit::new(permit, recycle_notify.clone());
+        let segment = create_segment("waiting", 0, 1000, create_table_bucket(1, 0));
+        let mut coordinator = DownloadCoordinator {
+            download_queue: BinaryHeap::from([Reverse(create_request(segment))]),
+            active_downloads: JoinSet::new(),
+            in_flight: 0,
+            prefetch_semaphore,
+            max_concurrent_downloads: 1,
+            recycle_notify,
+            fetcher: FailingFetcher::new(0, 0),
+            metrics: metrics(),
+        };
+
+        coordinator.drain();
+        assert_eq!(coordinator.download_queue.len(), 1);
+        drop(permit);
+        assert!(coordinator.should_wait_for_recycle());
     }
 }
