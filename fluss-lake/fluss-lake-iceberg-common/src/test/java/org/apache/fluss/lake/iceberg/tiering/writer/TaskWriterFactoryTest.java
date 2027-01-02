@@ -18,7 +18,10 @@
 
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.PartitionSpec;
@@ -29,17 +32,27 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Types;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
@@ -55,6 +68,8 @@ class TaskWriterFactoryTest {
                             required(1, "id", Types.IntegerType.get()),
                             optional(2, "name", Types.StringType.get())),
                     Collections.singleton(1));
+
+    @TempDir private File tempDir;
 
     private InMemoryCatalog catalog;
 
@@ -151,6 +166,69 @@ class TaskWriterFactoryTest {
         }
     }
 
+    @Test
+    void testWriteLogTableWithTableProperties() throws IOException {
+        Schema schema = new Schema(PK_SCHEMA.columns());
+        Table table = createParquetTable("log_table", schema);
+
+        WriteResult result;
+        try (TaskWriter<Record> writer = TaskWriterFactory.createTaskWriter(table, null, 0)) {
+            writer.write(record(schema, 1, "a"));
+            writer.write(record(schema, 2, "b"));
+            result = writer.complete();
+        }
+
+        assertThat(result.dataFiles()).hasSize(1);
+        DataFile dataFile = result.dataFiles()[0];
+        assertThat(dataFile.recordCount()).isEqualTo(2);
+        assertThat(result.deleteFiles()).isEmpty();
+        assertZstdCompression(dataFile.location());
+        assertThat(dataFile.lowerBounds()).containsOnlyKeys(1);
+        assertThat(dataFile.upperBounds()).containsOnlyKeys(1);
+    }
+
+    @Test
+    void testWritePrimaryKeyTableWithTableProperties() throws IOException {
+        Table table = createParquetTable("pk_table", PK_SCHEMA);
+
+        WriteResult result;
+        try (GenericRecordDeltaWriter writer =
+                (GenericRecordDeltaWriter) TaskWriterFactory.createTaskWriter(table, null, 0)) {
+            writer.write(record(PK_SCHEMA, 1, "a"));
+            writer.delete(record(PK_SCHEMA, 2, "b"));
+            result = writer.complete();
+        }
+
+        assertThat(result.dataFiles()).hasSize(1);
+        DataFile dataFile = result.dataFiles()[0];
+        assertThat(dataFile.recordCount()).isEqualTo(1);
+        assertZstdCompression(dataFile.location());
+        assertThat(dataFile.lowerBounds()).containsOnlyKeys(1);
+        assertThat(dataFile.upperBounds()).containsOnlyKeys(1);
+
+        assertThat(result.deleteFiles()).hasSize(1);
+        DeleteFile deleteFile = result.deleteFiles()[0];
+        assertThat(deleteFile.content()).isEqualTo(FileContent.EQUALITY_DELETES);
+        assertThat(deleteFile.equalityFieldIds()).containsExactly(1);
+        assertThat(deleteFile.recordCount()).isEqualTo(1);
+        assertZstdCompression(deleteFile.location());
+    }
+
+    private Table createParquetTable(String name, Schema schema) {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(TableProperties.FORMAT_VERSION, "2");
+        properties.put(TableProperties.DEFAULT_FILE_FORMAT, "parquet");
+        properties.put(TableProperties.PARQUET_COMPRESSION, "zstd");
+        properties.put(TableProperties.PARQUET_COMPRESSION_LEVEL, "3");
+        properties.put(TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "name", "none");
+        return new HadoopTables(new Configuration())
+                .create(
+                        schema,
+                        PartitionSpec.unpartitioned(),
+                        properties,
+                        new File(tempDir, name).toURI().toString());
+    }
+
     private Table createTable(String name, Schema schema) {
         return createTable(name, schema, "avro");
     }
@@ -169,5 +247,18 @@ class TaskWriterFactoryTest {
             record.set(i, values[i]);
         }
         return record;
+    }
+
+    private static void assertZstdCompression(String file) throws IOException {
+        try (ParquetFileReader reader =
+                ParquetFileReader.open(
+                        HadoopInputFile.fromPath(new Path(file), new Configuration()))) {
+            assertThat(reader.getFooter().getBlocks()).isNotEmpty();
+            for (BlockMetaData block : reader.getFooter().getBlocks()) {
+                assertThat(block.getColumns())
+                        .extracting(ColumnChunkMetaData::getCodec)
+                        .containsOnly(CompressionCodecName.ZSTD);
+            }
+        }
     }
 }
