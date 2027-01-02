@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
+import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
@@ -32,12 +33,18 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.record.KvRecordBatchBuilder;
 import org.apache.fluss.record.KvRecordTestUtils;
+import org.apache.fluss.record.LogRecord;
+import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
@@ -51,10 +58,12 @@ import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -70,9 +79,12 @@ import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
+import static org.apache.fluss.testutils.DataTestUtils.indexedRow;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
-/** Tests for {@link KvTablet} partial update/delete after schema evolution (ADD COLUMN). */
+/** Tests for {@link KvTablet} writes after schema evolution (ADD COLUMN). */
 class KvTabletSchemaEvolutionTest {
 
     private static final short SCHEMA_ID_V0 = 0;
@@ -105,7 +117,9 @@ class KvTabletSchemaEvolutionTest {
     private KvTablet kvTablet;
     private KvFlushScheduler flushScheduler;
 
-    void setUp(KvValueEncoding encoding, ChangelogImage image) throws Exception {
+    void setUp(
+            KvValueEncoding encoding, ChangelogImage image, KvFormat kvFormat, LogFormat logFormat)
+            throws Exception {
         TablePath tablePath = TablePath.of("testDb", "test_schema_evolution");
         PhysicalTablePath physicalTablePath = PhysicalTablePath.of(tablePath);
         // Start with schema v0
@@ -128,7 +142,7 @@ class KvTabletSchemaEvolutionTest {
                         TestingMetricGroups.TABLET_SERVER_METRICS,
                         0,
                         new FlussScheduler(1),
-                        LogFormat.ARROW,
+                        logFormat,
                         1,
                         true,
                         SystemClock.getInstance(),
@@ -143,6 +157,8 @@ class KvTabletSchemaEvolutionTest {
                         TableDescriptor.builder()
                                 .schema(SCHEMA_V0)
                                 .distributedBy(1)
+                                .kvFormat(kvFormat)
+                                .logFormat(logFormat)
                                 .property(ConfigOptions.TABLE_KV_VALUE_ENCODING, encoding)
                                 .property(ConfigOptions.TABLE_CHANGELOG_IMAGE, image)
                                 .build(),
@@ -151,7 +167,7 @@ class KvTabletSchemaEvolutionTest {
                         1L);
         TableConfig tableConf = tableInfo.getTableConfig();
         flushScheduler = new KvFlushScheduler(conf);
-        RowMerger rowMerger = RowMerger.create(tableConf, KvFormat.COMPACTED, schemaGetter);
+        RowMerger rowMerger = RowMerger.create(tableConf, kvFormat, schemaGetter);
         AutoIncrementManager autoIncrementManager =
                 new AutoIncrementManager(
                         schemaGetter, tablePath, tableConf, new TestingSequenceGeneratorFactory());
@@ -198,11 +214,49 @@ class KvTabletSchemaEvolutionTest {
         }
     }
 
+    @Test
+    void testIndexedUpsertAfterAddColumn() throws Exception {
+        setUp(KvValueEncoding.FULL_ROW, ChangelogImage.FULL, KvFormat.INDEXED, LogFormat.INDEXED);
+        schemaGetter.updateLatestSchemaInfo(new SchemaInfo(SCHEMA_V1, SCHEMA_ID_V1));
+
+        byte[] key =
+                CompactedKeyEncoder.createKeyEncoder(ROW_TYPE_V0, Collections.singletonList("a"))
+                        .encodeKey(GenericRow.of(1, null, null));
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        SCHEMA_ID_V0,
+                        Integer.MAX_VALUE,
+                        new UnmanagedPagedOutputView(128),
+                        KvFormat.INDEXED)) {
+            builder.append(key, indexedRow(ROW_TYPE_V0, new Object[] {1, "b_val", "c_val"}));
+            KvRecordBatch batch = DefaultKvRecordBatch.pointToBytesView(builder.build());
+            assertThatCode(() -> kvTablet.putAsLeader(batch, null)).doesNotThrowAnyException();
+        }
+
+        LogRecords logs = readLogRecords(0);
+        assertThat(logs.batches()).hasSize(1);
+        LogRecordBatch batch = logs.batches().iterator().next();
+        assertThat(batch.schemaId()).isEqualTo(SCHEMA_ID_V1);
+        try (LogRecordReadContext context =
+                        LogRecordReadContext.createIndexedReadContext(
+                                ROW_TYPE_V1, SCHEMA_ID_V1, schemaGetter);
+                CloseableIterator<LogRecord> records = batch.records(context)) {
+            LogRecord record = records.next();
+            assertThat(record.getChangeType()).isEqualTo(ChangeType.INSERT);
+            InternalRow row = record.getRow();
+            assertThat(row.getInt(0)).isEqualTo(1);
+            assertThat(row.getString(1).toString()).isEqualTo("b_val");
+            assertThat(row.getString(2).toString()).isEqualTo("c_val");
+            assertThat(row.isNullAt(3)).isTrue();
+            assertThat(records.hasNext()).isFalse();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"FULL_ROW,FULL", "KEY_EXCLUDED,FULL", "KEY_EXCLUDED,WAL"})
     void testPartialUpdateAfterAddColumn(KvValueEncoding encoding, ChangelogImage image)
             throws Exception {
-        setUp(encoding, image);
+        setUp(encoding, image, KvFormat.COMPACTED, LogFormat.ARROW);
         CompactedKeyEncoder keyEncoder =
                 CompactedKeyEncoder.createKeyEncoder(ROW_TYPE_V0, Collections.singletonList("a"));
         byte[] firstKey = keyEncoder.encodeKey(GenericRow.of(1, null, null));
@@ -266,7 +320,7 @@ class KvTabletSchemaEvolutionTest {
     @CsvSource({"FULL_ROW,FULL", "KEY_EXCLUDED,FULL", "KEY_EXCLUDED,WAL"})
     void testPartialDeleteAfterAddColumn(KvValueEncoding encoding, ChangelogImage image)
             throws Exception {
-        setUp(encoding, image);
+        setUp(encoding, image, KvFormat.COMPACTED, LogFormat.ARROW);
         byte[] key =
                 CompactedKeyEncoder.createKeyEncoder(ROW_TYPE_V0, Collections.singletonList("a"))
                         .encodeKey(GenericRow.of(1, null, null));
