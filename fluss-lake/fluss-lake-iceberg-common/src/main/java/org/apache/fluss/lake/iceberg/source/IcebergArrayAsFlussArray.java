@@ -27,6 +27,8 @@ import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.utils.BytesUtils;
 
+import org.apache.iceberg.data.Record;
+
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.LocalDate;
@@ -155,7 +157,8 @@ public class IcebergArrayAsFlussArray implements InternalArray {
 
     @Override
     public InternalRow getRow(int pos, int numFields) {
-        throw new UnsupportedOperationException();
+        Record nestedRow = (Record) icebergList.get(pos);
+        return nestedRow == null ? null : new IcebergRecordAsFlussRow(nestedRow);
     }
 
     @Override
