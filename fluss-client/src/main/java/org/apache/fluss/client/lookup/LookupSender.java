@@ -747,8 +747,14 @@ class LookupSender implements Runnable {
                             "Table '%s' (table id %d) does not exist.",
                             tablePath, tableBucket.getTableId()));
         }
-        Optional<Long> tableId = metadataUpdater.getCluster().getTableId(tablePath);
+        Cluster cluster = metadataUpdater.getCluster();
+        Optional<Long> tableId = cluster.getTableId(tablePath);
         if (tableId.isPresent() && tableId.get() != tableBucket.getTableId()) {
+            if (cluster.getIndexMetadata(tableBucket.getTableId())
+                    .filter(index -> index.getMainTableId() == tableId.get())
+                    .isPresent()) {
+                return null;
+            }
             return new TableNotExistException(
                     String.format(
                             "Table '%s' (table id %d) has been dropped and re-created with table id %d.",

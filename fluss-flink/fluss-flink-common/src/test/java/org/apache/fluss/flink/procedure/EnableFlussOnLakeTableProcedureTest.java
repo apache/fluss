@@ -35,9 +35,9 @@ class EnableFlussOnLakeTableProcedureTest {
 
     @Test
     void testParseArguments() {
-        assertThat(EnableFlussOnLakeTableProcedure.parseTablePath(" db.table ", "default_db"))
+        assertThat(ProcedureBase.parseTablePath(" db.table ", "default_db"))
                 .isEqualTo(TablePath.of("db", "table"));
-        assertThat(EnableFlussOnLakeTableProcedure.parseTablePath(" table ", "default_db"))
+        assertThat(ProcedureBase.parseTablePath(" table ", "default_db"))
                 .isEqualTo(TablePath.of("default_db", "table"));
 
         Map<String, String> options =
@@ -52,8 +52,7 @@ class EnableFlussOnLakeTableProcedureTest {
     @NullAndEmptySource
     @ValueSource(strings = {".table", "database.", "database.table.extra", " "})
     void testRejectInvalidTablePath(String table) {
-        assertThatThrownBy(
-                        () -> EnableFlussOnLakeTableProcedure.parseTablePath(table, "default_db"))
+        assertThatThrownBy(() -> ProcedureBase.parseTablePath(table, "default_db"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

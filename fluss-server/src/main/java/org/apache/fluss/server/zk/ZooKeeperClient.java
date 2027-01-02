@@ -208,7 +208,7 @@ public class ZooKeeperClient implements AutoCloseable {
     private final CuratorFrameworkWithUnhandledErrorListener curatorFrameworkWrapper;
 
     private final CuratorFramework zkClient;
-    private final ZooKeeperOp zkOp;
+    final ZooKeeperOp zkOp;
     private final ZkSequenceIDCounter tableIdCounter;
     private final ZkSequenceIDCounter partitionIdCounter;
     private final ZkSequenceIDCounter writerIdCounter;
@@ -257,7 +257,7 @@ public class ZooKeeperClient implements AutoCloseable {
         }
     }
 
-    private <T> Optional<VersionedData<T>> getVersionedData(String path, Function<byte[], T> decode)
+    <T> Optional<VersionedData<T>> getVersionedData(String path, Function<byte[], T> decode)
             throws Exception {
         Stat stat = new Stat();
         return getDataWithStat(path, stat)

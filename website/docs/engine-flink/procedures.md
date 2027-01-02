@@ -691,6 +691,34 @@ CALL sys.cancel_rebalance();
 CALL sys.cancel_rebalance('rebalance-12345');
 ```
 
+## Index Procedures
+
+### drop_index
+
+Drop a [secondary index](../table-design/secondary-indexes.md) online. This requires `ALTER` permission on the table.
+
+**Syntax:**
+
+```sql
+CALL [catalog_name.]sys.drop_index(
+  `table` => 'STRING',
+  index_name => 'STRING'
+)
+```
+
+**Parameters:**
+
+- `table` (required): The table name in the default database or a qualified name such as `my_db.orders`.
+- `index_name` (required): The name of the secondary index to drop.
+
+**Returns:** An array with a single element `'success'`. The call fails if the table or index does not exist.
+
+**Example:**
+
+```sql title="Flink SQL"
+CALL sys.drop_index('my_db.orders', 'by_user_amount');
+```
+
 ## Partition Procedures
 
 Fluss provides procedures to inspect partition-level metadata of partitioned tables.

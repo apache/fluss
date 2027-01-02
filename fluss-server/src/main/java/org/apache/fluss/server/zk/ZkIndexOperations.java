@@ -49,9 +49,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Stateless ZooKeeper helpers for physical index registration transactions and batch reads. */
-final class ZkIndexOperations {
+public final class ZkIndexOperations {
     private ZkIndexOperations() {}
 
     static void registerTableWithIndexes(
@@ -156,6 +157,47 @@ final class ZkIndexOperations {
                     && client.tableExist(tablePath)) {
                 throw new TableAlreadyExistException(
                         "Table " + tablePath + " already exists.", failure);
+            }
+            throw failure;
+        }
+    }
+
+    /** Reads an index registration and its ZooKeeper version together. */
+    public static Optional<ZooKeeperClient.VersionedData<IndexRegistration>>
+            getIndexRegistrationWithVersion(ZooKeeperClient client, TablePath path, String name)
+                    throws Exception {
+        return client.getVersionedData(IndexZNode.path(path, name), IndexZNode::decode);
+    }
+
+    /** Publishes a schema and removes its dropped index registrations atomically. */
+    public static void dropIndexes(
+            ZooKeeperClient client,
+            TablePath tablePath,
+            int expectedTableZkVersion,
+            int nextSchemaId,
+            Schema nextSchema,
+            Map<String, Integer> indexZkVersions,
+            int coordinatorEpochVersion)
+            throws Exception {
+        List<CuratorOp> ops = new ArrayList<>();
+        ops.add(client.zkOp.checkOp(TableZNode.path(tablePath), expectedTableZkVersion));
+        ops.add(
+                client.zkOp.createOp(
+                        SchemaZNode.path(tablePath, nextSchemaId),
+                        SchemaZNode.encode(nextSchema),
+                        CreateMode.PERSISTENT));
+        for (Map.Entry<String, Integer> entry : indexZkVersions.entrySet()) {
+            ops.add(
+                    client.zkOp.deleteOp(
+                            IndexZNode.path(tablePath, entry.getKey()), entry.getValue()));
+        }
+        List<CuratorOp> requests = client.wrapRequestsWithEpochCheck(ops, coordinatorEpochVersion);
+        try {
+            client.getCuratorClient().transaction().forOperations(requests);
+        } catch (KeeperException.BadVersionException | KeeperException.NoNodeException failure) {
+            if (requests.size() > ops.size() && ZooKeeperClient.failedMultiOperation(failure, 0)) {
+                throw new CoordinatorEpochFencedException(
+                        "Coordinator changed while dropping indexes on " + tablePath + ".");
             }
             throw failure;
         }

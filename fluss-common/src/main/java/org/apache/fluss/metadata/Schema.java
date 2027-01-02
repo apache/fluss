@@ -38,6 +38,7 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -168,6 +169,15 @@ public final class Schema implements Serializable {
                         index ->
                                 index.getIndexType() == IndexType.SECONDARY
                                         && index.getVisibility() == IndexVisibility.SYNC);
+    }
+
+    /** Returns a copy of this schema without the named indexes. */
+    @Internal
+    public Schema withoutIndexes(Collection<String> indexNames) {
+        checkNotNull(indexNames, "indexNames");
+        Builder builder = Schema.newBuilder().fromSchema(this);
+        builder.indexes.removeIf(index -> indexNames.contains(index.getIndexName()));
+        return builder.build();
     }
 
     public RowType getRowType() {

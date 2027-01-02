@@ -70,6 +70,18 @@ Supply values in `lookupBy` order. Fluss first tries the full primary key, then 
 prefix that can route the lookup to a bucket, then a secondary index. If multiple indexes match
 the same set of columns, Fluss prefers `SYNC` over `ASYNC`.
 
+## Drop an index
+
+Use [`sys.drop_index`](../engine-flink/procedures.md#drop_index) in Flink SQL or `TableChange.dropIndex`
+in Java to drop a secondary index online without dropping the main table:
+
+```java
+admin.alterTable(path, Collections.singletonList(TableChange.dropIndex("by_user_amount")), false).get();
+```
+
+Online `DROP INDEX` requires `ALTER_TABLE` v2. You can drop multiple indexes in one call,
+but cannot combine index drops with other table changes.
+
 ## Visibility and compatibility
 
 `sync` waits for main-table write acknowledgement to cover synchronous index updates before completing.
