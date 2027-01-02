@@ -22,7 +22,7 @@ use crate::metadata::{PhysicalTablePath, TableBucket, TablePath};
 use crate::proto::MetadataResponse;
 use crate::rpc::from_pb_table_path;
 use crate::rpc::message::{GetTableRequest, UpdateMetadataRequest};
-use crate::rpc::{RpcClient, ServerConnection};
+use crate::rpc::{RpcClient, RpcError, ServerConnection};
 use crate::{PartitionId, TableId};
 use arc_swap::{ArcSwap, Guard};
 use log::{info, warn};
@@ -238,7 +238,7 @@ impl Metadata {
         )
         .await?;
         if let Some(target) = target.filter(|target| !target.is_available(&response)) {
-            return Err(crate::rpc::RpcError::ConnectionError(format!(
+            return Err(RpcError::ConnectionError(format!(
                 "Cluster metadata contains no {target:?}"
             ))
             .into());
@@ -258,7 +258,7 @@ impl Metadata {
             let connection = connections.get_connection(server).await?;
             connection.request(request).await
         };
-        tokio::time::timeout(timeout, requesting)
+        let response = tokio::time::timeout(timeout, requesting)
             .await
             .unwrap_or_else(|_| {
                 Err(Error::FlussAPIError {
@@ -266,7 +266,15 @@ impl Metadata {
                         "No metadata response from server {server:?} within {timeout:?}"
                     ))),
                 })
-            })
+            })?;
+        // A tablet server that has just started knows neither the coordinator nor any tablet server.
+        if response.coordinator_server.is_none() && response.tablet_servers.is_empty() {
+            return Err(RpcError::ConnectionError(format!(
+                "Server {server:?} doesn't know the cluster yet"
+            ))
+            .into());
+        }
+        Ok(response)
     }
 
     pub(super) async fn refresh_table_routing(
@@ -450,29 +458,22 @@ impl Metadata {
         physical_table_paths: &HashSet<&Arc<PhysicalTablePath>>,
         partition_ids: Vec<i64>,
     ) -> Result<()> {
-        if let Some(response) = self
+        let response = self
             .fetch_tables_metadata(table_paths, physical_table_paths, partition_ids)
-            .await?
-        {
-            self.update(response).await?;
-        }
-        Ok(())
+            .await?;
+        self.update(response).await
     }
 
     /// Updates lookup routing and returns the tables omitted from a successful response, which the
-    /// server does for tables the client may not describe, even if they are cached. A refresh
-    /// through the bootstrap servers only discovers servers, so it reports no table as omitted.
+    /// server does for tables the client may not describe, even if they are cached.
     pub(crate) async fn update_lookup_metadata(
         &self,
         table_paths: &HashSet<&TablePath>,
         partition_ids: Vec<PartitionId>,
     ) -> Result<HashSet<TablePath>> {
-        let Some(response) = self
+        let response = self
             .fetch_tables_metadata(table_paths, &HashSet::new(), partition_ids)
-            .await?
-        else {
-            return Ok(HashSet::new());
-        };
+            .await?;
         let returned_tables: HashSet<TablePath> = response
             .table_metadata
             .iter()
@@ -492,7 +493,7 @@ impl Metadata {
         table_paths: &HashSet<&TablePath>,
         physical_table_paths: &HashSet<&Arc<PhysicalTablePath>>,
         partition_ids: Vec<PartitionId>,
-    ) -> Result<Option<MetadataResponse>> {
+    ) -> Result<MetadataResponse> {
         let server = match self.server_for_refresh() {
             Some(s) => s,
             None => {
@@ -509,7 +510,11 @@ impl Metadata {
                 // The response lists only servers, so keep the cached tables: writers look them up
                 // on every record.
                 self.update(nodes).await?;
-                return Ok(None);
+                self.server_for_refresh().ok_or_else(|| {
+                    RpcError::ConnectionError(
+                        "No available tablet server to update metadata".into(),
+                    )
+                })?
             }
         };
 
@@ -519,12 +524,13 @@ impl Metadata {
             UpdateMetadataRequest::new(table_paths, physical_table_paths, partition_ids),
             self.request_timeout,
         )
-        .await
-        .map(Some);
+        .await;
         if let Err(err) = &result {
             // A schema that is not visible yet does not make the server unavailable for other
             // tables, or for the individual requests used to isolate a failed combined refresh.
-            if err.is_retriable() && err.api_error() != Some(FlussError::SchemaNotExist) {
+            if GatewayTarget::needs_refresh(err)
+                && err.api_error() != Some(FlussError::SchemaNotExist)
+            {
                 self.unavailable_tablet_servers
                     .write()
                     .insert(server.clone());
@@ -1112,14 +1118,23 @@ mod tests {
             assert!(!changes.has_changed().unwrap());
         }
 
-        let server = tokio::spawn(serve_metadata(
-            listener,
-            Ok(server_metadata(&[1, 2, 3], address.port())),
-        ));
-        metadata
-            .update_tables_metadata(&HashSet::new(), &HashSet::new(), vec![])
-            .await
-            .unwrap();
+        let nodes = server_metadata(&[1, 2, 3], address.port());
+        let server = tokio::spawn(async move {
+            // The bootstrap server lists only servers, then a tablet server returns the table.
+            let table = MetadataResponse {
+                table_metadata: vec![pb_table_metadata("t", 1, false, vec![])],
+                ..nodes.clone()
+            };
+            for response in [nodes, table] {
+                let mut stream =
+                    accept_handshake(&listener, ServerType::TabletServer, &[ApiKey::MetaData])
+                        .await;
+                serve_success(&mut stream, ApiKey::MetaData, &response).await;
+            }
+        });
+        let table_path = TablePath::new("db", "t");
+        metadata.update_table_metadata(&table_path).await.unwrap();
+        assert_eq!(metadata.get_cluster().get_table_id(&table_path), Some(1));
         server.await.unwrap();
         assert!(metadata.unavailable_tablet_servers.read().is_empty());
         for id in 1..=3 {
@@ -1129,7 +1144,7 @@ mod tests {
             );
         }
         assert!(changes.has_changed().unwrap());
-        assert_eq!(*changes.borrow_and_update(), 1);
+        assert_eq!(*changes.borrow_and_update(), 2);
     }
 
     #[tokio::test]
@@ -1139,16 +1154,18 @@ mod tests {
             Arc::new(table_path.clone()),
             Some("p1".to_string()),
         ));
-        let cached = pb_metadata_response(
-            vec![pb_table_metadata("t", 1, true, vec![])],
-            vec![PbPartitionMetadata {
+        // None of the tablet servers can be reached, also after the bootstrap response.
+        let cached = MetadataResponse {
+            table_metadata: vec![pb_table_metadata("t", 1, true, vec![])],
+            partition_metadata: vec![PbPartitionMetadata {
                 table_id: 1,
                 partition_name: "p1".to_string(),
                 partition_id: 10,
                 bucket_metadata: vec![pb_bucket(0)],
                 bucket_count: Some(4),
             }],
-        );
+            ..server_metadata(&[1], 0)
+        };
         let same_address = cached.tablet_servers.clone();
         let new_address = server_metadata(&[1], 1).tablet_servers;
         // (tablet servers in the bootstrap response, leader afterwards)
@@ -1162,15 +1179,17 @@ mod tests {
             metadata.bootstrap = listener.local_addr().unwrap().to_string().into();
             metadata.unavailable_tablet_servers.write().insert(failed);
             let response = MetadataResponse {
+                coordinator_server: Some(PbServerNode::default()),
                 tablet_servers,
                 ..Default::default()
             };
             let server = tokio::spawn(serve_metadata(listener, Ok(response)));
 
-            metadata
+            let error = metadata
                 .update_physical_table_metadata(&[Arc::clone(&partition_path)])
                 .await
-                .unwrap();
+                .unwrap_err();
+            assert!(error.is_retriable());
             server.await.unwrap();
 
             let cluster = metadata.get_cluster();
@@ -1208,6 +1227,28 @@ mod tests {
                 result.is_retriable()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn table_refresh_rejects_a_starting_tablet() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Metadata::new_for_test(cluster.clone());
+        // It can read the table from ZooKeeper before it knows any server.
+        let response = MetadataResponse {
+            table_metadata: vec![pb_table_metadata("t", 1, false, vec![])],
+            ..Default::default()
+        };
+        let server = tokio::spawn(serve_metadata(listener, Ok(response)));
+        let error = metadata
+            .update_table_metadata(&TablePath::new("db", "t"))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.is_retriable());
+        assert!(Arc::ptr_eq(&metadata.get_cluster(), &cluster));
+        assert_eq!(unavailable_ids(&metadata), HashSet::from([1]));
     }
 
     #[tokio::test]

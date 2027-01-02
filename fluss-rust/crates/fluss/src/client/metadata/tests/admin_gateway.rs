@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use crate::client::FlussAdmin;
+use crate::client::{FlussAdmin, FlussConnection};
 use crate::proto::{DatabaseExistsResponse, DropDatabaseResponse, ListPartitionInfosResponse};
 use ApiKey::{DatabaseExists, DropDatabase, ListDatabases, ListPartitionInfos, MetaData};
 use ServerType::{CoordinatorServer, TabletServer};
@@ -40,6 +40,12 @@ fn admin(nodes: MetadataResponse, bootstrap: &str) -> FlussAdmin {
     FlussAdmin::new(metadata.connections.clone(), metadata)
 }
 
+fn connection(cached: MetadataResponse, bootstrap: &str) -> FlussConnection {
+    let cluster = Cluster::from_metadata_response(cached, None).unwrap();
+    let metadata = Metadata::new_for_test(Arc::new(cluster)).with_bootstrap(bootstrap);
+    FlussConnection::new_for_test(Arc::new(metadata))
+}
+
 async fn exchange<T>(server: impl Future<Output = ()>, client: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(server, client).1
@@ -57,6 +63,32 @@ async fn read_any_request(stream: &mut TcpStream) -> Option<(ApiKey, Vec<u8>)> {
     let mut reply = vec![0];
     reply.extend_from_slice(&request[4..8]);
     Some((api_key, reply))
+}
+
+/// Serves any number of connections and requests.
+async fn serve_all(
+    listener: TcpListener,
+    answer: impl Fn(ApiKey) -> std::result::Result<Vec<u8>, FlussError>,
+) {
+    use futures::{StreamExt, stream};
+
+    stream::repeat(())
+        .then(|()| accept_handshake(&listener, TabletServer, &[MetaData, DatabaseExists]))
+        .for_each_concurrent(None, |mut stream| {
+            let answer = &answer;
+            async move {
+                while let Some((api_key, mut reply)) = read_any_request(&mut stream).await {
+                    match answer(api_key) {
+                        Ok(body) => {
+                            reply.extend(body);
+                            write_reply(&mut stream, &reply).await;
+                        }
+                        Err(error) => reply_error(&mut stream, reply, error).await,
+                    }
+                }
+            }
+        })
+        .await;
 }
 
 async fn reply_error(stream: &mut TcpStream, mut reply: Vec<u8>, error: FlussError) {
@@ -143,6 +175,120 @@ async fn node_discovery_reconnects_to_a_failed_bootstrap_address() {
         admin.get_server_nodes().await.unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn node_discovery_skips_a_starting_tablet() {
+    let tablet = listen().await;
+    let bootstrap = listen().await;
+    let nodes = MetadataResponse {
+        coordinator_server: Some(node(&bootstrap)),
+        ..server_metadata(&[1], tablet.local_addr().unwrap().port())
+    };
+    let addresses = format!(
+        "{},{}",
+        tablet.local_addr().unwrap(),
+        bootstrap.local_addr().unwrap()
+    );
+    let admin = admin(nodes.clone(), &addresses);
+    let server = async {
+        // Asked as a known server, then as the first bootstrap address.
+        for _ in 0..2 {
+            let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
+            serve_success(&mut ts, MetaData, &MetadataResponse::default()).await;
+        }
+        serve_metadata_as(bootstrap, CoordinatorServer, Ok(nodes)).await;
+    };
+    let discovered = exchange(server, admin.get_server_nodes()).await.unwrap();
+    assert_eq!(discovered.len(), 2);
+}
+
+#[tokio::test]
+async fn get_table_retries_a_starting_tablet() {
+    let tablet = listen().await;
+    let nodes = MetadataResponse {
+        coordinator_server: Some(node(&tablet)),
+        ..server_metadata(&[1], tablet.local_addr().unwrap().port())
+    };
+    let table = pb_table_metadata("t", 1, false, vec![]);
+    let address = tablet.local_addr().unwrap().to_string();
+    let connection = connection(nodes.clone(), &address);
+    let server = async {
+        let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
+        // Until it has started, the tablet knows the table but no servers.
+        let starting = MetadataResponse {
+            table_metadata: vec![table.clone()],
+            ..Default::default()
+        };
+        let started = MetadataResponse {
+            table_metadata: vec![table],
+            ..nodes.clone()
+        };
+        serve_success(&mut ts, MetaData, &starting).await;
+        // The bootstrap address has its own connection.
+        serve_metadata_as(tablet, TabletServer, Ok(nodes)).await;
+        serve_success(&mut ts, MetaData, &started).await;
+    };
+    let path = TablePath::new("db", "t");
+    let table = exchange(server, connection.get_table(&path)).await.unwrap();
+    assert_eq!(table.get_table_info().table_id, 1);
+}
+
+#[tokio::test]
+async fn get_table_finds_a_moved_tablet() {
+    // The old address belongs to a stale tablet server or to another server by now.
+    for old_type in [TabletServer, CoordinatorServer] {
+        let old = listen().await;
+        let bootstrap = listen().await;
+        let tablet = listen().await;
+        let address = bootstrap.local_addr().unwrap().to_string();
+        let cached = server_metadata(&[1], old.local_addr().unwrap().port());
+        let connection = connection(cached, &address);
+        let server = async {
+            let mut stale = accept_handshake(&old, old_type.clone(), &[MetaData]).await;
+            if old_type == TabletServer {
+                serve_error(&mut stale, MetaData, FlussError::RequestTimeOut).await;
+            }
+            let nodes = MetadataResponse {
+                coordinator_server: Some(node(&bootstrap)),
+                ..server_metadata(&[1], tablet.local_addr().unwrap().port())
+            };
+            let table = MetadataResponse {
+                table_metadata: vec![pb_table_metadata("t", 1, false, vec![])],
+                ..nodes.clone()
+            };
+            serve_metadata_as(bootstrap, CoordinatorServer, Ok(nodes)).await;
+            serve_metadata_as(tablet, TabletServer, Ok(table)).await;
+        };
+        let path = TablePath::new("db", "t");
+        exchange(server, connection.get_table(&path)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn get_table_drops_leaders_when_no_tablet_is_left() {
+    let bootstrap = listen().await;
+    let cached = MetadataResponse {
+        table_metadata: vec![pb_table_metadata("t", 1, false, vec![pb_bucket(0)])],
+        ..server_metadata(&[1], 0)
+    };
+    let connection = connection(cached, &bootstrap.local_addr().unwrap().to_string());
+    let nodes = MetadataResponse {
+        coordinator_server: Some(node(&bootstrap)),
+        ..Default::default()
+    };
+    let server = serve_all(bootstrap, |_| Ok(nodes.encode_to_vec()));
+    let path = TablePath::new("db", "t");
+    let result = tokio::select! {
+        _ = server => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(5), connection.get_table(&path)) => {
+            result.unwrap()
+        }
+    };
+    assert!(result.err().unwrap().is_retriable());
+    let cluster = connection.get_metadata().get_cluster();
+    assert!(cluster.get_table(&path).is_ok());
+    assert!(cluster.leader_for(&TableBucket::new(1, 0)).is_none());
 }
 
 #[tokio::test]
