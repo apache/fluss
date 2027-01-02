@@ -25,6 +25,8 @@ import org.apache.fluss.row.TimestampNtz;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link ColumnarArray}. */
@@ -123,12 +125,14 @@ public class ColumnarArrayTest {
 
     @Test
     public void testGetChar() {
-        String[] values = {"hello", "world"};
+        // the values are not padded, and the length counts characters, not bytes
+        String[] values = {"hello", "hi", "h\u00e9llo"};
         TestBytesColumnVector columnVector = new TestBytesColumnVector(values);
-        ColumnarArray columnarArray = new ColumnarArray(columnVector, 0, 2);
+        ColumnarArray columnarArray = new ColumnarArray(columnVector, 0, 3);
 
         assertThat(columnarArray.getChar(0, 5)).isEqualTo(BinaryString.fromString("hello"));
-        assertThat(columnarArray.getChar(1, 5)).isEqualTo(BinaryString.fromString("world"));
+        assertThat(columnarArray.getChar(1, 5)).isEqualTo(BinaryString.fromString("hi"));
+        assertThat(columnarArray.getChar(2, 5)).isEqualTo(BinaryString.fromString("h\u00e9llo"));
     }
 
     @Test
@@ -510,7 +514,7 @@ public class ColumnarArrayTest {
         TestBytesColumnVector(String[] stringValues) {
             this.values = new Bytes[stringValues.length];
             for (int i = 0; i < stringValues.length; i++) {
-                byte[] bytes = stringValues[i].getBytes();
+                byte[] bytes = stringValues[i].getBytes(StandardCharsets.UTF_8);
                 this.values[i] = new Bytes(bytes, 0, bytes.length);
             }
             this.nulls = new boolean[stringValues.length];

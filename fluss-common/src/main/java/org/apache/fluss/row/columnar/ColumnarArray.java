@@ -93,8 +93,7 @@ public final class ColumnarArray implements InternalArray, Serializable {
 
     @Override
     public BinaryString getChar(int pos, int length) {
-        BytesColumnVector.Bytes byteArray = getByteArray(pos);
-        return BinaryString.fromBytes(byteArray.data, byteArray.offset, length);
+        return getString(pos);
     }
 
     @Override
