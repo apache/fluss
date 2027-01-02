@@ -108,9 +108,11 @@ Key behavior for data retention with Union Read:
 | Apache Flink | ✅ | ✅ Via `$lake` suffix for Paimon/Iceberg; use native catalog for Hudi-only reads |
 | Apache Spark | ✅ | ✅ Via native lake connectors |
 | Trino | ❌ | ✅ Via native lake connectors |
-| StarRocks | ❌ | ✅ Via native lake connectors |
+| StarRocks | ✅ StarRocks 4.2+ (Paimon lake storage, experimental) | ✅ Via `$lake` suffix on log tables (Paimon) or native lake connectors |
 
 For Spark union read usage, see [Spark - Reads](../engine-spark/reads.md#lake-enabled-tables-union-read).
+
+For StarRocks union read usage, see the [StarRocks Fluss Catalog documentation](https://docs.starrocks.io/docs/data_source/catalog/fluss_catalog/). StarRocks 4.2+ supports union read for both primary-key and log tables tiered to Apache Paimon (currently experimental), as well as `$lake` (lake-only) and `$rt` (real-time-only) suffixes on log tables.
 
 External engines can access the tiered lake data directly through native lake format connectors. See the specific data lake format documentation for examples:
 - [Paimon - Reading with other Engines](datalake-formats/paimon.md#reading-with-other-engines)
