@@ -2270,9 +2270,12 @@ impl LogFetcher {
             // (similar to Java's downloadFuture.onComplete)
             // This must be done before creating RemotePendingFetch to avoid move issues
             let table_bucket = table_bucket.clone();
-            let log_fetch_buffer_clone = log_fetch_buffer.clone();
+            // The buffer owns the download, so its callback must not keep the buffer alive.
+            let log_fetch_buffer_ref = Arc::downgrade(&log_fetch_buffer);
             download_future.on_complete(move || {
-                log_fetch_buffer_clone.try_complete(&table_bucket);
+                if let Some(log_fetch_buffer) = log_fetch_buffer_ref.upgrade() {
+                    log_fetch_buffer.try_complete(&table_bucket);
+                }
             });
 
             let pending_fetch = RemotePendingFetch::new(
@@ -5238,6 +5241,39 @@ mod tests {
         assert!(buffer_ref.upgrade().is_none());
         assert!(downloader_ref.upgrade().is_none());
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_fetcher_releases_the_buffer_of_unfinished_downloads() -> Result<()> {
+        let fetcher = fetcher_for_port(0, Arc::new(RpcClient::new()))?;
+        let buffer_ref = Arc::downgrade(&fetcher.log_fetch_buffer);
+        let table_bucket = TableBucket::new(1, 0);
+        let remote_fetch_info = RemoteLogFetchInfo {
+            remote_log_tablet_dir: "unused".to_string(),
+            partition_name: None,
+            remote_log_segments: vec![RemoteLogSegment {
+                segment_id: "unfinished".to_string(),
+                start_offset: 0,
+                end_offset: 1,
+                size_in_bytes: 0,
+                table_bucket: table_bucket.clone(),
+                max_timestamp: 0,
+            }],
+            first_start_pos: 0,
+        };
+        LogFetcher::pending_remote_fetches(
+            fetcher.remote_log_downloader.clone(),
+            fetcher.log_fetch_buffer.clone(),
+            fetcher.resolver.clone(),
+            &table_bucket,
+            remote_fetch_info,
+            0,
+            1,
+        );
+
+        drop(fetcher);
+        assert!(buffer_ref.upgrade().is_none());
         Ok(())
     }
 
