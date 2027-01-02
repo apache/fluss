@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.utils;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
@@ -288,12 +289,26 @@ public class PushdownUtils {
                         projectedFields,
                         false,
                         historicalPartitionFallbackEnabled);
+        return querySingleRow(lookupFunction, lookupRow);
+    }
+
+    @VisibleForTesting
+    static Collection<RowData> querySingleRow(
+            LookupFunction lookupFunction, GenericRowData lookupRow) {
         try {
             // it's fine to pass null here, as we don't use it in it
             lookupFunction.open(null);
             return lookupFunction.lookup(lookupRow);
         } catch (Exception e) {
             throw new FlussRuntimeException(e);
+        } finally {
+            // FlinkLookupFunction returns a fully materialized list, so it is safe to
+            // close the function (and its connection) before returning
+            try {
+                lookupFunction.close();
+            } catch (Exception e) {
+                LOG.warn("Failed to close lookup function after querying a single row.", e);
+            }
         }
     }
 
