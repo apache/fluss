@@ -49,6 +49,12 @@ public class ArrowMapWriter extends ArrowFieldWriter {
         InternalArray keyArray = map.keyArray();
         InternalArray valueArray = map.valueArray();
 
+        for (int i = 0; i < map.size(); i++) {
+            if (keyArray.isNullAt(i)) {
+                throw new IllegalArgumentException("MAP keys cannot be null");
+            }
+        }
+
         mapVector.startNewValue(rowIndex);
         for (int i = 0; i < map.size(); i++) {
             int fieldIndex = offset + i;
