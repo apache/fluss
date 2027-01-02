@@ -3140,14 +3140,14 @@ mod table_test {
         row0.set_field(17, arr_ts_ltz_0);
         let arr_decimal_0 = {
             let mut w = FlussArrayWriter::new(2, &DataTypes::decimal(10, 2));
-            w.write_decimal(0, &dec, 10);
+            w.write_decimal(0, &dec, 10).expect("dec");
             w.set_null_at(1);
             w.complete().expect("arr_decimal_0")
         };
         row0.set_field(18, arr_decimal_0);
         let arr_decimal_big_0 = {
             let mut w = FlussArrayWriter::new(1, &DataTypes::decimal(22, 5));
-            w.write_decimal(0, &dec_big, 22);
+            w.write_decimal(0, &dec_big, 22).expect("dec_big");
             w.complete().expect("arr_decimal_big_0")
         };
         row0.set_field(19, arr_decimal_big_0);

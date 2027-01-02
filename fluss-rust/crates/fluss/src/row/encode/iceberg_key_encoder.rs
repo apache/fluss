@@ -74,7 +74,7 @@ impl KeyEncoder for IcebergKeyEncoder {
             });
         }
         self.field_encoder
-            .write_value(&mut self.writer, 0, &datum)?;
+            .write_key_value(&mut self.writer, 0, &datum)?;
 
         Ok(self.writer.to_bytes())
     }

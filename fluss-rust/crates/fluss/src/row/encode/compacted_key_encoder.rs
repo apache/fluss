@@ -98,7 +98,7 @@ impl KeyEncoder for CompactedKeyEncoder {
                         message: format!("Cannot encode key with null value at position: {pos:?}"),
                     });
                 }
-                value => field_encoder.write_value(&mut self.compacted_encoder, pos, value)?,
+                value => field_encoder.write_key_value(&mut self.compacted_encoder, pos, value)?,
             }
         }
 

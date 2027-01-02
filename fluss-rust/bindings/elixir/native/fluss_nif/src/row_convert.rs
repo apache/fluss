@@ -567,7 +567,9 @@ pub fn write_datum_into_array(
         Datum::Blob(v) => writer.write_binary_bytes(i, v.as_ref()),
         Datum::Decimal(v) => {
             if let DataType::Decimal(dt) = element_type {
-                writer.write_decimal(i, &v, dt.precision());
+                writer
+                    .write_decimal(i, &v, dt.precision())
+                    .map_err(|e| e.to_string())?;
             }
         }
         Datum::Date(v) => writer.write_date(i, v),

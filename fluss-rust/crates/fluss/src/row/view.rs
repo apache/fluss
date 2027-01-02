@@ -299,7 +299,7 @@ fn write_view_elements_into(
             DataType::Variant(_) => writer.write_binary_bytes(i, &view.get_variant(i)?.to_bytes()?),
             DataType::Decimal(d) => {
                 let dec = view.get_decimal(i, d.precision() as usize, d.scale() as usize)?;
-                writer.write_decimal(i, &dec, d.precision());
+                writer.write_decimal(i, &dec, d.precision())?;
             }
             DataType::Date(_) => writer.write_date(i, view.get_date(i)?),
             DataType::Time(_) => writer.write_time(i, view.get_time(i)?),

@@ -546,6 +546,8 @@ pub struct FlussArrayWriter {
     num_elements: usize,
     // Some(_) only when constructed with a DataType::Row(_) element type.
     row_accessors: Option<Vec<RowFieldAccessor>>,
+    // Some(_) only when constructed with a DataType::Decimal(_) element type.
+    decimal_scale: Option<u32>,
 }
 
 impl FlussArrayWriter {
@@ -559,18 +561,23 @@ impl FlussArrayWriter {
             ),
             _ => None,
         };
-        Self::with_state(num_elements, element_size, row_accessors)
+        let decimal_scale = match element_type {
+            DataType::Decimal(d) => Some(d.scale()),
+            _ => None,
+        };
+        Self::with_state(num_elements, element_size, row_accessors, decimal_scale)
     }
 
     /// Creates a new writer with an explicit element size (in bytes). Does not support `write_row`.
     pub fn with_element_size(num_elements: usize, element_size: usize) -> Self {
-        Self::with_state(num_elements, element_size, None)
+        Self::with_state(num_elements, element_size, None, None)
     }
 
     fn with_state(
         num_elements: usize,
         element_size: usize,
         row_accessors: Option<Vec<RowFieldAccessor>>,
+        decimal_scale: Option<u32>,
     ) -> Self {
         let header_in_bytes = calculate_header_in_bytes(num_elements);
         let fixed_size = round_to_nearest_word(header_in_bytes + element_size * num_elements);
@@ -587,6 +594,7 @@ impl FlussArrayWriter {
             cursor: fixed_size,
             num_elements,
             row_accessors,
+            decimal_scale,
         }
     }
 
@@ -657,14 +665,18 @@ impl FlussArrayWriter {
         self.write_bytes_internal(pos, value);
     }
 
-    pub fn write_decimal(&mut self, pos: usize, value: &Decimal, precision: u32) {
+    /// Writes a decimal at `pos`, rescaled to the element type's scale. Extra
+    /// fraction digits are rounded HALF_UP.
+    ///
+    /// A writer from [`with_element_size`](Self::with_element_size) doesn't know the
+    /// scale, so there the value must already have the right one.
+    ///
+    /// # Errors
+    /// Returns an error if the value has more than `precision` digits.
+    pub fn write_decimal(&mut self, pos: usize, value: &Decimal, precision: u32) -> Result<()> {
+        let value = value.rescale(precision, self.decimal_scale.unwrap_or(value.scale()))?;
         if Decimal::is_compact_precision(precision) {
-            self.write_long(
-                pos,
-                value
-                    .to_unscaled_long()
-                    .expect("Decimal should fit in i64 for compact precision"),
-            );
+            self.write_long(pos, value.to_unscaled_long()?);
         } else {
             // Java reserves a fixed 16 bytes here for both rows and arrays, so
             // matching it keeps our arrays byte-identical to Java's.
@@ -675,6 +687,7 @@ impl FlussArrayWriter {
             );
             self.write_long(pos, slot);
         }
+        Ok(())
     }
 
     pub fn write_date(&mut self, pos: usize, value: Date) {
@@ -854,7 +867,7 @@ mod tests {
         for pos in 0..2 {
             let value = Decimal::from_big_decimal(BigDecimal::from_str("1.5").unwrap(), 22, 5)
                 .expect("decimal");
-            writer.write_decimal(pos, &value, 22);
+            writer.write_decimal(pos, &value, 22).expect("write");
         }
         let array = writer.complete().expect("array");
 
@@ -878,6 +891,63 @@ mod tests {
         let (first, _) = array.get_offset_and_size(0).expect("first slot");
         let (second, _) = array.get_offset_and_size(1).expect("second slot");
         assert_eq!(second - first, 16);
+    }
+
+    #[test]
+    fn decimals_are_rescaled_to_the_element_type() {
+        use crate::row::binary_map::FlussMapWriter;
+
+        // 12.5 and -12.345 with scales of their own, for compact and non-compact columns.
+        let positive = Decimal::from_unscaled_long(125, 3, 1).unwrap();
+        let negative = Decimal::from_unscaled_long(-12_345, 5, 3).unwrap();
+        let too_long = Decimal::from_unscaled_long(1_234_567_890_123_456, 16, 0).unwrap();
+
+        for precision in [10, 25] {
+            let decimal_type = DataTypes::decimal(precision, 2);
+            let check = |array: &FlussArray| {
+                let read = |pos| array.get_decimal(pos, precision, 2).unwrap().to_string();
+                assert_eq!((read(0), read(1)), ("12.50".into(), "-12.35".into()));
+            };
+
+            let mut writer = FlussArrayWriter::new(3, &decimal_type);
+            writer.write_decimal(0, &positive, precision).unwrap();
+            writer.write_decimal(1, &negative, precision).unwrap();
+            writer.set_null_at(2);
+            let array = writer.complete().unwrap();
+            check(&array);
+            assert!(array.is_null_at(2));
+
+            let mut writer = FlussMapWriter::new(2, &decimal_type, &decimal_type);
+            for value in [&positive, &negative] {
+                let value = Datum::Decimal(value.clone());
+                writer.write_entry(value.clone(), value).unwrap();
+            }
+            let map = writer.complete().unwrap();
+            check(map.key_array());
+            check(map.value_array());
+
+            let row_type = DataTypes::row(vec![DataField::new("d", decimal_type, None)]);
+            let mut writer = FlussArrayWriter::new(1, &row_type);
+            let row = GenericRow::from_data(vec![Datum::Decimal(positive.clone())]);
+            writer.write_row(0, &row).unwrap();
+            let array = writer.complete().unwrap();
+            let DataType::Row(row_type) = &row_type else {
+                unreachable!()
+            };
+            let row = array.get_row(0, row_type).unwrap();
+            let read = row.get_decimal(0, precision as usize, 2).unwrap();
+            assert_eq!(read.to_string(), "12.50");
+        }
+
+        let decimal_type = DataTypes::decimal(10, 2);
+        let mut writer = FlussArrayWriter::new(1, &decimal_type);
+        assert!(writer.write_decimal(0, &too_long, 10).is_err());
+        let mut writer = FlussMapWriter::new(1, &DataTypes::int(), &decimal_type);
+        assert!(
+            writer
+                .write_entry(1.into(), Datum::Decimal(too_long))
+                .is_err()
+        );
     }
 
     #[test]
