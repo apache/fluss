@@ -413,6 +413,7 @@ mod tests {
     use super::*;
     use crate::client::{FlussAdmin, Metadata};
     use crate::config::Config;
+    use crate::error::Error;
     use crate::metadata::{DataTypes, Schema, TableDescriptor};
     use crate::rpc::RpcClient;
     use crate::test_utils::build_cluster;
@@ -474,5 +475,35 @@ mod tests {
             client.close(Duration::from_secs(1)).await?;
         }
         Ok(())
+    }
+    #[tokio::test]
+    async fn hudi_tables_accept_appends_without_a_bucket_key() -> Result<()> {
+        let table_path = TablePath::new("db", "hudi");
+        let metadata = Arc::new(Metadata::new_for_test(Arc::new(build_cluster(
+            &table_path,
+            1,
+            2,
+        ))));
+        let admin = Arc::new(FlussAdmin::new(
+            Arc::new(RpcClient::new()),
+            metadata.clone(),
+        ));
+        let client = Arc::new(WriterClient::new(Config::default(), metadata, admin)?);
+        let create_writer = |bucket_keys: Vec<String>| {
+            let descriptor = TableDescriptor::builder()
+                .schema(Schema::builder().column("id", DataTypes::int()).build()?)
+                .distributed_by(Some(2), bucket_keys)
+                .property("table.datalake.format", "hudi")
+                .build()?;
+            let table_info = Arc::new(TableInfo::of(table_path.clone(), 1, 1, descriptor, 0, 0));
+            TableAppend::new(table_path.clone(), table_info, client.clone()).create_writer()
+        };
+
+        create_writer(vec![])?;
+        assert!(matches!(
+            create_writer(vec!["id".to_string()]).err(),
+            Some(Error::UnsupportedOperation { message }) if message.contains("'hudi'")
+        ));
+        client.close(Duration::from_secs(1)).await
     }
 }
