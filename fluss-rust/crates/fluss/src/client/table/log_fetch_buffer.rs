@@ -256,6 +256,8 @@ impl LogFetchBuffer {
                             Err(e) => {
                                 pending_error = Some((e, fetch_offset));
                                 has_completed = true;
+                                // Pending fetches keep a bucket from being fetched again.
+                                pendings.clear();
                                 break;
                             }
                         }
@@ -1944,6 +1946,24 @@ mod tests {
         let mut completed = buffer.poll().expect("completed fetch");
         assert_eq!(completed.next_fetch_offset(), 5);
         assert!(completed.take_error().is_some());
+    }
+
+    #[test]
+    fn failed_fetch_discards_later_pending_fetches() {
+        let buffer = LogFetchBuffer::new(test_resolver().unwrap());
+        let table_bucket = TableBucket::new(1, 0);
+        for _ in 0..2 {
+            buffer.pend(Box::new(ErrorPendingFetch {
+                table_bucket: table_bucket.clone(),
+            }));
+        }
+
+        buffer.try_complete(&table_bucket);
+
+        let mut failed = buffer.poll().expect("completed fetch");
+        assert!(failed.take_error().is_some());
+        // Nothing is left that keeps the bucket from being fetched again.
+        assert!(buffer.buffered_buckets().is_empty());
     }
 
     #[tokio::test]
