@@ -883,12 +883,10 @@ class UpsertPlanner(
               SparkPartitionPredicate
                 .matchesPartition(tableInfo, partitionValues, partitionPredicate)
             ) {
-              buckets.flatMap {
-                bucketId =>
+              splitsByBucket.toSeq.sortBy(_._1).flatMap {
+                case (bucketId, splits) =>
                   val tableBucket = new TableBucket(tableId, -1, bucketId)
-                  splitsByBucket.getOrElse(bucketId, Seq.empty).map {
-                    lakeSplit => FlussLakeInputPartition(tableBucket, lakeSplit)
-                  }
+                  splits.map(lakeSplit => FlussLakeInputPartition(tableBucket, lakeSplit))
               }
             } else {
               Seq.empty

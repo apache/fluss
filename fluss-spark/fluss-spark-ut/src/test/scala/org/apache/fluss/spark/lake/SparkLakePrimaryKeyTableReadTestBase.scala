@@ -18,7 +18,7 @@
 package org.apache.fluss.spark.lake
 
 import org.apache.fluss.config.{ConfigOptions, Configuration}
-import org.apache.fluss.metadata.{DataLakeFormat, TableBucketSnapshot}
+import org.apache.fluss.metadata.{DataLakeFormat, PartitionSpec, TableBucketSnapshot, TableChange}
 import org.apache.fluss.spark.SparkConnectorOptions.{BUCKET_NUMBER, PRIMARY_KEY}
 import org.apache.fluss.spark.read.FlussMetrics
 import org.apache.fluss.spark.read.FlussUpsertInputPartition
@@ -27,6 +27,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 import java.nio.file.Files
+import java.util.Collections
 
 /**
  * Base class for lake-enabled primary key table read tests. Subclasses provide the lake format
@@ -570,6 +571,40 @@ abstract class SparkLakePrimaryKeyTableReadTestBase extends SparkLakeTableReadTe
 
 @SparkLakeTest
 class SparkLakePaimonPrimaryKeyTableReadTest extends SparkLakePrimaryKeyTableReadTestBase {
+
+  test("read all lake-only buckets after lowering the table bucket count") {
+    val tableName = scopedTableName("old_bucket_layout")
+    val table = s"$DEFAULT_DATABASE.$tableName"
+    withTable(tableName) {
+      sql(s"""CREATE TABLE $table (id INT, dt STRING)
+             |PARTITIONED BY (dt)
+             |TBLPROPERTIES (
+             |  'table.datalake.enabled' = 'true',
+             |  'table.datalake.freshness' = '1s',
+             |  'primary.key' = 'id,dt',
+             |  'bucket.num' = '4')
+             |""".stripMargin)
+      val ids = (1 to 20).toList
+      val values = ids.map(id => s"($id, 'old')").mkString(", ")
+      sql(s"INSERT INTO $table VALUES $values")
+      tierToLake(tableName)
+
+      val path = createTablePath(tableName)
+      admin
+        .dropPartition(path, new PartitionSpec(Collections.singletonMap("dt", "old")), false)
+        .get()
+      assert(admin.listPartitionInfos(path).get().isEmpty)
+      def readIds(): List[Int] =
+        sql(s"SELECT id FROM $table").collect().map(_.getInt(0)).sorted.toList
+      assert(readIds() == ids)
+
+      admin
+        .alterTable(path, Collections.singletonList(TableChange.modifyBucketCount(1)), false)
+        .get()
+      assert(admin.getTableInfo(path).get().getNumBuckets == 1)
+      assert(readIds() == ids)
+    }
+  }
 
   override protected def dataLakeFormat: DataLakeFormat = DataLakeFormat.PAIMON
 
