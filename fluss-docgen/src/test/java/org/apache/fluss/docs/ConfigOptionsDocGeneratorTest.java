@@ -17,6 +17,8 @@
 
 package org.apache.fluss.docs;
 
+import org.apache.fluss.config.ConfigOptions;
+
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
@@ -33,5 +35,15 @@ class ConfigOptionsDocGeneratorTest {
         // Verify the file was actually created
         File generatedFile = new File("website/docs/_configs/_partial_config.mdx");
         assertThat(generatedFile).exists();
+    }
+
+    @Test
+    void testFormatSubSecondDurationDefaultValue() {
+        assertThat(ConfigDocUtils.formatDefaultValue(ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME))
+                .isEqualTo("5 ms");
+        assertThat(ConfigDocUtils.formatDefaultValue(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME))
+                .isEqualTo("500 ms");
+        assertThat(ConfigDocUtils.formatDefaultValue(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES))
+                .isEqualTo("16 kb");
     }
 }

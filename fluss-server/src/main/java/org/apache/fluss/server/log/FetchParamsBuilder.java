@@ -25,8 +25,10 @@ import javax.annotation.Nullable;
 
 import java.util.Map;
 
+import static org.apache.fluss.server.log.FetchParams.DEFAULT_LINGER_MS;
 import static org.apache.fluss.server.log.FetchParams.DEFAULT_MAX_WAIT_MS;
 import static org.apache.fluss.server.log.FetchParams.DEFAULT_MIN_FETCH_BYTES;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Builder of FetchParams. */
 public final class FetchParamsBuilder {
@@ -38,6 +40,7 @@ public final class FetchParamsBuilder {
     private int minFetchBytes;
     private long maxWaitMs;
     private FetchLogReadPreference readPreference = FetchLogReadPreference.LOCAL_FIRST;
+    private long lingerMs = DEFAULT_LINGER_MS;
 
     public FetchParamsBuilder(int replicaId, int maxFetchBytes) {
         this.replicaId = replicaId;
@@ -77,6 +80,12 @@ public final class FetchParamsBuilder {
         return this;
     }
 
+    public FetchParamsBuilder withLingerMs(long lingerMs) {
+        checkArgument(lingerMs >= 0L, "lingerMs must be >= 0, but was %s", lingerMs);
+        this.lingerMs = lingerMs;
+        return this;
+    }
+
     public FetchParams build() {
         return new FetchParams(
                 replicaId,
@@ -86,6 +95,7 @@ public final class FetchParamsBuilder {
                 maxWaitMs,
                 tableFilterInfoMap,
                 readPreference,
-                readMode);
+                readMode,
+                lingerMs);
     }
 }

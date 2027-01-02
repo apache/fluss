@@ -34,7 +34,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -123,6 +125,42 @@ public class DelayedOperationTest {
                         opTrue.safeTryCompleteOrElse(
                                 () -> Assertions.fail("this method should NOT be executed")))
                 .isTrue();
+    }
+
+    @Test
+    void testCheckAndCompletePassesKeyUnderLock() {
+        Object key = new Object();
+        AtomicReference<Object> receivedKey = new AtomicReference<>();
+        AtomicBoolean lockHeld = new AtomicBoolean(false);
+        DelayedOperation op =
+                new DelayedOperation(100000L) {
+                    @Override
+                    public void onExpiration() {}
+
+                    @Override
+                    public void onComplete() {}
+
+                    @Override
+                    public boolean tryComplete() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean tryComplete(Object k) {
+                        receivedKey.set(k);
+                        lockHeld.set(((ReentrantLock) lock).isHeldByCurrentThread());
+                        return forceComplete();
+                    }
+                };
+
+        assertThat(delayedOperationManager.tryCompleteElseWatch(op, Collections.singletonList(key)))
+                .isFalse();
+        assertThat(receivedKey.get()).isNull();
+
+        assertThat(delayedOperationManager.checkAndComplete(key)).isEqualTo(1);
+        assertThat(receivedKey.get()).isSameAs(key);
+        assertThat(lockHeld.get()).isTrue();
+        assertThat(op.isCompleted()).isTrue();
     }
 
     @Test

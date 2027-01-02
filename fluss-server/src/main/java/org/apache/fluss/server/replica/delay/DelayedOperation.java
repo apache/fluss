@@ -98,6 +98,18 @@ public abstract class DelayedOperation extends TimerTask {
     public abstract boolean tryComplete();
 
     /**
+     * Key-aware variant of {@link #tryComplete()}. Subclasses may use the watch key that triggered
+     * this check to avoid scanning all watched buckets; the default delegates to {@link
+     * #tryComplete()}.
+     *
+     * @param key the watch key that triggered this completion attempt
+     * @return true iff the operation was completed
+     */
+    public boolean tryComplete(Object key) {
+        return tryComplete();
+    }
+
+    /**
      * Thread-safe variant of tryComplete() and call extra function if first tryComplete returns
      * false.
      *
@@ -120,7 +132,20 @@ public abstract class DelayedOperation extends TimerTask {
 
     /** Thread-safe variant of tryComplete(). */
     public boolean safeTryComplete() {
-        return inLock(lock, this::tryComplete);
+        return inLock(
+                lock,
+                () -> {
+                    return tryComplete();
+                });
+    }
+
+    /** Thread-safe, key-aware variant of {@link #tryComplete(Object)}. */
+    public boolean safeTryComplete(Object key) {
+        return inLock(
+                lock,
+                () -> {
+                    return tryComplete(key);
+                });
     }
 
     @Override

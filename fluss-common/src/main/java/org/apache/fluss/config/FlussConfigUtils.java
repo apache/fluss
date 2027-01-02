@@ -268,6 +268,14 @@ public class FlussConfigUtils {
                             "Invalid configuration for %s, it must be less than or equal %d bytes.",
                             ConfigOptions.LOG_SEGMENT_FILE_SIZE.key(), Integer.MAX_VALUE));
         }
+
+        validMinDuration(conf, ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME, 0);
+        if (conf.get(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES).getBytes() > Integer.MAX_VALUE) {
+            throw new IllegalConfigurationException(
+                    String.format(
+                            "Invalid configuration for %s, it must be less than or equal %d bytes.",
+                            ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES.key(), Integer.MAX_VALUE));
+        }
     }
 
     private static void validateHistoricalLookupCacheRatio(Configuration conf) {
