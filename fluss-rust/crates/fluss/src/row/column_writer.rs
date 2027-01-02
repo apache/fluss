@@ -958,19 +958,6 @@ impl ColumnWriter {
     }
 }
 
-fn map_arrays(map: MapView<'_>) -> (ArrayView<'_>, ArrayView<'_>) {
-    match map {
-        MapView::Binary(m) => (
-            ArrayView::Binary(m.key_array().clone()),
-            ArrayView::Binary(m.value_array().clone()),
-        ),
-        MapView::Columnar(cm) => (
-            ArrayView::Columnar(*cm.keys_slice()),
-            ArrayView::Columnar(*cm.values_slice()),
-        ),
-    }
-}
-
 fn write_map_into(
     map: MapView<'_>,
     key_writer: &mut ColumnWriter,
@@ -978,7 +965,7 @@ fn write_map_into(
     offsets: &mut Vec<i32>,
 ) -> Result<()> {
     let size = map.size();
-    let (key_view, value_view) = map_arrays(map);
+    let (key_view, value_view) = map.arrays();
     for i in 0..size {
         write_array_element_into_column(key_writer, &key_view, i)?;
         write_array_element_into_column(value_writer, &value_view, i)?;

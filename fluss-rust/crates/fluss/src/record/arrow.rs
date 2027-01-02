@@ -24,6 +24,7 @@ use crate::metadata::{DataField, DataType, RowType, UNEXIST_MAPPING};
 use crate::record::ScanRecord;
 use crate::row::column_vector::TypedBatch;
 use crate::row::column_writer::{ColumnWriter, round_up_to_8};
+use crate::row::not_null::{check_nested_not_null, has_nested_not_null};
 use crate::row::{ColumnarRow, InternalRow};
 use arrow::array::{Array, ArrayBuilder, ArrayRef, new_null_array};
 use arrow::{
@@ -72,6 +73,8 @@ pub(crate) struct MemoryLogRecordsArrowBuilder {
     writer_id: i64,
     batch_sequence: i32,
     arrow_record_batch_builder: Box<dyn ArrowRecordBatchInnerBuilder>,
+    /// Columns with a NOT NULL element, map value or field inside them.
+    nested_not_null_columns: Vec<(usize, DataType)>,
     is_closed: bool,
     arrow_compression_info: ArrowCompressionInfo,
     /// Effective write limit in bytes (after applying BUFFER_USAGE_RATIO).
@@ -322,6 +325,12 @@ impl MemoryLogRecordsArrowBuilder {
                 Box::new(RowAppendRecordBatchBuilder::new(&row_type)?)
             }
         };
+        let nested_not_null_columns = row_type
+            .field_types()
+            .enumerate()
+            .filter(|(_, data_type)| has_nested_not_null(data_type))
+            .map(|(pos, data_type)| (pos, data_type.clone()))
+            .collect();
         let schema = to_arrow_schema(&row_type)?;
         let ipc_overhead =
             estimate_arrow_ipc_overhead(&schema, arrow_compression_info.get_compression_type())?;
@@ -358,6 +367,7 @@ impl MemoryLogRecordsArrowBuilder {
             batch_sequence: NO_BATCH_SEQUENCE,
             is_closed: false,
             arrow_record_batch_builder: arrow_batch_builder,
+            nested_not_null_columns,
             arrow_compression_info,
             write_limit: effective_limit,
             ipc_overhead,
@@ -389,6 +399,13 @@ impl MemoryLogRecordsArrowBuilder {
         match &record.record() {
             Record::Log(log_write_record) => match log_write_record {
                 LogWriteRecord::InternalRow(row) => {
+                    // Before any column is written: the batch is shared, so a row that
+                    // fails halfway would leave stray values for the rows after it.
+                    for (pos, data_type) in &self.nested_not_null_columns {
+                        if !row.is_null_at(*pos)? {
+                            check_nested_not_null(*row, *pos, data_type)?;
+                        }
+                    }
                     Ok(self.arrow_record_batch_builder.append(*row)?)
                 }
                 LogWriteRecord::RecordBatch(record_batch) => Ok(self
@@ -2100,6 +2117,76 @@ mod tests {
                 .expect("build should succeed for NOT NULL column");
             assert!(!bytes.is_empty());
         }
+    }
+
+    #[test]
+    fn append_rejects_nested_null_in_not_null_type_and_keeps_batch_usable() {
+        use crate::row::{Datum, FlussArrayWriter};
+        use arrow::array::{AsArray, types::Int32Type};
+
+        let element_type = DataTypes::int().as_non_nullable();
+        let row_type = RowType::new(vec![
+            DataField::new("id", DataTypes::int(), None),
+            DataField::new("values", DataTypes::array(element_type.clone()), None),
+        ]);
+        let table_path = TablePath::new("db".to_string(), "tbl".to_string());
+        let table_info = Arc::new(build_table_info(table_path.clone(), 1, 1));
+        let physical_table_path = Arc::new(PhysicalTablePath::of(Arc::new(table_path)));
+        let mut builder = MemoryLogRecordsArrowBuilder::new(
+            uncompressed_arrow_batch_config(1, &row_type, usize::MAX),
+            false,
+        )
+        .expect("builder");
+        let mut append = |id: i32, values: Option<&[Option<i32>]>| {
+            let values = values.map_or(Datum::Null, |values| {
+                let mut writer = FlussArrayWriter::new(values.len(), &element_type);
+                for (i, value) in values.iter().enumerate() {
+                    match value {
+                        Some(v) => writer.write_int(i, *v),
+                        None => writer.set_null_at(i),
+                    }
+                }
+                Datum::Array(writer.complete().expect("array"))
+            });
+            let row = GenericRow::from_data(vec![Datum::Int32(id), values]);
+            builder.append(&WriteRecord::for_append(
+                Arc::clone(&table_info),
+                Arc::clone(&physical_table_path),
+                1,
+                &row,
+            ))
+        };
+
+        append(1, Some(&[Some(10)])).expect("no nulls");
+        let err = append(2, Some(&[Some(20), None])).expect_err("null element");
+        assert!(
+            err.to_string()
+                .contains("array element 1 is non-nullable but received null"),
+            "unexpected error: {err}"
+        );
+        append(3, Some(&[Some(30), Some(31)])).expect("no nulls");
+        append(4, None).expect("the array itself is nullable");
+        append(5, Some(&[])).expect("empty array");
+
+        // The rejected row must leave nothing behind in any column.
+        let batch = builder
+            .arrow_record_batch_builder
+            .build_arrow_record_batch()
+            .expect("batch");
+        let ids = batch.column(0).as_primitive::<Int32Type>();
+        assert_eq!(ids.values(), &[1, 3, 4, 5]);
+        let lists = batch.column(1).as_list::<i32>();
+        let list = |row: usize| {
+            lists
+                .value(row)
+                .as_primitive::<Int32Type>()
+                .values()
+                .to_vec()
+        };
+        assert_eq!(list(0), [10]);
+        assert_eq!(list(1), [30, 31]);
+        assert!(lists.is_null(2));
+        assert!(list(3).is_empty());
     }
 
     #[test]

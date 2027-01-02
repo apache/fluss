@@ -80,7 +80,7 @@ impl<'a> CompactedRowDeserializer<'a> {
         let mut cursor = reader.initial_position();
         for (col_pos, data_field) in self.row_type.fields().iter().enumerate() {
             let dtype = &data_field.data_type;
-            if dtype.is_nullable() && reader.is_null_at(col_pos) {
+            if reader.is_null_at(col_pos) {
                 row.set_field(col_pos, Datum::Null);
                 continue;
             }
