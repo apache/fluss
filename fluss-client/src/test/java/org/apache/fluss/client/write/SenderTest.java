@@ -27,6 +27,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.DiskWriteLockedException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
@@ -42,6 +43,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.GenericRow;
@@ -54,6 +56,7 @@ import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
@@ -1628,6 +1631,113 @@ final class SenderTest {
 
         // Make sure that the last ack'd sequence doesn't change.
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION, 1",
+        "NOT_ENOUGH_REPLICAS_EXCEPTION, 0"
+    })
+    void testSequenceAfterRejectedDeleteRetry(Errors firstError, int expectedSequence)
+            throws Exception {
+        IdempotenceManager manager = startIdempotentSender(false);
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
+        BinaryRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
+        byte[] key =
+                new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
+                        .encodeKey(row);
+        CompletableFuture<Exception> first = new CompletableFuture<>();
+        bucketAssigner.setBucketId(0);
+        accumulator.append(
+                WriteRecord.forDelete(
+                        DATA1_TABLE_INFO_PK,
+                        PhysicalTablePath.of(DATA1_TABLE_PATH_PK),
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null,
+                        MergeMode.DEFAULT),
+                (tb, offset, error) -> first.complete(error),
+                metadataUpdater.getCluster());
+        sender.runOnce();
+        long writerId = manager.writerId();
+        assertThat(pendingKvBatch(bucket).batchSequence()).isZero();
+        finishRequest(bucket, 0, createPutKvResponse(bucket, firstError));
+        assertThat(first).isNotDone();
+
+        // Rejecting the retry says nothing about whether the original delete was appended.
+        sender.runOnce();
+        assertThat(pendingKvBatch(bucket).batchSequence()).isZero();
+        finishRequest(bucket, 0, createPutKvResponse(bucket, Errors.DELETION_DISABLED_EXCEPTION));
+        assertThat(first.getNow(null)).isInstanceOf(DeletionDisabledException.class);
+
+        CompletableFuture<Exception> second = new CompletableFuture<>();
+        appendKvToAccumulator(bucket, row, (tb, offset, error) -> second.complete(error));
+        sender.runOnce();
+        assertThat(pendingKvBatch(bucket).writerId()).isEqualTo(writerId);
+        int sequence = pendingKvBatch(bucket).batchSequence();
+        // A duplicate is acknowledged with the original offset, so success alone is insufficient.
+        finishRequest(bucket, 0, createPutKvResponse(bucket, sequence + 1L));
+        assertThat(second).isCompletedWithValue(null);
+        assertThat(sequence).isEqualTo(expectedSequence);
+    }
+
+    private KvRecordBatch pendingKvBatch(TableBucket bucket) {
+        return toPutKvDataForBuckets((PutKvRequest) getRequest(bucket, 0)).get(0).records();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false, 0", "true, false, 0", "false, true, 1"})
+    void testSequenceAfterRequestAuthorizationFailure(
+            boolean recover, boolean appendedBeforeRetry, int expectedSequence) throws Exception {
+        startIdempotentSender(recover);
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
+        long writerId = writerIdInRequest();
+        if (appendedBeforeRetry) {
+            finishIdempotentProduceLogRequest(
+                    0,
+                    tb1,
+                    0,
+                    createProduceLogResponse(
+                            tb1, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION));
+            assertThat(first).isNotDone();
+            sender.runOnce();
+        }
+        assertBatchSequenceEquals(tb1, (ProduceLogRequest) getRequest(tb1, 0), 0);
+        failRequest(tb1, 0, Errors.AUTHORIZATION_EXCEPTION.exception());
+        assertThat(first.getNow(null)).isInstanceOf(AuthorizationException.class);
+        assertThat(sender.getFatalError()).isNull();
+
+        CompletableFuture<Exception> second = sendLogRecord(tb1, 2);
+        assertThat(writerIdInRequest()).isEqualTo(writerId);
+        finishIdempotentProduceLogRequest(
+                expectedSequence,
+                tb1,
+                0,
+                createProduceLogResponse(tb1, expectedSequence, expectedSequence + 1L));
+        assertThat(second).isCompletedWithValue(null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"UNKNOWN_SERVER_ERROR, 1, 1", "NOT_ENOUGH_REPLICAS_EXCEPTION, 0, 0"})
+    void testSequenceAfterFailedLogAppend(Errors error, int retries, int expectedSequence)
+            throws Exception {
+        sender.destroyResources();
+        IdempotenceManager manager = createIdempotenceManager(true);
+        sender = setupWithIdempotenceState(manager, retries, 0);
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
+        long writerId = writerIdInRequest();
+        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, error));
+        assertThat(first.getNow(null)).isInstanceOf(error.exception().getClass());
+
+        CompletableFuture<Exception> second = sendLogRecord(tb1, 2);
+        assertThat(writerIdInRequest()).isEqualTo(writerId);
+        finishIdempotentProduceLogRequest(
+                expectedSequence,
+                tb1,
+                0,
+                createProduceLogResponse(tb1, expectedSequence, expectedSequence + 1L));
+        assertThat(second).isCompletedWithValue(null);
     }
 
     @Test

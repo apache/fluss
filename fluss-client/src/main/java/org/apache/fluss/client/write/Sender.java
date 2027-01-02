@@ -919,7 +919,7 @@ public class Sender implements Runnable {
                         "Retrying batch to table-bucket {}, Batch sequence : {}",
                         readyWriteBatch.tableBucket(),
                         writeBatch.batchSequence());
-                if (idempotenceManager.recoveryEnabled() && attempt.mayHaveBeenAppended) {
+                if (attempt.mayHaveBeenAppended) {
                     idempotenceManager.recordUncertainAttempt(
                             writeBatch, attempt.requestMayStillArrive);
                 }
@@ -959,7 +959,11 @@ public class Sender implements Runnable {
                 // Recovery on another bucket could otherwise overtake this write.
                 recordFatalError(error.exception());
             }
-            failBatch(readyWriteBatch, error.exception(), writeBatch.attempts() < this.retries);
+            // A later rejection cannot rule out an earlier append. Reusing its sequence would
+            // let the server acknowledge the next batch as a duplicate without storing it.
+            boolean adjustSequences =
+                    attempt.rejectedWithoutAppend() && !writeBatch.hasUncertainDelivery();
+            failBatch(readyWriteBatch, error.exception(), adjustSequences);
         }
     }
 
@@ -1310,6 +1314,18 @@ public class Sender implements Runnable {
             if (error == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION) {
                 return SEQUENCE_REJECTED;
             }
+            // These checks precede the append for this bucket. Other buckets in the same
+            // request may already have been written.
+            if (error == Errors.NOT_ENOUGH_REPLICAS_EXCEPTION
+                    || error == Errors.STORAGE_BACKPRESSURE_EXCEPTION
+                    || error == Errors.SCHEMA_NOT_EXIST
+                    || error == Errors.INVALID_TARGET_COLUMN
+                    || error == Errors.DELETION_DISABLED_EXCEPTION
+                    || error == Errors.INVALID_KV_MUTATION
+                    || error == Errors.CORRUPT_RECORD_EXCEPTION
+                    || error == Errors.RECORD_TOO_LARGE_EXCEPTION) {
+                return REJECTED_BEFORE_APPEND;
+            }
             return isRejectedBeforeAppend(error) ? REJECTED_BEFORE_APPEND : MAY_HAVE_BEEN_APPENDED;
         }
 
@@ -1337,6 +1353,10 @@ public class Sender implements Runnable {
         /** Errors the server only returns before appending any batch of the request. */
         private static boolean isRejectedBeforeAppend(Errors error) {
             return error == Errors.DISK_WRITE_LOCKED
+                    || error == Errors.AUTHORIZATION_EXCEPTION
+                    || error == Errors.INVALID_REQUIRED_ACKS
+                    || error == Errors.UNSUPPORTED_VERSION
+                    || error == Errors.CORRUPT_MESSAGE
                     || error == Errors.HISTORICAL_PARTITION_THROTTLED;
         }
 
