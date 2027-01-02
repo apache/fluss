@@ -22,6 +22,7 @@ import org.apache.fluss.compression.UnshadedArrowCompressionFactory;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.record.ArrowIpcMessage;
 import org.apache.fluss.record.UnshadedFlussVectorLoader;
+import org.apache.fluss.row.SchemaMapping;
 import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.types.VariantType;
@@ -35,6 +36,8 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.TransferPair;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -128,47 +131,123 @@ public final class UnshadedArrowReadUtils {
      * mapping.
      *
      * @param sourceRoot the source VectorSchemaRoot with old schema data
-     * @param targetRowType the target RowType to project to
-     * @param columnProjection mapping from target column index to source column index; -1 means
-     *     column doesn't exist in source (filled with nulls)
+     * @param targetRowType the reader schema
+     * @param selectedFields the reader positions in output order, possibly repeated
+     * @param mapping mapping from reader positions to stored positions, null for the same schema
      * @param allocator the allocator for creating new vectors
      * @return a new VectorSchemaRoot with the target schema
      */
     public static VectorSchemaRoot projectVectorSchemaRoot(
             VectorSchemaRoot sourceRoot,
             RowType targetRowType,
-            int[] columnProjection,
+            int[] selectedFields,
+            @Nullable SchemaMapping mapping,
             BufferAllocator allocator) {
         int rowCount = sourceRoot.getRowCount();
-        Schema targetSchema = toArrowSchema(targetRowType);
-        List<Field> targetFields = new ArrayList<>(targetSchema.getFields());
-        List<FieldVector> targetVectors = new ArrayList<>(columnProjection.length);
+        Schema targetSchema = null;
+        List<Field> targetFields = new ArrayList<>(selectedFields.length);
+        List<FieldVector> targetVectors = new ArrayList<>(selectedFields.length);
         try {
-            for (int i = 0; i < columnProjection.length; i++) {
-                if (columnProjection[i] < 0) {
-                    // Column doesn't exist in source, fill with nulls
-                    FieldVector targetVector = targetFields.get(i).createVector(allocator);
-                    targetVector.allocateNew();
-                    for (int rowId = 0; rowId < rowCount; rowId++) {
-                        targetVector.setNull(rowId);
-                    }
-                    targetVector.setValueCount(rowCount);
-                    targetVectors.add(targetVector);
-                } else {
-                    FieldVector sourceVector = sourceRoot.getVector(columnProjection[i]);
+            for (int selected : selectedFields) {
+                int source = mapping == null ? selected : mapping.sourceIndex(selected);
+                if (mapping == null || (source >= 0 && !mapping.requiresConversion(selected))) {
+                    FieldVector sourceVector = sourceRoot.getVector(source);
                     TransferPair transfer =
-                            sourceVector.getTransferPair(targetFields.get(i).getName(), allocator);
+                            sourceVector.getTransferPair(
+                                    targetRowType.getFields().get(selected).getName(), allocator);
                     FieldVector transferred = (FieldVector) transfer.getTo();
                     targetVectors.add(transferred);
                     transfer.splitAndTransfer(0, rowCount);
                     // A Variant vector may contain batch-local shredded children.
-                    targetFields.set(i, transferred.getField());
+                    targetFields.add(transferred.getField());
+                } else {
+                    if (targetSchema == null) {
+                        targetSchema = toArrowSchema(targetRowType);
+                    }
+                    Field field = targetSchema.getFields().get(selected);
+                    FieldVector vector = field.createVector(allocator);
+                    targetVectors.add(vector);
+                    targetFields.add(field);
+                    if (source < 0) {
+                        fillNulls(vector, rowCount);
+                    } else {
+                        convertVector(
+                                sourceRoot.getVector(source),
+                                vector,
+                                mapping.nestedMapping(selected),
+                                rowCount);
+                    }
                 }
             }
-        } catch (Exception e) {
+            return new VectorSchemaRoot(targetFields, targetVectors, rowCount);
+        } catch (RuntimeException | Error e) {
             targetVectors.forEach(FieldVector::close);
             throw e;
         }
-        return new VectorSchemaRoot(targetFields, targetVectors, rowCount);
+    }
+
+    private static void fillNulls(FieldVector target, int rowCount) {
+        target.setInitialCapacity(rowCount);
+        target.allocateNew();
+        for (int i = 0; i < rowCount; i++) {
+            target.setNull(i);
+        }
+        target.setValueCount(rowCount);
+    }
+
+    private static void convertVector(
+            FieldVector source, FieldVector target, @Nullable SchemaMapping nested, int rowCount) {
+        // Arrow uses the same 128-bit storage for all Fluss DECIMAL precisions. Transferring
+        // into the reader's vector keeps its wider precision and the writer's unscaled values.
+        if (source instanceof org.apache.arrow.vector.DecimalVector) {
+            source.makeTransferPair(target).splitAndTransfer(0, rowCount);
+            return;
+        }
+        target.setInitialCapacity(rowCount);
+        target.allocateNew();
+        if (nested != null) {
+            target.getValidityBuffer()
+                    .setBytes(0, source.getValidityBuffer(), 0, (rowCount + 7L) / 8);
+            List<FieldVector> inputs = source.getChildrenFromFields();
+            List<FieldVector> outputs = target.getChildrenFromFields();
+            for (int i = 0; i < outputs.size(); i++) {
+                int index = nested.sourceIndex(i);
+                if (index < 0) {
+                    fillNulls(outputs.get(i), rowCount);
+                } else if (!nested.requiresConversion(i)) {
+                    inputs.get(index)
+                            .makeTransferPair(outputs.get(i))
+                            .splitAndTransfer(0, rowCount);
+                } else {
+                    convertVector(
+                            inputs.get(index), outputs.get(i), nested.nestedMapping(i), rowCount);
+                }
+            }
+        } else if (source instanceof org.apache.arrow.vector.BaseIntVector) {
+            // SchemaMapping only permits widening, so these primitive setters cannot truncate.
+            org.apache.arrow.vector.BaseIntVector input =
+                    (org.apache.arrow.vector.BaseIntVector) source;
+            org.apache.arrow.vector.BaseIntVector output =
+                    (org.apache.arrow.vector.BaseIntVector) target;
+            for (int i = 0; i < rowCount; i++) {
+                if (!input.isNull(i)) {
+                    output.setWithPossibleTruncate(i, input.getValueAsLong(i));
+                }
+            }
+        } else if (source instanceof org.apache.arrow.vector.FloatingPointVector) {
+            org.apache.arrow.vector.FloatingPointVector input =
+                    (org.apache.arrow.vector.FloatingPointVector) source;
+            org.apache.arrow.vector.FloatingPointVector output =
+                    (org.apache.arrow.vector.FloatingPointVector) target;
+            for (int i = 0; i < rowCount; i++) {
+                if (!input.isNull(i)) {
+                    output.setWithPossibleTruncate(i, input.getValueAsDouble(i));
+                }
+            }
+        } else {
+            throw new IllegalArgumentException(
+                    "Unsupported Arrow widening from " + source.getField());
+        }
+        target.setValueCount(rowCount);
     }
 }

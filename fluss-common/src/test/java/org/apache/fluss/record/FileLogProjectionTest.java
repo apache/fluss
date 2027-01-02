@@ -27,6 +27,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.ProjectionPushdownCache.ProjectionKey;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.DataTypes;
@@ -103,7 +104,7 @@ class FileLogProjectionTest {
                 recordsOfData2RowType.sizeInBytes());
         assertThat(cache.projectionCache.size()).isEqualTo(1);
         FileLogProjection.ProjectionInfo info1 =
-                cache.getProjectionInfo(1L, schemaId, new int[] {0, 2});
+                cache.getProjectionInfo(new ProjectionKey(1L, schemaId, -1, new int[] {0, 2}));
         assertThat(info1).isNotNull();
         assertThat(info1.nodesProjection.stream().toArray()).isEqualTo(new int[] {0, 2});
         // a int: [0,1] ; b string: [2,3,4] ; c string: [5,6,7]
@@ -118,11 +119,57 @@ class FileLogProjectionTest {
                 recordsOfData2RowType.sizeInBytes());
         assertThat(cache.projectionCache.size()).isEqualTo(2);
         FileLogProjection.ProjectionInfo info2 =
-                cache.getProjectionInfo(2L, schemaId, new int[] {1});
+                cache.getProjectionInfo(new ProjectionKey(2L, schemaId, -1, new int[] {1}));
         assertThat(info2).isNotNull();
         assertThat(info2.nodesProjection.stream().toArray()).isEqualTo(new int[] {1});
         // a int: [0,1] ; b string: [2,3,4] ; c string: [5,6,7]
         assertThat(info2.buffersProjection.stream().toArray()).isEqualTo(new int[] {2, 3, 4});
+    }
+
+    @Test
+    void testProjectionCacheBindsPositionsToReaderSchema() throws Exception {
+        SchemaInfo before = testingSchemaGetter.getLatestSchemaInfo();
+        SchemaInfo after =
+                new SchemaInfo(
+                        Schema.newBuilder()
+                                .fromColumns(before.getSchema().getColumns().subList(1, 3))
+                                .build(),
+                        3);
+        testingSchemaGetter.updateLatestSchemaInfo(after);
+        ProjectionPushdownCache cache = new ProjectionPushdownCache();
+        try (FileLogRecords file =
+                createFileLogRecords(
+                        1, LOG_MAGIC_VALUE_V2, TestData.DATA1_ROW_TYPE, TestData.DATA1)) {
+            FileLogProjection projection = new FileLogProjection(cache);
+            // Dropping a moves b to position zero.
+            for (SchemaInfo reader : Arrays.asList(before, after)) {
+                projection.setCurrentProjection(
+                        1L,
+                        testingSchemaGetter,
+                        DEFAULT_COMPRESSION,
+                        reader,
+                        new int[] {0},
+                        Collections.emptyMap());
+                projection.project(file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE);
+                ProjectionKey key =
+                        new ProjectionKey(1L, (short) 1, reader.getSchemaId(), new int[] {0});
+                assertThat(cache.getProjectionInfo(key).existingFieldPositions)
+                        .containsExactly(reader == before ? 0 : 1);
+            }
+            // A new fetch can reuse the cached mapping without looking up schema 1.
+            FileLogProjection next = new FileLogProjection(cache);
+            next.setCurrentProjection(
+                    1L,
+                    new TestingSchemaGetter(after),
+                    DEFAULT_COMPRESSION,
+                    after,
+                    new int[] {0},
+                    Collections.emptyMap());
+            assertThat(
+                            next.project(file.channel(), 0, file.sizeInBytes(), Integer.MAX_VALUE)
+                                    .sizeInBytes())
+                    .isPositive();
+        }
     }
 
     @Test
@@ -240,7 +287,6 @@ class FileLogProjectionTest {
 
     @Test
     void testProjectionOldDataWithNewSchema() throws Exception {
-        // Currently, we only support add column at last.
         short schemaId = 1;
         try (FileLogRecords records =
                 createFileLogRecords(
@@ -341,12 +387,13 @@ class FileLogProjectionTest {
             }
             file.flush();
             FileLogProjection projection = new FileLogProjection(new ProjectionPushdownCache());
-            for (int[] fields : new int[][] {{0, 2, 3}, {2, 3}, {3, 2, 0}, {3}, {1, 3}}) {
+            for (int[] fields : new int[][] {{0, 2, 3}, {2, 3}, {3, 2, 0}, {3}, {1, 3}, {}}) {
                 Projection requested = Projection.of(fields);
                 projection.setCurrentProjection(
                         1L,
                         testingSchemaGetter,
                         compression,
+                        fields.length == 0 ? testingSchemaGetter.getLatestSchemaInfo() : null,
                         requested.getProjectionInOrder(),
                         Collections.emptyMap());
                 TableInfo tableInfo =

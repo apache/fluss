@@ -30,6 +30,7 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -54,6 +55,7 @@ import org.apache.fluss.rpc.messages.PbFetchLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForTable;
+import org.apache.fluss.rpc.messages.PbFetchProjection;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
@@ -435,8 +437,11 @@ public class LogFetcher implements Closeable {
             }
 
             Throwable failure = ExceptionUtils.stripCompletionException(e);
-            if (failure instanceof UnsupportedVersionException
-                    && readMode != ReadMode.HIGH_WATERMARK) {
+            if (failure instanceof SchemaChangeException
+                    || (failure instanceof UnsupportedVersionException
+                            && (readMode != ReadMode.HIGH_WATERMARK
+                                    || fetchRequestContext.requestedTableContexts.values().stream()
+                                            .anyMatch(context -> context.bindReader)))) {
                 logFetchBuffer.recordException(failure);
                 return;
             }
@@ -666,19 +671,24 @@ public class LogFetcher implements Closeable {
                 // Only group consecutive buckets of the same table to preserve the fetch rotation.
                 if (reqForTable == null || reqForTable.getTableId() != tableId) {
                     reqForTable = new PbFetchLogReqForTable().setTableId(tableId);
-                    if (trc.readContext.isProjectionPushDowned()) {
+                    boolean pushdown = trc.readContext.isProjectionPushDowned();
+                    reqForTable.setProjectionPushdownEnabled(pushdown);
+                    if (trc.bindReader) {
+                        reqForTable.setReaderSchemaId(trc.filterSchemaId);
+                        if (trc.cachedProjection != null) {
+                            reqForTable.setProjection(trc.cachedProjection);
+                        }
+                    }
+                    if (pushdown) {
                         assert trc.projection != null;
-                        reqForTable
-                                .setProjectionPushdownEnabled(true)
-                                .setProjectedFields(trc.projection.getProjectionInOrder());
+                        // The transport selects field IDs or positions after version negotiation.
+                        reqForTable.setProjectedFields(trc.projection.getProjectionInOrder());
                         for (Map.Entry<Integer, List<String>> hint : trc.variantFields.entrySet()) {
                             reqForTable
                                     .addVariantFieldProjection()
                                     .setColumnIndex(hint.getKey())
                                     .addAllFieldNames(hint.getValue());
                         }
-                    } else {
-                        reqForTable.setProjectionPushdownEnabled(false);
                     }
                     if (trc.cachedPbPredicate != null) {
                         reqForTable.setFilterPredicate(trc.cachedPbPredicate);
@@ -799,6 +809,8 @@ public class LogFetcher implements Closeable {
         final LogRecordReadContext readContext;
         final LogRecordReadContext remoteReadContext;
         @Nullable final Projection projection;
+        final boolean bindReader;
+        @Nullable final PbFetchProjection cachedProjection;
         @Nullable final org.apache.fluss.rpc.messages.PbPredicate cachedPbPredicate;
         final int filterSchemaId;
         final Map<Integer, List<String>> variantFields;
@@ -832,6 +844,26 @@ public class LogFetcher implements Closeable {
                             schemaGetter,
                             chunkedFactory);
             this.projection = projection;
+            boolean fixedReader =
+                    schemaResolution == LogRecordReadContext.SchemaResolution.TARGET
+                            || projection != null;
+            // Empty projections need the v3 selector on every table.
+            boolean emptyProjection = projection != null && projection.getProjection().length == 0;
+            // TODO: Remove the table type check once primary-key and lake tables support evolution.
+            this.bindReader =
+                    emptyProjection
+                            || (fixedReader
+                                    && !tableInfo.hasPrimaryKey()
+                                    && !tableInfo.getTableConfig().isDataLakeEnabled());
+            if (bindReader && projection != null) {
+                cachedProjection = new PbFetchProjection();
+                for (int field : projection.getProjection()) {
+                    cachedProjection.addProjectedFieldId(
+                            tableInfo.getRowType().getFields().get(field).getFieldId());
+                }
+            } else {
+                cachedProjection = null;
+            }
             this.cachedPbPredicate =
                     recordBatchFilter != null
                             ? PredicateMessageUtils.toPbPredicate(

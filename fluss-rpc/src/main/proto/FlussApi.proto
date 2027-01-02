@@ -158,6 +158,9 @@ message AlterTableRequest {
   repeated PbRenameColumn rename_columns = 6;
   repeated PbModifyColumn modify_columns = 7;
   optional PbModifyBucketCount modify_bucket_count = 8;
+  // Each entry consumes the next element of the indicated field (4-7).
+  // For example, [7, 6, 7] applies modify[0], rename[0], then modify[1].
+  repeated int32 schema_change_order = 11 [packed = true];
 }
 
 message PbModifyBucketCount {
@@ -1277,6 +1280,16 @@ message PbFetchLogReqForTable {
   // FetchLog v1+: optional hints for top-level fields of projected VARIANT columns.
   // The column index refers to the table schema, not the projected row.
   repeated PbVariantFieldProjection variant_field_projections = 7;
+  // FetchLog v3+: bind the logical selection even when projection pushdown is disabled.
+  // With reader_schema_id, omitting projection selects all reader fields. Never combine
+  // this selector with the positional projected_fields.
+  optional int32 reader_schema_id = 8;
+  optional PbFetchProjection projection = 9;
+}
+
+message PbFetchProjection {
+  // In requested order. An explicitly empty projection selects zero columns.
+  repeated int32 projected_field_ids = 1 [packed = true];
 }
 
 message PbVariantFieldProjection {
@@ -1625,6 +1638,8 @@ message PbAddColumn {
   required int32 column_position_type = 4; // LAST=0,FIRST=1,AFTER=3
   optional string agg_function_type = 5;
   repeated PbKeyValue agg_function_params = 6;
+  // Sibling anchor for ADD AFTER. Overrides LAST on readers that understand it.
+  optional string after_column = 7;
 }
 
 message PbDropColumn {

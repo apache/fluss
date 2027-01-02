@@ -2399,10 +2399,7 @@ public final class Replica {
                         : null);
     }
 
-    /**
-     * Creates a {@link FilterContext} for batch filtering if a filter is configured for this table
-     * and the log format supports it. Returns null if no filter is applicable.
-     */
+    /** Creates a filter context for Arrow log reads with a predicate. */
     @Nullable
     private FilterContext createFilterContext(FetchParams fetchParams) {
         FilterInfo filterInfo = fetchParams.getFilterInfo(tableBucket.getTableId());
@@ -2429,13 +2426,14 @@ public final class Replica {
                 return null;
             }
             RowType rowType = filterSchema.getRowType();
-            Predicate resolvedFilter =
+            Predicate filter =
                     PredicateMessageUtils.toPredicate(filterInfo.getPbPredicate(), rowType);
-            if (resolvedFilter != null) {
+            if (filter != null) {
                 readContext =
                         LogRecordReadContext.createArrowReadContext(
                                 rowType, filterSchemaId, schemaGetter);
-                return new FilterContext(resolvedFilter, readContext, filterSchemaId, schemaGetter);
+                return new FilterContext(
+                        filter, readContext, filterSchemaId, schemaGetter, fetchParams.reader());
             }
             return null;
         } catch (Exception e) {

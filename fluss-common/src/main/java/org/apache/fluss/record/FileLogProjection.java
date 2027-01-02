@@ -23,8 +23,10 @@ import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.record.FileLogInputStream.FileChannelLogRecordBatch;
+import org.apache.fluss.record.ProjectionPushdownCache.ProjectionKey;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
+import org.apache.fluss.row.SchemaMapping;
 import org.apache.fluss.row.arrow.ArrowVariantShredding;
 import org.apache.fluss.shaded.arrow.com.google.flatbuffers.FlatBufferBuilder;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Buffer;
@@ -60,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -114,6 +117,9 @@ public class FileLogProjection {
     private ArrowCompressionInfo compressionInfo;
     private int[] selectedFieldPositions;
     private Map<Integer, List<String>> variantFields;
+    @Nullable private SchemaInfo readerSchema;
+    @Nullable private ProjectionInfo lastProjection;
+    private short lastSchemaId;
 
     public FileLogProjection(ProjectionPushdownCache projectionsCache) {
         this.projectionsCache = projectionsCache;
@@ -125,15 +131,34 @@ public class FileLogProjection {
         this.arrowHeaderBuffer.order(ByteOrder.LITTLE_ENDIAN);
     }
 
+    /** Configures a legacy positional projection. */
     public void setCurrentProjection(
             long tableId,
             SchemaGetter schemaGetter,
             ArrowCompressionInfo compressionInfo,
             int[] selectedFieldPositions,
             Map<Integer, List<String>> variantFields) {
-        // Reject empty user projections, but allow a nonempty projection to select no stored
-        // columns from a historical batch. Such a batch still carries its row count and offsets.
-        if (selectedFieldPositions != null && selectedFieldPositions.length == 0) {
+        setCurrentProjection(
+                tableId,
+                schemaGetter,
+                compressionInfo,
+                null,
+                selectedFieldPositions,
+                variantFields);
+    }
+
+    /**
+     * When a reader schema is supplied, bind positions to its field IDs. Every batch retains its
+     * source schema ID, including batches with zero selected columns.
+     */
+    public void setCurrentProjection(
+            long tableId,
+            SchemaGetter schemaGetter,
+            ArrowCompressionInfo compressionInfo,
+            @Nullable SchemaInfo readerSchema,
+            int[] readerPositions,
+            Map<Integer, List<String>> variantFields) {
+        if (readerSchema == null && readerPositions != null && readerPositions.length == 0) {
             throw new InvalidColumnProjectionException(
                     "Empty projection is not supported. "
                             + "Please project at least one column. "
@@ -141,24 +166,36 @@ public class FileLogProjection {
                             + "the connector should push down a projection that selects "
                             + "at least one column.");
         }
+        this.readerSchema = readerSchema;
+        this.lastProjection = null;
         this.tableId = tableId;
         this.schemaGetter = schemaGetter;
         this.compressionInfo = compressionInfo;
-        this.selectedFieldPositions = selectedFieldPositions;
+        this.selectedFieldPositions = readerPositions;
         this.variantFields = variantFields;
         if (!variantFields.isEmpty()) {
-            RowType latestType = schemaGetter.getLatestSchemaInfo().getSchema().getRowType();
+            RowType type =
+                    readerSchema == null
+                            ? schemaGetter.getLatestSchemaInfo().getSchema().getRowType()
+                            : readerSchema.getSchema().getRowType();
+            // Bind hints once so a moved VARIANT keeps its selection in every batch.
+            if (readerSchema != null) {
+                this.variantFields = new HashMap<>();
+            }
             for (int column : variantFields.keySet()) {
-                if (column >= latestType.getFieldCount()) {
-                    latestType = schemaGetter.refreshLatestSchemaInfo().getSchema().getRowType();
+                if (readerSchema == null && column >= type.getFieldCount()) {
+                    type = schemaGetter.refreshLatestSchemaInfo().getSchema().getRowType();
                 }
                 if (column < 0
-                        || column >= latestType.getFieldCount()
-                        || !(latestType.getTypeAt(column) instanceof VariantType)
-                        || Arrays.stream(selectedFieldPositions)
-                                .noneMatch(index -> index == column)) {
+                        || column >= type.getFieldCount()
+                        || !(type.getTypeAt(column) instanceof VariantType)
+                        || Arrays.stream(readerPositions).noneMatch(index -> index == column)) {
                     throw new InvalidColumnProjectionException(
                             "Variant field hints require a projected VARIANT column: " + column);
+                }
+                if (readerSchema != null) {
+                    this.variantFields.put(
+                            type.getFields().get(column).getFieldId(), variantFields.get(column));
                 }
             }
         }
@@ -211,8 +248,6 @@ public class FileLogProjection {
         MultiBytesView.Builder builder = MultiBytesView.builder();
         int position = start;
 
-        ProjectionInfo currentProjection = null;
-        short prevSchemaId = -1;
         // The condition is an optimization to avoid read log header when there is no enough bytes,
         // So we use V0 header size here for a conservative judgment. In the end, the condition
         // of (position >= end - recordBatchHeaderSize) will ensure the final correctness.
@@ -232,11 +267,7 @@ public class FileLogProjection {
             int batchSizeInBytes = LOG_OVERHEAD + logHeaderBuffer.getInt(LENGTH_OFFSET);
             short schemaId = logHeaderBuffer.getShort(schemaIdOffset(magic));
 
-            // reuse projection in the current log file
-            if (currentProjection == null || prevSchemaId != schemaId) {
-                prevSchemaId = schemaId;
-                currentProjection = getOrCreateProjectionInfo(schemaId);
-            }
+            ProjectionInfo currentProjection = getOrCreateProjectionInfo(schemaId);
 
             if (position > end - batchSizeInBytes) {
                 // the remaining bytes in the file are not enough to read a full batch
@@ -582,24 +613,41 @@ public class FileLogProjection {
     }
 
     private ProjectionInfo getOrCreateProjectionInfo(short schemaId) {
-        ProjectionInfo cachedProjection =
-                projectionsCache.getProjectionInfo(tableId, schemaId, selectedFieldPositions);
-        if (cachedProjection == null) {
-            cachedProjection = createProjectionInfo(schemaId, selectedFieldPositions);
-            projectionsCache.setProjectionInfo(
-                    tableId, schemaId, selectedFieldPositions, cachedProjection);
+        if (lastProjection != null && schemaId == lastSchemaId) {
+            return lastProjection;
         }
+        int readerSchemaId = readerSchema == null ? -1 : readerSchema.getSchemaId();
+        ProjectionKey key =
+                new ProjectionKey(tableId, schemaId, readerSchemaId, selectedFieldPositions);
+        ProjectionInfo cachedProjection = projectionsCache.getProjectionInfo(key);
+        if (cachedProjection == null) {
+            RowType source =
+                    readerSchema != null && schemaId == readerSchemaId
+                            ? readerSchema.getSchema().getRowType()
+                            : schemaGetter.getSchema(schemaId).getRowType();
+            int[] existingFields =
+                    readerSchema == null
+                            ? existingPositions(source.getFieldCount())
+                            : SchemaMapping.physicalProjection(
+                                    source,
+                                    readerSchema.getSchema().getRowType(),
+                                    selectedFieldPositions);
+            cachedProjection =
+                    createProjectionInfo(
+                            source,
+                            ArrowUtils.toArrowSchema(source),
+                            existingFields,
+                            Collections.emptyMap());
+            projectionsCache.setProjectionInfo(key, cachedProjection);
+        }
+        lastSchemaId = schemaId;
+        lastProjection = cachedProjection;
         return cachedProjection;
     }
 
-    private ProjectionInfo createProjectionInfo(short schemaId, int[] selectedFieldPositions) {
-        org.apache.fluss.metadata.Schema schema = schemaGetter.getSchema(schemaId);
-        RowType rowType = schema.getRowType();
-
-        // initialize the projection util information
+    private int[] existingPositions(int fieldCount) {
         // Added columns are valid requests even when absent from a historical batch. The
         // client reconstructs the target schema; the server only sends stored columns.
-        int fieldCount = rowType.getFieldCount();
         int validationFieldCount = fieldCount;
         int maxRequestedIndex = Arrays.stream(selectedFieldPositions).max().orElse(-1);
         if (maxRequestedIndex >= fieldCount) {
@@ -610,10 +658,7 @@ public class FileLogProjection {
             validationFieldCount = latest.getSchema().getRowType().getFieldCount();
         }
         toBitSet(validationFieldCount, selectedFieldPositions);
-        int[] existingFields =
-                Arrays.stream(selectedFieldPositions).filter(p -> p < fieldCount).toArray();
-        return createProjectionInfo(
-                rowType, ArrowUtils.toArrowSchema(rowType), existingFields, Collections.emptyMap());
+        return Arrays.stream(selectedFieldPositions).filter(p -> p < fieldCount).toArray();
     }
 
     private ProjectionInfo createProjectionInfo(
@@ -629,7 +674,10 @@ public class FileLogProjection {
                     projectField(
                             arrowSchema.getFields().get(i),
                             selection.get(i),
-                            variantFields.get(i),
+                            variantFields.get(
+                                    readerSchema == null
+                                            ? i
+                                            : rowType.getFields().get(i).getFieldId()),
                             0,
                             flattenedFields);
             if (selection.get(i)) {

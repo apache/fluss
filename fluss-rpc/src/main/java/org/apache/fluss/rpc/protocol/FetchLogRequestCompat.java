@@ -17,26 +17,51 @@
 
 package org.apache.fluss.rpc.protocol;
 
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 
-/** Adapts optional Variant field hints to the negotiated FetchLog version. */
+/** Selects one projection representation for the negotiated FetchLog version. */
 public final class FetchLogRequestCompat {
     private FetchLogRequestCompat() {}
 
     /**
-     * Drops field hints for v0 peers. The original request is retained for retries against a
-     * different peer; ordinary column projection and filtering remain enabled.
+     * Finalizes a single-use fetch request before serialization. From v3, remove positions in place
+     * before {@code totalSize()} caches the encoded sizes. Only downgrades require a copy.
      */
     public static FetchLogRequest forVersion(FetchLogRequest request, short version) {
-        if (version >= 1
-                || request.getTablesReqsList().stream()
-                        .allMatch(table -> table.getVariantFieldProjectionsCount() == 0)) {
+        if (version >= ApiKeys.FETCH_LOG_FIELD_ID_VERSION) {
+            for (int i = 0; i < request.getTablesReqsCount(); i++) {
+                PbFetchLogReqForTable table = request.getTablesReqAt(i);
+                if (table.hasReaderSchemaId()) {
+                    table.clearProjectedFields();
+                }
+            }
+            return request;
+        }
+
+        if (request.getTablesReqsList().stream()
+                .noneMatch(
+                        table ->
+                                table.hasReaderSchemaId()
+                                        || (version == 0
+                                                && table.getVariantFieldProjectionsCount() > 0))) {
             return request;
         }
         FetchLogRequest compatible = new FetchLogRequest().copyFrom(request);
         for (PbFetchLogReqForTable table : compatible.getTablesReqsList()) {
-            table.clearVariantFieldProjections();
+            if (table.hasReaderSchemaId()) {
+                if (table.isProjectionPushdownEnabled() && table.getProjectedFieldsCount() == 0) {
+                    throw new UnsupportedVersionException(
+                            "Empty projection pushdown requires FETCH_LOG version "
+                                    + ApiKeys.FETCH_LOG_FIELD_ID_VERSION
+                                    + " or newer.");
+                }
+                table.clearReaderSchemaId().clearProjection();
+            }
+            if (version == 0) {
+                table.clearVariantFieldProjections();
+            }
         }
         return compatible;
     }

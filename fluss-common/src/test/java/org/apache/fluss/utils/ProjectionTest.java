@@ -32,13 +32,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ProjectionTest {
 
     @Test
-    void testEmptyProjectionIsRejected() {
-        assertThatThrownBy(() -> Projection.of(new int[0]))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Projection must select at least one column");
+    void testEmptyAndRepeatedProjection() {
+        Projection empty = Projection.of(new int[0]);
+        assertThat(empty.getProjectionInOrder()).isEmpty();
+        assertThat(empty.getReorderingIndexes()).isEmpty();
+        Projection repeated = Projection.of(new int[] {2, 0, 2});
+        assertThat(repeated.getProjectionInOrder()).containsExactly(0, 2);
+        assertThat(repeated.getReorderingIndexes()).containsExactly(1, 0, 1);
         assertThatThrownBy(() -> Projection.of(null))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Projection must select at least one column");
+                .hasMessageContaining("must not be null");
     }
 
     @Test

@@ -17,12 +17,20 @@
 
 package org.apache.fluss.types;
 
+import java.util.Arrays;
 import java.util.List;
 
 /**
  * Utilities for checking {@link DataType} and avoiding a lot of type casting and repetitive work.
  */
 public final class DataTypeChecks {
+    private static final List<DataTypeRoot> INTEGER_TYPES =
+            Arrays.asList(
+                    DataTypeRoot.TINYINT,
+                    DataTypeRoot.SMALLINT,
+                    DataTypeRoot.INTEGER,
+                    DataTypeRoot.BIGINT);
+
     private static final LengthExtractor LENGTH_EXTRACTOR = new LengthExtractor();
 
     private static final PrecisionExtractor PRECISION_EXTRACTOR = new PrecisionExtractor();
@@ -60,6 +68,24 @@ public final class DataTypeChecks {
     /** Checks whether two data types are equal including field ids for row types. */
     public static boolean equalsWithFieldId(DataType original, DataType that) {
         return that.accept(new DataTypeEqualsWithFieldId(original));
+    }
+
+    /** Returns whether schema evolution can widen a value without changing its nullability. */
+    public static boolean canWiden(DataType from, DataType to) {
+        if (from.isNullable() != to.isNullable()) {
+            return false;
+        }
+        int rank = INTEGER_TYPES.indexOf(from.getTypeRoot());
+        if (rank >= 0) {
+            return INTEGER_TYPES.indexOf(to.getTypeRoot()) > rank;
+        }
+        if (from instanceof DecimalType && to instanceof DecimalType) {
+            DecimalType source = (DecimalType) from;
+            DecimalType target = (DecimalType) to;
+            return source.getScale() == target.getScale()
+                    && source.getPrecision() < target.getPrecision();
+        }
+        return from.getTypeRoot() == DataTypeRoot.FLOAT && to.getTypeRoot() == DataTypeRoot.DOUBLE;
     }
 
     /**

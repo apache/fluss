@@ -49,6 +49,7 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
+import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
@@ -170,14 +171,11 @@ class TabletServiceTest extends ReplicaTestBase {
         FetchParams followerFetch =
                 new FetchParamsBuilder(TABLET_SERVER_ID + 1, Integer.MAX_VALUE).build();
         followerFetch.setCurrentFetch(
-                OFFSETS_TABLE_ID,
-                initialLogEnd,
+                new FetchReqInfo(OFFSETS_TABLE_ID, initialLogEnd, Integer.MAX_VALUE),
                 Integer.MAX_VALUE,
                 null,
                 null,
-                null,
-                null,
-                Collections.emptyMap());
+                null);
         replica.fetchRecords(followerFetch);
 
         CompletableFuture<CommitConsumerOffsetsResponse> first =
@@ -196,14 +194,14 @@ class TabletServiceTest extends ReplicaTestBase {
         assertThat(second).isNotDone();
 
         followerFetch.setCurrentFetch(
-                OFFSETS_TABLE_ID,
-                replica.getLogTablet().localLogEndOffset(),
+                new FetchReqInfo(
+                        OFFSETS_TABLE_ID,
+                        replica.getLogTablet().localLogEndOffset(),
+                        Integer.MAX_VALUE),
                 Integer.MAX_VALUE,
                 null,
                 null,
-                null,
-                null,
-                Collections.emptyMap());
+                null);
         replica.fetchRecords(followerFetch);
         assertCommitResult(first, Errors.NONE);
         assertCommitResult(second, Errors.NONE);

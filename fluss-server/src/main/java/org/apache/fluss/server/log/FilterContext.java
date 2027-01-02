@@ -17,9 +17,12 @@
 
 package org.apache.fluss.server.log;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.LogRecordReadContext;
+
+import javax.annotation.Nullable;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -35,12 +38,25 @@ public final class FilterContext {
     private final Predicate recordBatchFilter;
     private final LogRecordReadContext readContext;
     private final PredicateSchemaResolver predicateResolver;
+    @Nullable private final FetchReaderContext reader;
 
-    public FilterContext(
+    @VisibleForTesting
+    FilterContext(
             Predicate recordBatchFilter,
             LogRecordReadContext readContext,
             int filterSchemaId,
             SchemaGetter schemaGetter) {
+        this(recordBatchFilter, readContext, filterSchemaId, schemaGetter, null);
+    }
+
+    /** Creates a filter with an optional field-ID reader for compatibility checks. */
+    public FilterContext(
+            Predicate recordBatchFilter,
+            LogRecordReadContext readContext,
+            int filterSchemaId,
+            SchemaGetter schemaGetter,
+            @Nullable FetchReaderContext reader) {
+        this.reader = reader;
         this.recordBatchFilter = checkNotNull(recordBatchFilter, "recordBatchFilter");
         this.readContext = checkNotNull(readContext, "readContext");
         this.predicateResolver =
@@ -60,5 +76,11 @@ public final class FilterContext {
 
     public PredicateSchemaResolver getPredicateResolver() {
         return predicateResolver;
+    }
+
+    void validateBatch(int schemaId) {
+        if (reader != null) {
+            reader.validateBatch(schemaId);
+        }
     }
 }

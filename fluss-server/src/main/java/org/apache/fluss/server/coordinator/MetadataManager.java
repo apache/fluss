@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.DatabaseAlreadyExistException;
@@ -630,22 +631,44 @@ public class MetadataManager {
                 target);
     }
 
+    /** Test entry point for table types whose public DDL is still restricted. */
+    @VisibleForTesting
     public void alterTableSchema(
             TablePath tablePath,
             List<TableChange> schemaChanges,
             boolean ignoreIfNotExists,
-            FlussPrincipal flussPrincipal)
-            throws TableNotExistException, TableNotPartitionedException {
-        try {
+            FlussPrincipal flussPrincipal) {
+        alterTableSchema(tablePath, schemaChanges, ignoreIfNotExists, flussPrincipal, false);
+    }
 
+    void alterTableSchema(
+            TablePath tablePath,
+            List<TableChange> schemaChanges,
+            boolean ignoreIfNotExists,
+            FlussPrincipal flussPrincipal,
+            boolean enforcePublicDdl) {
+        try {
             TableInfo table = getTable(tablePath);
+            if (enforcePublicDdl
+                    && (table.hasPrimaryKey() || table.getTableConfig().isDataLakeEnabled())
+                    && !schemaChanges.stream().allMatch(SchemaUpdate::isTopLevelAppend)) {
+                throw new InvalidAlterTableException(
+                        "Primary-key and lake tables support only top-level ADD COLUMN LAST.");
+            }
             TableDescriptor tableDescriptor = table.toTableDescriptor();
 
             // validate the table column changes
             if (!schemaChanges.isEmpty()) {
-                Schema newSchema =
-                        SchemaUpdate.applySchemaChanges(table.getSchema(), schemaChanges);
+                Schema newSchema = SchemaUpdate.applySchemaChanges(table, schemaChanges);
+                if (newSchema.equals(table.getSchema())) {
+                    return;
+                }
                 validateAlterTableSchema(table, newSchema);
+                // Log and KV batches store the schema ID as a signed short.
+                if (table.getSchemaId() >= Short.MAX_VALUE) {
+                    throw new InvalidAlterTableException(
+                            "Table " + tablePath + " has reached the maximum schema ID.");
+                }
                 LakeCatalog.Context lakeCatalogContext =
                         new CoordinatorService.DefaultLakeCatalogContext(
                                 false,
@@ -657,14 +680,7 @@ public class MetadataManager {
                 syncSchemaChangesToLake(tablePath, table, schemaChanges, lakeCatalogContext);
 
                 // Update Fluss schema (ZK) after Lake sync succeeds
-                if (!newSchema.equals(table.getSchema())) {
-                    zookeeperClient.registerSchema(tablePath, newSchema, table.getSchemaId() + 1);
-                } else {
-                    LOG.info(
-                            "Skipping schema evolution for table {} because the column(s) to add {} already exist.",
-                            tablePath,
-                            schemaChanges);
-                }
+                zookeeperClient.registerSchema(tablePath, newSchema, table.getSchemaId() + 1);
             }
         } catch (Exception e) {
             if (e instanceof TableNotExistException) {
@@ -687,6 +703,11 @@ public class MetadataManager {
             LakeCatalog.Context lakeCatalogContext) {
         if (!isDataLakeEnabled(tableInfo.toTableDescriptor())) {
             return;
+        }
+        // Existing lake adapters interpret additions as top-level columns.
+        if (!schemaChanges.stream().allMatch(SchemaUpdate::isTopLevelAppend)) {
+            throw new InvalidAlterTableException(
+                    "Lake tables currently support only top-level ADD COLUMN LAST.");
         }
 
         LakeCatalog lakeCatalog =

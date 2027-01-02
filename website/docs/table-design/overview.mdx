@@ -103,6 +103,12 @@ Choose a stable primary key that matches the application's identity model. If an
 
 Fluss supports adding nullable columns at the end of an existing schema without rewriting stored data. Existing rows have no stored value for the new columns and are read with null values for those fields. Schema changes have constraints, so plan keys and required fields at table creation and consult [Adding Columns](../engine-flink/ddl.md#add-columns) before evolving a table.
 
+For log tables without lake storage, the Java `Admin.alterTable` API also supports inserting, dropping, renaming and widening columns. Use dotted paths such as `user.age` for nested `ROW` fields. Changes in one call run in order and produce a single schema version.
+
+Log readers match fields by ID. For example, inserting `x` between `a` and `b` leaves a reader of `b` on the same field. Dropping and recreating `b` gives it a new ID, so new readers see `NULL` for the recreated column in older rows. Restart readers with the new schema if a field they select or filter on is dropped, renamed or widened.
+
+Complete the upgrade of the Coordinator, all TabletServers and clients before using these changes. During a rolling upgrade, use only top-level `ADD COLUMN LAST`.
+
 For lake-enabled tables, evolution must also be supported by the selected lake format. Apply supported schema changes through Fluss so the managed lake schema stays aligned with the Fluss table.
 
 ## Table Data Organization

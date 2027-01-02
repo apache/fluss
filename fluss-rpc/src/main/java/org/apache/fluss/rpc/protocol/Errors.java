@@ -90,6 +90,7 @@ import org.apache.fluss.exception.RebalanceFailureException;
 import org.apache.fluss.exception.RecordTooLargeException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.ScannerExpiredException;
+import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.exception.SecurityDisabledException;
 import org.apache.fluss.exception.SecurityTokenException;
@@ -364,7 +365,9 @@ public enum Errors {
     DELETION_VECTORS_TOO_LARGE(
             92,
             "The bucket's deletion vector masks are larger than one answer may carry.",
-            DeletionVectorsTooLargeException::new);
+            DeletionVectorsTooLargeException::new),
+    SCHEMA_CHANGE_EXCEPTION(
+            93, "The reader's required fields have changed.", SchemaChangeException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

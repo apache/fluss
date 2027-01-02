@@ -147,6 +147,7 @@ import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.RegisterProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseRequest;
+import org.apache.fluss.rpc.protocol.AlterTableRequestCompat;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -543,12 +544,16 @@ public class ClientRpcMessageUtils {
         PbModifyBucketCount modifyBucketCount = null;
         for (TableChange tableChange : tableChanges) {
             if (tableChange instanceof TableChange.AddColumn) {
+                request.addSchemaChangeOrder(AlterTableRequestCompat.ADD);
                 addColumns.add(toPbAddColumn((TableChange.AddColumn) tableChange));
             } else if (tableChange instanceof TableChange.DropColumn) {
+                request.addSchemaChangeOrder(AlterTableRequestCompat.DROP);
                 dropColumns.add(toPbDropColumn((TableChange.DropColumn) tableChange));
             } else if (tableChange instanceof TableChange.RenameColumn) {
+                request.addSchemaChangeOrder(AlterTableRequestCompat.RENAME);
                 renameColumns.add(toPbRenameColumn((TableChange.RenameColumn) tableChange));
             } else if (tableChange instanceof TableChange.ModifyColumn) {
+                request.addSchemaChangeOrder(AlterTableRequestCompat.MODIFY);
                 modifyColumns.add(toPbModifyColumn((TableChange.ModifyColumn) tableChange));
             } else if (tableChange instanceof TableChange.ModifyBucketCount) {
                 if (modifyBucketCount != null) {
@@ -860,7 +865,11 @@ public class ClientRpcMessageUtils {
     }
 
     public static PbAddColumn toPbAddColumn(TableChange.AddColumn addColumn) {
-        ColumnPositionType columnPositionType = ColumnPositionType.from(addColumn.getPosition());
+        // A v1 Coordinator that predates AFTER can still append a top-level column.
+        ColumnPositionType columnPositionType =
+                addColumn.getPosition() instanceof TableChange.After
+                        ? ColumnPositionType.LAST
+                        : ColumnPositionType.from(addColumn.getPosition());
 
         PbAddColumn pbAddColumn =
                 new PbAddColumn()
@@ -869,6 +878,9 @@ public class ClientRpcMessageUtils {
                                 JsonSerdeUtils.writeValueAsBytes(
                                         addColumn.getDataType(), DataTypeJsonSerde.INSTANCE))
                         .setColumnPositionType(columnPositionType.value());
+        if (addColumn.getPosition() instanceof TableChange.After) {
+            pbAddColumn.setAfterColumn(((TableChange.After) addColumn.getPosition()).columnName());
+        }
         if (addColumn.getComment() != null) {
             pbAddColumn.setComment(addColumn.getComment());
         }

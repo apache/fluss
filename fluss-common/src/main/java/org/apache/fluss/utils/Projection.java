@@ -43,7 +43,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 public class Projection {
     /** the projection indexes including both selected fields and reordering them. */
     final int[] projection;
-    /** the projection indexes that only select fields but not reordering them. */
+    /** Distinct physical indexes in source order. */
     final int[] projectionInOrder;
     /** the indexes to reorder the fields of {@link #projectionInOrder} to {@link #projection}. */
     final int[] reorderingIndexes;
@@ -52,16 +52,13 @@ public class Projection {
 
     /** Create a {@link Projection} of the provided {@code indexes}. */
     public static Projection of(int[] indexes) {
-        checkArgument(
-                indexes != null && indexes.length > 0,
-                "Projection must select at least one column, but got an empty projection.");
+        checkArgument(indexes != null, "Projection indexes must not be null.");
         return new Projection(indexes);
     }
 
     private Projection(int[] projection) {
         this.projection = projection;
-        this.projectionInOrder = Arrays.copyOf(projection, projection.length);
-        Arrays.sort(projectionInOrder);
+        this.projectionInOrder = Arrays.stream(projection).sorted().distinct().toArray();
         this.reorderingNeeded = !Arrays.equals(projection, projectionInOrder);
         this.reorderingIndexes = new int[projection.length];
         for (int i = 0; i < projection.length; i++) {

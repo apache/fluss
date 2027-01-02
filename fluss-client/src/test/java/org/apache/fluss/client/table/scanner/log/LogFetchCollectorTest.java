@@ -24,6 +24,7 @@ import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.ChangeType;
@@ -332,6 +333,30 @@ public class LogFetchCollectorTest {
         assertThat(scanRecords.buckets()).containsExactly(healthyBucket);
         assertThat(scanRecords.records(healthyBucket)).hasSize(10);
         assertThat(logFetchBuffer.isEmpty()).isTrue();
+    }
+
+    @Test
+    void testDeliverRecordsBeforeSchemaChange() throws Exception {
+        TableBucket healthy = new TableBucket(DATA1_TABLE_ID, 0);
+        TableBucket failed = new TableBucket(DATA1_TABLE_ID, 1);
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        healthy,
+                        FetchLogResultForBucket.records(
+                                healthy, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                        0L));
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        failed,
+                        FetchLogResultForBucket.error(
+                                failed,
+                                new ApiError(Errors.SCHEMA_CHANGE_EXCEPTION, "dropped field")),
+                        0L));
+
+        assertThat(logFetchCollector.collectFetch(logFetchBuffer).records(healthy)).hasSize(10);
+        assertThatThrownBy(() -> logFetchCollector.collectFetch(logFetchBuffer))
+                .isInstanceOf(SchemaChangeException.class);
+        assertThat(logScannerStatus.getBucketOffset(failed)).isZero();
     }
 
     @Test

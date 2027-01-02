@@ -18,6 +18,7 @@
 package org.apache.fluss.server.entity;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.server.log.FetchReaderContext;
 
 import javax.annotation.Nullable;
 
@@ -34,11 +35,12 @@ public final class FetchReqInfo {
     private final long fetchOffset;
     @Nullable private final int[] projectFields;
     private final Map<Integer, List<String>> variantFields;
+    @Nullable private final FetchReaderContext reader;
 
     private int maxBytes;
 
     public FetchReqInfo(long tableId, long fetchOffset, int maxBytes) {
-        this(tableId, fetchOffset, maxBytes, null, Collections.emptyMap());
+        this(tableId, fetchOffset, maxBytes, null, Collections.emptyMap(), null);
     }
 
     public FetchReqInfo(
@@ -46,12 +48,14 @@ public final class FetchReqInfo {
             long fetchOffset,
             int maxBytes,
             @Nullable int[] projectFields,
-            Map<Integer, List<String>> variantFields) {
+            Map<Integer, List<String>> variantFields,
+            @Nullable FetchReaderContext reader) {
         this.tableId = tableId;
         this.fetchOffset = fetchOffset;
         this.maxBytes = maxBytes;
         this.projectFields = projectFields;
         this.variantFields = variantFields;
+        this.reader = reader;
     }
 
     public long getTableId() {
@@ -73,6 +77,17 @@ public final class FetchReqInfo {
     @Nullable
     public int[] getProjectFields() {
         return projectFields;
+    }
+
+    /** Returns the logical field selection, absent for legacy positional fetches. */
+    @Nullable
+    public FetchReaderContext getReader() {
+        return reader;
+    }
+
+    /** Returns whether the server should project the physical batches. */
+    public boolean isProjectionPushdownEnabled() {
+        return reader == null ? projectFields != null : reader.isProjectionPushdownEnabled();
     }
 
     /** Returns optional Variant field hints indexed by table column. */
@@ -115,12 +130,18 @@ public final class FetchReqInfo {
 
         return fetchOffset == fetchReqInfo.fetchOffset
                 && maxBytes == fetchReqInfo.maxBytes
+                && Objects.equals(reader, fetchReqInfo.reader)
                 && variantFields.equals(fetchReqInfo.variantFields);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(
-                tableId, fetchOffset, maxBytes, Arrays.hashCode(projectFields), variantFields);
+                tableId,
+                fetchOffset,
+                maxBytes,
+                Arrays.hashCode(projectFields),
+                variantFields,
+                reader);
     }
 }

@@ -49,7 +49,8 @@ public enum ApiKeys {
     PRODUCE_LOG(1014, 0, 1, PUBLIC),
     // Version 1: Supports Variant field projection hints in fetch requests.
     // Version 2: Supports read_mode for synchronous secondary index watermark reads.
-    FETCH_LOG(1015, 0, 2, PUBLIC),
+    // Version 3: Binds reader schemas and selects fields by ID.
+    FETCH_LOG(1015, 0, 3, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -105,7 +106,7 @@ public enum ApiKeys {
     DROP_ACLS(1041, 0, 1, PUBLIC),
     LAKE_TIERING_HEARTBEAT(1042, 0, 0, PRIVATE),
     CONTROLLED_SHUTDOWN(1043, 0, 0, PRIVATE),
-    // Version 1: supports modifying the table distribution's bucket count.
+    // Version 1: supports modifying the bucket count and ordered schema changes.
     ALTER_TABLE(1044, 0, 1, PUBLIC),
     DESCRIBE_CLUSTER_CONFIGS(1045, 0, 0, PUBLIC),
     ALTER_CLUSTER_CONFIGS(1046, 0, 0, PUBLIC),
@@ -162,6 +163,9 @@ public enum ApiKeys {
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;
+
+    /** First FETCH_LOG version binding reader schemas and projections by field ID. */
+    public static final short FETCH_LOG_FIELD_ID_VERSION = 3;
 
     /** First GET_LATEST_KV_SNAPSHOTS version supporting explicit read_mode. */
     public static final short GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION = 1;

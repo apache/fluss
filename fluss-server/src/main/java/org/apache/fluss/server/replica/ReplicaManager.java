@@ -1987,8 +1987,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         "Fetching log record for replica {}, offset {}",
                         tb,
                         fetchReqInfo.getFetchOffset());
-                // todo: change here to modified project fields.
-                if (fetchReqInfo.getProjectFields() != null
+                if (fetchReqInfo.isProjectionPushdownEnabled()
                         && replica.getLogFormat() != LogFormat.ARROW) {
                     throw new InvalidColumnProjectionException(
                             String.format(
@@ -1997,14 +1996,11 @@ public class ReplicaManager implements ServerReconfigurable {
                 }
 
                 fetchParams.setCurrentFetch(
-                        tb.getTableId(),
-                        fetchOffset,
+                        fetchReqInfo,
                         adjustedMaxBytes,
                         replica.getSchemaGetter(),
                         replica.getArrowCompressionInfo(),
-                        fetchReqInfo.getProjectFields(),
-                        projectionsCache,
-                        fetchReqInfo.getVariantFields());
+                        projectionsCache);
 
                 // If the client prefers remote reads and the offset is covered, return remote fetch
                 // info.

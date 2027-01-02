@@ -360,20 +360,33 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+        short version = currentApiVersion();
+        boolean fromClient = isFromClient(request.getFollowerServerId());
+        if ((version < ApiKeys.FETCH_LOG_FIELD_ID_VERSION || !fromClient)
+                && request.getTablesReqsList().stream()
+                        .anyMatch(table -> table.hasReaderSchemaId() || table.hasProjection())) {
+            if (version < ApiKeys.FETCH_LOG_FIELD_ID_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Field ID projection requires FETCH_LOG version "
+                                + ApiKeys.FETCH_LOG_FIELD_ID_VERSION
+                                + " or newer.");
+            }
+            throw new InvalidRequestException("Only consumer fetches support reader schemas.");
+        }
         if (request.hasReadMode()) {
-            if (currentApiVersion() < ApiKeys.FETCH_LOG_READ_MODE_VERSION) {
+            if (version < ApiKeys.FETCH_LOG_READ_MODE_VERSION) {
                 throw new UnsupportedVersionException(
                         "Read mode requires FETCH_LOG version "
                                 + ApiKeys.FETCH_LOG_READ_MODE_VERSION
                                 + " or newer.");
             }
-            if (!isFromClient(request.getFollowerServerId())) {
+            if (!fromClient) {
                 throw new InvalidRequestException("Only consumer fetches support read mode.");
             }
         }
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
         Map<TableBucket, FetchLogResultForBucket> errorResponseMap = new HashMap<>();
-        if (isFromClient(request.getFollowerServerId())) {
+        if (fromClient) {
             for (PbFetchLogReqForTable pbTable : request.getTablesReqsList()) {
                 long tableId = pbTable.getTableId();
                 collectRoutingErrors(
@@ -397,7 +410,7 @@ public final class TabletService extends RpcServiceBase
         Map<TableBucket, FetchReqInfo> interesting =
                 // TODO: we should also authorize for follower, otherwise, users can mock follower
                 //  to skip the authorization.
-                authorizer != null && request.getFollowerServerId() < 0
+                authorizer != null && fromClient
                         ? authorizeRequestData(
                                 READ,
                                 fetchLogData,

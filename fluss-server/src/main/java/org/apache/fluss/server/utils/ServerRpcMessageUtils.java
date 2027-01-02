@@ -28,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidPartitionException;
@@ -208,6 +209,7 @@ import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.messages.StopReplicaRequest;
 import org.apache.fluss.rpc.messages.StopReplicaResponse;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
+import org.apache.fluss.rpc.protocol.AlterTableRequestCompat;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.security.acl.AclBinding;
@@ -234,6 +236,7 @@ import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotJsonSerde;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
+import org.apache.fluss.server.log.FetchReaderContext;
 import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
@@ -269,6 +272,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -458,13 +462,41 @@ public class ServerRpcMessageUtils {
         return databaseChanges;
     }
 
+    /** Decodes ordered schema changes or an append-only legacy request. */
     public static List<TableChange> toAlterTableSchemaChanges(AlterTableRequest request) {
-        List<TableChange> alterTableSchemaChanges = new ArrayList<>();
-        alterTableSchemaChanges.addAll(toAddColumns(request.getAddColumnsList()));
-        alterTableSchemaChanges.addAll(toDropColumns(request.getDropColumnsList()));
-        alterTableSchemaChanges.addAll(toRenameColumns(request.getRenameColumnsList()));
-        alterTableSchemaChanges.addAll(toModifyColumns(request.getModifyColumnsList()));
-        return alterTableSchemaChanges;
+        int[] order = request.getSchemaChangeOrders();
+        if (order.length == 0) {
+            if (!AlterTableRequestCompat.isLegacyAppend(request)) {
+                throw new InvalidAlterTableException(
+                        "Legacy requests support only top-level ADD COLUMN LAST.");
+            }
+            return toAddColumns(request.getAddColumnsList());
+        }
+
+        Map<Integer, Iterator<? extends TableChange>> operations = new HashMap<>();
+        operations.put(
+                AlterTableRequestCompat.ADD, toAddColumns(request.getAddColumnsList()).iterator());
+        operations.put(
+                AlterTableRequestCompat.DROP,
+                toDropColumns(request.getDropColumnsList()).iterator());
+        operations.put(
+                AlterTableRequestCompat.RENAME,
+                toRenameColumns(request.getRenameColumnsList()).iterator());
+        operations.put(
+                AlterTableRequestCompat.MODIFY,
+                toModifyColumns(request.getModifyColumnsList()).iterator());
+        List<TableChange> changes = new ArrayList<>(order.length);
+        for (int operation : order) {
+            Iterator<? extends TableChange> next = operations.get(operation);
+            if (next == null || !next.hasNext()) {
+                throw new InvalidAlterTableException("Invalid schema change order.");
+            }
+            changes.add(next.next());
+        }
+        if (operations.values().stream().anyMatch(Iterator::hasNext)) {
+            throw new InvalidAlterTableException("Incomplete schema change order.");
+        }
+        return changes;
     }
 
     public static List<TableChange> toAddColumns(List<PbAddColumn> addColumns) {
@@ -472,6 +504,11 @@ public class ServerRpcMessageUtils {
                 .filter(Objects::nonNull)
                 .map(
                         pbAddColumn -> {
+                            if (pbAddColumn.getColumnPositionType()
+                                    != ColumnPositionType.LAST.value()) {
+                                throw new InvalidAlterTableException(
+                                        "Unsupported ADD COLUMN position.");
+                            }
                             AggFunction aggFunction = toAggFunction(pbAddColumn);
                             return TableChange.addColumn(
                                     pbAddColumn.getColumnName(),
@@ -479,7 +516,10 @@ public class ServerRpcMessageUtils {
                                             pbAddColumn.getDataTypeJson(),
                                             DataTypeJsonSerde.INSTANCE),
                                     pbAddColumn.hasComment() ? pbAddColumn.getComment() : null,
-                                    toColumnPosition(pbAddColumn.getColumnPositionType()),
+                                    pbAddColumn.hasAfterColumn()
+                                            ? TableChange.ColumnPosition.after(
+                                                    pbAddColumn.getAfterColumn())
+                                            : TableChange.ColumnPosition.last(),
                                     aggFunction);
                         })
                 .collect(Collectors.toList());
@@ -526,6 +566,10 @@ public class ServerRpcMessageUtils {
 
     public static List<TableChange.SchemaChange> toModifyColumns(
             List<PbModifyColumn> modifyColumns) {
+        if (modifyColumns.stream()
+                .anyMatch(column -> !column.hasDataTypeJson() || column.hasColumnPositionType())) {
+            throw new InvalidAlterTableException("MODIFY COLUMN supports only type widening.");
+        }
         return modifyColumns.stream()
                 .filter(Objects::nonNull)
                 .map(
@@ -538,21 +582,8 @@ public class ServerRpcMessageUtils {
                                         pbModifyColumn.hasComment()
                                                 ? pbModifyColumn.getComment()
                                                 : null,
-                                        pbModifyColumn.hasColumnPositionType()
-                                                ? toColumnPosition(
-                                                        pbModifyColumn.getColumnPositionType())
-                                                : null))
+                                        null))
                 .collect(Collectors.toList());
-    }
-
-    private static TableChange.ColumnPosition toColumnPosition(int columnPositionType) {
-        ColumnPositionType opType = ColumnPositionType.from(columnPositionType);
-        switch (opType) {
-            case LAST:
-                return TableChange.ColumnPosition.last();
-            default:
-                throw new IllegalArgumentException("Unsupported column position type " + opType);
-        }
     }
 
     public static MetadataResponse buildMetadataResponse(
@@ -1179,22 +1210,34 @@ public class ServerRpcMessageUtils {
     public static Map<TableBucket, FetchReqInfo> getFetchLogData(FetchLogRequest request) {
         // The server consumes the shared fetch budget in request order.
         Map<TableBucket, FetchReqInfo> fetchDataMap = new LinkedHashMap<>();
-        for (PbFetchLogReqForTable fetchLogReqForTable : request.getTablesReqsList()) {
-            long tableId = fetchLogReqForTable.getTableId();
-            final int[] projectionFields;
-            if (fetchLogReqForTable.isProjectionPushdownEnabled()) {
-                projectionFields = fetchLogReqForTable.getProjectedFields();
-            } else {
-                projectionFields = null;
+        for (PbFetchLogReqForTable table : request.getTablesReqsList()) {
+            long tableId = table.getTableId();
+            boolean pushdown = table.isProjectionPushdownEnabled();
+            FetchReaderContext reader = null;
+            if (table.hasReaderSchemaId()) {
+                if (table.getProjectedFieldsCount() != 0) {
+                    throw new InvalidColumnProjectionException(
+                            "Cannot combine reader_schema_id with positional projected_fields.");
+                }
+                int schemaId = table.getReaderSchemaId();
+                if (schemaId < 0 || schemaId > Short.MAX_VALUE) {
+                    throw new InvalidRequestException("Invalid reader_schema_id " + schemaId);
+                }
+                int[] fieldIds =
+                        table.hasProjection() ? table.getProjection().getProjectedFieldIds() : null;
+                reader = new FetchReaderContext(schemaId, fieldIds, pushdown);
+            } else if (table.hasProjection()) {
+                throw new InvalidColumnProjectionException(
+                        "Field ID projection requires reader_schema_id.");
             }
+            int[] projectionFields = reader == null && pushdown ? table.getProjectedFields() : null;
 
             Map<Integer, List<String>> variantFields =
-                    fetchLogReqForTable.getVariantFieldProjectionsCount() == 0
+                    table.getVariantFieldProjectionsCount() == 0
                             ? Collections.emptyMap()
                             : new LinkedHashMap<>();
-            for (PbVariantFieldProjection hint :
-                    fetchLogReqForTable.getVariantFieldProjectionsList()) {
-                if (projectionFields == null
+            for (PbVariantFieldProjection hint : table.getVariantFieldProjectionsList()) {
+                if (!pushdown
                         || !hint.hasColumnIndex()
                         || hint.getFieldNamesCount() == 0
                         || variantFields.containsKey(hint.getColumnIndex())) {
@@ -1208,22 +1251,17 @@ public class ServerRpcMessageUtils {
             if (!variantFields.isEmpty()) {
                 variantFields = Collections.unmodifiableMap(variantFields);
             }
-            List<PbFetchLogReqForBucket> bucketsReqsList = fetchLogReqForTable.getBucketsReqsList();
-            for (PbFetchLogReqForBucket fetchLogReqForBucket : bucketsReqsList) {
-                int bucketId = fetchLogReqForBucket.getBucketId();
+            for (PbFetchLogReqForBucket bucket : table.getBucketsReqsList()) {
+                Long partitionId = bucket.hasPartitionId() ? bucket.getPartitionId() : null;
                 fetchDataMap.put(
-                        new TableBucket(
-                                tableId,
-                                fetchLogReqForBucket.hasPartitionId()
-                                        ? fetchLogReqForBucket.getPartitionId()
-                                        : null,
-                                bucketId),
+                        new TableBucket(tableId, partitionId, bucket.getBucketId()),
                         new FetchReqInfo(
                                 tableId,
-                                fetchLogReqForBucket.getFetchOffset(),
-                                fetchLogReqForBucket.getMaxFetchBytes(),
+                                bucket.getFetchOffset(),
+                                bucket.getMaxFetchBytes(),
                                 projectionFields,
-                                variantFields));
+                                variantFields,
+                                reader));
             }
         }
 

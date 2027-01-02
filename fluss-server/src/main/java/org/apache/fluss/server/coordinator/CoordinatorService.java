@@ -177,6 +177,7 @@ import org.apache.fluss.rpc.messages.RemoveServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
 import org.apache.fluss.rpc.netty.server.Session;
+import org.apache.fluss.rpc.protocol.AlterTableRequestCompat;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
@@ -804,6 +805,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         validateBulkLoadSupport(tablePath, tableDescriptor);
         if (!databaseExists) {
+            SchemaUpdate.validateNewFieldNames(tableDescriptor.getSchema().getRowType());
             metadataManager.createDatabase(
                     databaseName, DatabaseDescriptor.builder().build(), true);
         }
@@ -890,6 +892,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
             return;
         }
+        SchemaUpdate.validateNewFieldNames(tableDescriptor.getSchema().getRowType());
 
         // the distribution and bucket count must be set now
         //noinspection OptionalGetWithoutIsPresent
@@ -1137,11 +1140,13 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
 
         if (hasSchemaChanges) {
+            AlterTableRequestCompat.validateVersion(request, currentApiVersion());
             metadataManager.alterTableSchema(
                     tablePath,
                     alterSchemaChanges,
                     request.isIgnoreIfNotExists(),
-                    currentSession().getPrincipal());
+                    currentSession().getPrincipal(),
+                    true);
         }
 
         if (hasConfigChanges) {
