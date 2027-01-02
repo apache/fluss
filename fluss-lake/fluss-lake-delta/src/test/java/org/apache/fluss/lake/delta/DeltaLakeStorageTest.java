@@ -19,13 +19,16 @@ package org.apache.fluss.lake.delta;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.lake.delta.source.DeltaLakeSource;
+import org.apache.fluss.lake.delta.tiering.DeltaLakeTieringFactory;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
+import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.TablePath;
 
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link DeltaLakeStorage} and {@link DeltaLakeStoragePlugin}. */
 class DeltaLakeStorageTest {
@@ -50,21 +53,21 @@ class DeltaLakeStorageTest {
     void testCreateLakeTieringFactory() {
         LakeStorage lakeStorage = new DeltaLakeStorage(new Configuration());
 
-        assertThatThrownBy(lakeStorage::createLakeTieringFactory)
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("not supported yet");
+        LakeTieringFactory<?, ?> lakeTieringFactory = lakeStorage.createLakeTieringFactory();
+
+        assertThat(lakeTieringFactory).isInstanceOf(DeltaLakeTieringFactory.class);
+        assertThat(lakeTieringFactory.getWriteResultSerializer()).isNotNull();
+        assertThat(lakeTieringFactory.getCommittableSerializer()).isNotNull();
     }
 
     @Test
     void testCreateLakeSource() {
         LakeStorage lakeStorage = new DeltaLakeStorage(new Configuration());
 
-        assertThatThrownBy(
-                        () ->
-                                lakeStorage.createLakeSource(
-                                        TablePath.of("fluss", "log"),
-                                        new TableConfig(new Configuration())))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("not supported yet");
+        LakeSource<?> lakeSource =
+                lakeStorage.createLakeSource(
+                        TablePath.of("fluss", "log"), new TableConfig(new Configuration()));
+
+        assertThat(lakeSource).isInstanceOf(DeltaLakeSource.class);
     }
 }

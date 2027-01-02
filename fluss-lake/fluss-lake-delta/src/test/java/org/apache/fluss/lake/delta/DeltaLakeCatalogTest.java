@@ -23,6 +23,7 @@ import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.lake.delta.testutils.TestingFailingLogStore;
 import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
 import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
 import org.apache.fluss.metadata.Schema;
@@ -36,6 +37,7 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.utils.CloseableIterable;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -354,6 +357,50 @@ class DeltaLakeCatalogTest {
                 });
     }
 
+    @Test
+    void testCreateTableOnRecreatedTable() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "recreated");
+        TableDescriptor descriptor = logTableDescriptor(false);
+        // the recreated Delta table starts again at version 0
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("was recreated after");
+    }
+
+    @Test
+    void testCreateTableOnRecreatedTableWithNewCommits() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "recreated");
+        TableDescriptor descriptor = logTableDescriptor(false);
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+        // a commit of another engine brings the recreated Delta table to version 1
+        TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                .build(engine)
+                .buildUpdateTableTransaction("other-engine", Operation.WRITE)
+                .build(engine)
+                .commit(engine, CloseableIterable.emptyIterable());
+
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("was recreated after");
+    }
+
+    @Test
+    void testCreateTableOnDeletedTable() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "deleted");
+        TableDescriptor descriptor = logTableDescriptor(false);
+
+        // Fluss has a registered snapshot, but Delta table doesn't exist
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("doesn't exist anymore");
+        assertThat(tempWarehouseDir).isEmptyDirectory();
+    }
+
     @ParameterizedTest
     @CsvSource({
         "delta.columnMapping.mode, name",
@@ -376,6 +423,27 @@ class DeltaLakeCatalogTest {
                                         tablePath, descriptor, new TestingLakeCatalogContext()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("column mapping");
+        assertThat(new File(DeltaConfig.tablePath(configuration, tablePath))).doesNotExist();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"100k", "-100"})
+    void testCreateTableRejectsInvalidWriteBatchSize(String value) {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "invalid_write_batch_size");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .customProperty(DeltaConfig.WRITE_BATCH_SIZE, value)
+                        .build();
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath, descriptor, new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(DeltaConfig.WRITE_BATCH_SIZE);
         assertThat(new File(DeltaConfig.tablePath(configuration, tablePath))).doesNotExist();
     }
 
@@ -411,6 +479,42 @@ class DeltaLakeCatalogTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void testCreateTableStopsRetrying() {
+        configuration.setString(
+                "io.delta.kernel.logStore.file.impl", TestingFailingLogStore.class.getName());
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "create_retries");
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath,
+                                        logTableDescriptor(false),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(MaxCommitRetryLimitReachedException.class)
+                .hasMessageContaining("maximum number of retries (3)");
+    }
+
+    @Test
+    void testAlterTableStopsRetrying() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "alter_retries");
+        catalog.createTable(tablePath, logTableDescriptor(false), new TestingLakeCatalogContext());
+        configuration.setString(
+                "io.delta.kernel.logStore.file.impl", TestingFailingLogStore.class.getName());
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        tablePath,
+                                        Collections.singletonList(
+                                                TableChange.set("owner", "fluss-team")),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(MaxCommitRetryLimitReachedException.class)
+                .hasMessageContaining("maximum number of retries (3)");
     }
 
     @Test
@@ -540,6 +644,7 @@ class DeltaLakeCatalogTest {
                         TableChange.dropColumn("a"),
                         TableChange.set(ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key(), "other"),
                         TableChange.reset(ConfigOptions.TABLE_DATALAKE_DATABASE_NAME.key()),
+                        TableChange.set(DeltaConfig.WRITE_BATCH_SIZE, "100k"),
                         TableChange.set(
                                 ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "TRUE"))) {
             assertThatThrownBy(
@@ -572,6 +677,15 @@ class DeltaLakeCatalogTest {
                                 .getTableProperties())
                 .containsEntry(
                         "fluss." + ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "false");
+    }
+
+    private static TestingLakeCatalogContext registeredSnapshot(long snapshotId) {
+        return new TestingLakeCatalogContext() {
+            @Override
+            public Optional<Long> getCurrentLakeSnapshotId() {
+                return Optional.of(snapshotId);
+            }
+        };
     }
 
     private static TableDescriptor deltaPropertyDescriptor(String key, String value) {
