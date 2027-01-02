@@ -136,7 +136,7 @@ public class IcebergLakeSource
         Catalog catalog = IcebergCatalogUtils.createIcebergCatalog(icebergConfig);
         try {
             Table table = catalog.loadTable(toIceberg(tablePath));
-            return new IcebergRecordReader(context.lakeSplit().fileScanTask(), table, project) {
+            return new IcebergRecordReader(context.lakeSplit().fileScanTasks(), table, project) {
                 @Override
                 public void close() {
                     closeCatalog(catalog);

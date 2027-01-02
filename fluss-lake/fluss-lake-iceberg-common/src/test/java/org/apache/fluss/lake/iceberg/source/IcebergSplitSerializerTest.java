@@ -91,9 +91,9 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
     @Test
     void testSerializeNullPartitionValues() throws Exception {
         IcebergSplit goldenSplit = goldenSplit();
-        IcebergSplit nullPartition = new IcebergSplit(goldenSplit.fileScanTask(), 1, null);
+        IcebergSplit nullPartition = new IcebergSplit(goldenSplit.fileScanTasks(), 1, null);
         IcebergSplit nullPartitionValue =
-                new IcebergSplit(goldenSplit.fileScanTask(), 1, Arrays.asList("a", null));
+                new IcebergSplit(goldenSplit.fileScanTasks(), 1, Arrays.asList("a", null));
 
         for (IcebergSplit split : Arrays.asList(nullPartition, nullPartitionValue)) {
             IcebergSplit deserialized =
@@ -181,8 +181,8 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
 
             assertThat(deserialized.bucket()).isEqualTo(original.bucket());
             assertThat(deserialized.partition()).isEqualTo(original.partition());
-            assertThat(deserialized.fileScanTask().file().location())
-                    .isEqualTo(original.fileScanTask().file().location());
+            assertThat(deserialized.fileScanTasks().get(0).file().location())
+                    .isEqualTo(original.fileScanTasks().get(0).file().location());
         }
     }
 
@@ -211,8 +211,8 @@ class IcebergSplitSerializerTest extends IcebergSourceTestBase {
 
     @Test
     void testDeserializeUnknownVersion() {
-        assertThatThrownBy(() -> serializer.deserialize(3, new byte[0]))
+        assertThatThrownBy(() -> serializer.deserialize(4, new byte[0]))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("Unsupported IcebergSplit serializer version 3");
+                .hasMessageContaining("Unsupported IcebergSplit serializer version 4");
     }
 }

@@ -204,7 +204,8 @@ public class TestingGoldenFiles {
                         SchemaParser.toJson(SCHEMA),
                         PartitionSpecParser.toJson(SPEC),
                         ResidualEvaluator.of(SPEC, Expressions.greaterThan("id", 5), true));
-        return new IcebergSplit(task, 2, Collections.singletonList("2026-10-15"));
+        return new IcebergSplit(
+                Collections.singletonList(task), 2, Collections.singletonList("2026-10-15"));
     }
 
     /**
@@ -245,15 +246,21 @@ public class TestingGoldenFiles {
         assertThat(actual.bucket()).isEqualTo(expected.bucket());
         assertThat(actual.partition()).isEqualTo(expected.partition());
 
-        FileScanTask actualTask = actual.fileScanTask();
-        FileScanTask expectedTask = expected.fileScanTask();
-        assertThat(actualTask.schema().asStruct()).isEqualTo(expectedTask.schema().asStruct());
-        assertThat(actualTask.spec()).isEqualTo(expectedTask.spec());
-        assertThat(actualTask.start()).isEqualTo(expectedTask.start());
-        assertThat(actualTask.length()).isEqualTo(expectedTask.length());
-        assertThat(actualTask.residual().toString()).isEqualTo(expectedTask.residual().toString());
-        assertContentFileEquals(actualTask.file(), expectedTask.file());
-        assertContentFilesEqual(actualTask.deletes(), expectedTask.deletes());
+        List<FileScanTask> actualTasks = actual.fileScanTasks();
+        List<FileScanTask> expectedTasks = expected.fileScanTasks();
+        assertThat(actualTasks).hasSameSizeAs(expectedTasks);
+        for (int i = 0; i < actualTasks.size(); i++) {
+            FileScanTask actualTask = actualTasks.get(i);
+            FileScanTask expectedTask = expectedTasks.get(i);
+            assertThat(actualTask.schema().asStruct()).isEqualTo(expectedTask.schema().asStruct());
+            assertThat(actualTask.spec()).isEqualTo(expectedTask.spec());
+            assertThat(actualTask.start()).isEqualTo(expectedTask.start());
+            assertThat(actualTask.length()).isEqualTo(expectedTask.length());
+            assertThat(actualTask.residual().toString())
+                    .isEqualTo(expectedTask.residual().toString());
+            assertContentFileEquals(actualTask.file(), expectedTask.file());
+            assertContentFilesEqual(actualTask.deletes(), expectedTask.deletes());
+        }
     }
 
     /** Asserts that two write results are equal. */

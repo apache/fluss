@@ -29,9 +29,11 @@ import org.apache.fluss.utils.types.Tuple2;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.expressions.BoundPredicate;
@@ -41,14 +43,19 @@ import org.apache.iceberg.expressions.ExpressionVisitors;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.PropertyUtil;
+import org.apache.iceberg.util.TableScanUtil;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
@@ -84,8 +91,42 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
             }
             tableScan = tableScan.filter(snapshotFilter);
         }
+        Map<PartitionBucketKey, List<FileScanTask>> groupedTasks = new LinkedHashMap<>();
         try (CloseableIterable<FileScanTask> tasks = tableScan.planFiles()) {
-            tasks.forEach(task -> splits.add(toSplit(task)));
+            for (FileScanTask task : tasks) {
+                Tuple2<List<String>, Integer> bucket =
+                        partitionAndBucket(task.spec(), task.partition());
+                PartitionBucketKey key = new PartitionBucketKey(bucket.f0, bucket.f1);
+                groupedTasks.computeIfAbsent(key, k -> new ArrayList<>()).add(task);
+            }
+        }
+
+        long splitSize = tableScan.targetSplitSize();
+        int lookback =
+                PropertyUtil.propertyAsInt(
+                        table.properties(),
+                        TableProperties.SPLIT_LOOKBACK,
+                        TableProperties.SPLIT_LOOKBACK_DEFAULT);
+        long openFileCost =
+                PropertyUtil.propertyAsLong(
+                        table.properties(),
+                        TableProperties.SPLIT_OPEN_FILE_COST,
+                        TableProperties.SPLIT_OPEN_FILE_COST_DEFAULT);
+
+        for (Map.Entry<PartitionBucketKey, List<FileScanTask>> entry : groupedTasks.entrySet()) {
+            PartitionBucketKey key = entry.getKey();
+            try (CloseableIterable<ScanTaskGroup<FileScanTask>> taskGroups =
+                    TableScanUtil.planTaskGroups(
+                            CloseableIterable.withNoopClose(entry.getValue()),
+                            splitSize,
+                            lookback,
+                            openFileCost)) {
+                for (ScanTaskGroup<FileScanTask> taskGroup : taskGroups) {
+                    splits.add(
+                            new IcebergSplit(
+                                    new ArrayList<>(taskGroup.tasks()), key.bucket, key.partition));
+                }
+            }
         }
         return splits;
     }
@@ -164,7 +205,7 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
 
     static IcebergSplit toSplit(FileScanTask task) {
         Tuple2<List<String>, Integer> bucket = partitionAndBucket(task.spec(), task.partition());
-        return new IcebergSplit(task, bucket.f1, bucket.f0);
+        return new IcebergSplit(Collections.singletonList(task), bucket.f1, bucket.f0);
     }
 
     static Tuple2<List<String>, Integer> partitionAndBucket(PartitionSpec spec, StructLike values) {
@@ -187,5 +228,32 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
             partition.add(values.get(i, String.class));
         }
         return Tuple2.of(partition, bucket);
+    }
+
+    private static final class PartitionBucketKey {
+        private final List<String> partition;
+        private final int bucket;
+
+        private PartitionBucketKey(List<String> partition, int bucket) {
+            this.partition = partition;
+            this.bucket = bucket;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            PartitionBucketKey that = (PartitionBucketKey) o;
+            return bucket == that.bucket && Objects.equals(partition, that.partition);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(partition, bucket);
+        }
     }
 }

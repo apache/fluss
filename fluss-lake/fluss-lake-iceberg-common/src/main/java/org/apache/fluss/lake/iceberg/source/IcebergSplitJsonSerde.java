@@ -28,10 +28,11 @@ import org.apache.iceberg.ScanTaskParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
+import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.getArrayField;
 import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.getField;
-import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.writeIcebergJsonField;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
@@ -59,6 +60,7 @@ public class IcebergSplitJsonSerde
     private static final String BUCKET_FIELD = "bucket";
     private static final String PARTITION_FIELD = "partition";
     private static final String FILE_SCAN_TASK_FIELD = "file_scan_task";
+    private static final String FILE_SCAN_TASKS_FIELD = "file_scan_tasks";
 
     private static final boolean CASE_SENSITIVE = true;
 
@@ -78,36 +80,56 @@ public class IcebergSplitJsonSerde
             generator.writeEndArray();
         }
 
-        writeIcebergJsonField(
-                generator, FILE_SCAN_TASK_FIELD, ScanTaskParser.toJson(split.fileScanTask()));
+        generator.writeArrayFieldStart(FILE_SCAN_TASKS_FIELD);
+        for (FileScanTask task : split.fileScanTasks()) {
+            generator.writeRawValue(ScanTaskParser.toJson(task));
+        }
+        generator.writeEndArray();
         generator.writeEndObject();
     }
 
     @Override
     public IcebergSplit deserialize(JsonNode node) {
-
-        JsonNode bucketNode = getField(node, BUCKET_FIELD);
-        checkArgument(bucketNode.isInt(), "Field %s must be an integer.", BUCKET_FIELD);
-
-        JsonNode partitionNode = getField(node, PARTITION_FIELD);
-        List<String> partition;
-        if (partitionNode.isNull()) {
-            partition = null;
-        } else {
-            checkArgument(partitionNode.isArray(), "Field %s must be an array.", PARTITION_FIELD);
-            partition = new ArrayList<>(partitionNode.size());
-            for (JsonNode valueNode : partitionNode) {
-                checkArgument(
-                        valueNode.isNull() || valueNode.isTextual(),
-                        "Field %s must contain strings.",
-                        PARTITION_FIELD);
-                partition.add(valueNode.isNull() ? null : valueNode.asText());
-            }
+        int bucket = readBucket(node);
+        List<String> partition = readPartition(node);
+        JsonNode tasksNode = getArrayField(node, FILE_SCAN_TASKS_FIELD);
+        List<FileScanTask> fileScanTasks = new ArrayList<>(tasksNode.size());
+        for (JsonNode taskNode : tasksNode) {
+            fileScanTasks.add(ScanTaskParser.fromJson(taskNode.toString(), CASE_SENSITIVE));
         }
+        return new IcebergSplit(fileScanTasks, bucket, partition);
+    }
 
+    /** Deserializes a version 2 {@link IcebergSplit} with a single {@code file_scan_task}. */
+    public IcebergSplit deserializeV2(JsonNode node) {
+        int bucket = readBucket(node);
+        List<String> partition = readPartition(node);
         FileScanTask fileScanTask =
                 ScanTaskParser.fromJson(
                         getField(node, FILE_SCAN_TASK_FIELD).toString(), CASE_SENSITIVE);
-        return new IcebergSplit(fileScanTask, bucketNode.intValue(), partition);
+        return new IcebergSplit(Collections.singletonList(fileScanTask), bucket, partition);
+    }
+
+    private static int readBucket(JsonNode node) {
+        JsonNode bucketNode = getField(node, BUCKET_FIELD);
+        checkArgument(bucketNode.isInt(), "Field %s must be an integer.", BUCKET_FIELD);
+        return bucketNode.intValue();
+    }
+
+    private static List<String> readPartition(JsonNode node) {
+        JsonNode partitionNode = getField(node, PARTITION_FIELD);
+        if (partitionNode.isNull()) {
+            return null;
+        }
+        checkArgument(partitionNode.isArray(), "Field %s must be an array.", PARTITION_FIELD);
+        List<String> partition = new ArrayList<>(partitionNode.size());
+        for (JsonNode valueNode : partitionNode) {
+            checkArgument(
+                    valueNode.isNull() || valueNode.isTextual(),
+                    "Field %s must contain strings.",
+                    PARTITION_FIELD);
+            partition.add(valueNode.isNull() ? null : valueNode.asText());
+        }
+        return partition;
     }
 }

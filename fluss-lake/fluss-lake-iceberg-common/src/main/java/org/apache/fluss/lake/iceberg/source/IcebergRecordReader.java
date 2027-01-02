@@ -29,6 +29,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.utils.CloseableIterator;
 
+import org.apache.iceberg.BaseCombinedScanTask;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Schema;
@@ -44,6 +45,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.stream.IntStream;
 
 import static org.apache.fluss.lake.iceberg.IcebergSchemaUtils.LEGACY_SYSTEM_COLUMNS;
@@ -60,11 +62,12 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
     /** Sentinel value emitted when the lake table has no per-record offset/timestamp. */
     private static final long NO_SYSTEM_COLUMN_VALUE = -1L;
 
-    private final FileScanTask fileScanTask;
+    private final List<FileScanTask> fileScanTasks;
     private final TableScan tableScan;
 
-    public IcebergRecordReader(FileScanTask fileScanTask, Table table, @Nullable int[][] project) {
-        this.fileScanTask = fileScanTask;
+    public IcebergRecordReader(
+            List<FileScanTask> fileScanTasks, Table table, @Nullable int[][] project) {
+        this.fileScanTasks = fileScanTasks;
         this.tableScan = project == null ? table.newScan() : applyProject(table.newScan(), project);
     }
 
@@ -72,7 +75,8 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
     public CloseableIterator<LogRecord> read() throws IOException {
         IcebergGenericReader reader = new IcebergGenericReader(tableScan, true);
         return new IcebergRecordAsFlussRecordIterator(
-                reader.open(fileScanTask), tableScan.schema().asStruct());
+                reader.open(new BaseCombinedScanTask(fileScanTasks)),
+                tableScan.schema().asStruct());
     }
 
     @Override
@@ -82,8 +86,7 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         cols.add(MetadataColumns.ROW_POSITION);
         IcebergGenericReader reader =
                 new IcebergGenericReader(tableScan.project(new Schema(cols)), true);
-        return new IcebergRowWithPosIterator(
-                reader.open(fileScanTask), posIndex, IcebergSplit.getFileName(fileScanTask));
+        return new MultiTaskRowWithPosIterator(reader, fileScanTasks, posIndex);
     }
 
     private TableScan applyProject(TableScan tableScan, int[][] projects) {
@@ -188,6 +191,58 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         @Override
         RowWithPosResult wrap(Record icebergRecord, InternalRow row) {
             return result.set(row, icebergRecord.get(posIndex, Long.class), fileName);
+        }
+    }
+
+    /** Chains per-task {@link IcebergRowWithPosIterator} instances across a combined split. */
+    private static class MultiTaskRowWithPosIterator implements CloseableIterator<RowWithPosResult> {
+
+        private final IcebergGenericReader reader;
+        private final List<FileScanTask> fileScanTasks;
+        private final int posIndex;
+        private int nextTaskIndex;
+        private @Nullable IcebergRowWithPosIterator current;
+
+        private MultiTaskRowWithPosIterator(
+                IcebergGenericReader reader, List<FileScanTask> fileScanTasks, int posIndex) {
+            this.reader = reader;
+            this.fileScanTasks = fileScanTasks;
+            this.posIndex = posIndex;
+            this.nextTaskIndex = 0;
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (current == null || !current.hasNext()) {
+                if (current != null) {
+                    current.close();
+                    current = null;
+                }
+                if (nextTaskIndex >= fileScanTasks.size()) {
+                    return false;
+                }
+                FileScanTask task = fileScanTasks.get(nextTaskIndex++);
+                current =
+                        new IcebergRowWithPosIterator(
+                                reader.open(task), posIndex, IcebergSplit.getFileName(task));
+            }
+            return true;
+        }
+
+        @Override
+        public RowWithPosResult next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            return current.next();
+        }
+
+        @Override
+        public void close() {
+            if (current != null) {
+                current.close();
+                current = null;
+            }
         }
     }
 }
