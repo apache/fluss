@@ -341,6 +341,7 @@ public final class Schema implements Serializable {
     public static final class Builder {
         private final List<Column> columns;
         private @Nullable PrimaryKey primaryKey;
+
         /** Allows nullable indexed columns in derived physical index primary keys only. */
         private boolean preservePrimaryKeyNullability;
 

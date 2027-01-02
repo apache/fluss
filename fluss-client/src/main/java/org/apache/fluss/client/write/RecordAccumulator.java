@@ -1821,6 +1821,7 @@ public final class RecordAccumulator {
         public final Set<Integer> readyNodes;
         public final long nextReadyCheckDelayMs;
         public final Set<PhysicalTablePath> unknownLeaderTables;
+
         /** Tables or partitions with queued batches for buckets missing from the cached layout. */
         public final Set<PhysicalTablePath> bucketLayoutCheckTables;
 

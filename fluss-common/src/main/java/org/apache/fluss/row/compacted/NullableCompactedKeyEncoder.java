@@ -39,6 +39,7 @@ public final class NullableCompactedKeyEncoder implements KeyEncoder {
     private final CompactedKeyWriter writer = new CompactedKeyWriter();
     private final InternalRow.FieldGetter[] fieldGetters;
     private final ValueWriter[] fieldWriters;
+
     /** Binds key fields in the requested order. */
     public NullableCompactedKeyEncoder(RowType rowType, List<String> keys) {
         int[] positions = resolveKeyFieldPositions(rowType, keys);

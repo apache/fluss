@@ -68,6 +68,7 @@ class LookupNormalizerTest {
     private static final RowType SCHEMA = schema();
     private static final int[] PK = {0, 1, 2, 3};
     private static final int[] NONE = {};
+
     /**
      * Name, lookup keys, primary key, bucket key, partition keys, projection, then the expected
      * lookup type, lookup keys sent to Fluss, and whether the client filters the result. Unless

@@ -119,7 +119,9 @@
         <log4j.version>2.25.4</log4j.version>
         <jaxb.api.version>2.3.1</jaxb.api.version>
         <junit5.version>5.9.1</junit5.version>
-        <mockito.version>3.4.6</mockito.version>
+        <mockito.version>4.11.0</mockito.version>
+        <!-- Newer than Mockito's own Byte Buddy, which predates Java 21 -->
+        <byte-buddy.version>1.17.8</byte-buddy.version>
         <assertj.version>3.27.7</assertj.version>
 
         <protobuf.version>3.25.5</protobuf.version>
@@ -173,6 +175,8 @@
             -Djdk.reflect.useDirectMethodHandle=false
             -Dio.netty.tryReflectionSetAccessible=true
         </extraJavaTestArgs>
+        <!-- Test JVM args for a single module, e.g. an add-exports only its tests need. -->
+        <surefire.module.config/>
     </properties>
 
     <dependencies>
@@ -247,6 +251,18 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>net.bytebuddy</groupId>
+                <artifactId>byte-buddy</artifactId>
+                <version>${byte-buddy.version}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>net.bytebuddy</groupId>
+                <artifactId>byte-buddy-agent</artifactId>
+                <version>${byte-buddy.version}</version>
+            </dependency>
+
             <dependency>
                 <groupId>org.apache.hadoop</groupId>
                 <artifactId>hadoop-common</artifactId>
@@ -469,7 +485,8 @@
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-compiler-plugin</artifactId>
-                        <configuration>
+                        <!-- Replaces the default configuration: javac 8 has no release option. -->
+                        <configuration combine.self="override">
                             <source>${target.java.version}</source>
                             <target>${target.java.version}</target>
                             <useIncrementalCompilation>false</useIncrementalCompilation>
@@ -577,16 +594,12 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.8.0</version>
                 <configuration>
-                    <source>${target.java.version}</source>
-                    <target>${target.java.version}</target>
+                    <!-- Compile against the target JDK's API, not just its class file version, so
+                    jars built on a newer JDK still link on the target JDK. -->
+                    <release>${target.java.version}</release>
                     <!-- The semantics of this option are reversed, see MCOMPILER-209. -->
                     <useIncrementalCompilation>false</useIncrementalCompilation>
                     <compilerArgs >
-                        <arg>--add-exports=java.base/sun.net.util=ALL-UNNAMED</arg>
-                        <arg>--add-exports=java.management/sun.management=ALL-UNNAMED</arg>
-                        <arg>--add-exports=java.rmi/sun.rmi.registry=ALL-UNNAMED</arg>
-                        <arg>--add-exports=java.security.jgss/sun.security.krb5=ALL-UNNAMED</arg>
-                        <arg>--add-exports=java.base/sun.nio.ch=ALL-UNNAMED</arg>
                         <!-- Prevents recompilation due to missing package-info.class, see MCOMPILER-205 -->
                         <arg>-Xpkginfo:always</arg>
                     </compilerArgs>
@@ -743,7 +756,7 @@
                         <junit.jupiter.execution.parallel.config.strategy>dynamic
                         </junit.jupiter.execution.parallel.config.strategy>
                     </systemPropertyVariables>
-                    <argLine>@{argLine} -Xms256m -Xmx2048m -XX:+UseG1GC ${extraJavaTestArgs}</argLine>
+                    <argLine>@{argLine} -Xms256m -Xmx2048m -XX:+UseG1GC ${extraJavaTestArgs} ${surefire.module.config}</argLine>
                 </configuration>
                 <executions>
                     <!--execute all the unit tests-->
@@ -986,9 +999,7 @@
                     <artifactId>maven-compiler-plugin</artifactId>
                     <version>3.8.0</version>
                     <configuration>
-                        <!-- Make sure that we only use Java 8 compatible APIs -->
-                        <source>${target.java.version}</source>
-                        <target>${target.java.version}</target>
+                        <release>${target.java.version}</release>
                         <!-- The semantics of this option are reversed, see MCOMPILER-209. -->
                         <useIncrementalCompilation>false</useIncrementalCompilation>
                         <compilerArgs>
@@ -1036,7 +1047,7 @@
                         <skip>${skip.on.java8}</skip>
                         <java>
                             <googleJavaFormat>
-                                <version>1.15.0</version>
+                                <version>1.24.0</version>
                                 <style>AOSP</style>
                             </googleJavaFormat>
 
@@ -1046,8 +1057,6 @@
                                     org.apache.fluss,,javax,java,scala,\#
                                 </order>
                             </importOrder>
-
-                            <removeUnusedImports/>
                         </java>
                         <scala>
                             <scalafmt>

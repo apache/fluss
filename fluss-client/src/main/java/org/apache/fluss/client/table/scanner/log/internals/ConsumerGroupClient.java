@@ -84,6 +84,7 @@ public final class ConsumerGroupClient implements AutoCloseable {
     private final boolean autoCommitEnabled;
     private final long autoCommitIntervalMs;
     private final long requestTimeoutMs;
+
     /** The cached owner gateway; null while the owner is unknown. */
     private TabletServerGateway ownerGateway;
 

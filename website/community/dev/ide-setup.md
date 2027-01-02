@@ -98,9 +98,10 @@ install them, and restart the IDE if prompted:
 * [Checkstyle-IDEA](https://plugins.jetbrains.com/plugin/1065-checkstyle-idea)
 
 You will also need to install the [google-java-format](https://github.com/google/google-java-format)
-plugin. However, a specific version of this plugin is required. Download
-[google-java-format v1.7.0.6](https://plugins.jetbrains.com/plugin/8527-google-java-format/versions/stable/115957)
-and install it as follows. **Make sure to never update this plugin**.
+plugin. However, a specific version of this plugin is required: it must match the google-java-format
+version that Spotless uses (1.24.0). Download
+[google-java-format v1.24.0.0](https://plugins.jetbrains.com/plugin/8527-google-java-format/versions/stable/614263)
+and install it as follows. **Do not update this plugin** unless the version used by Spotless changes.
 
 1. Go to "Settings" → "Plugins".
 2. Click the gear icon and select "Install Plugin from Disk".
@@ -205,16 +206,10 @@ If you do not want to expose your email address in Git commits, you can activate
 
 This section lists issues that developers have run into in the past when working with IntelliJ.
 
-#### Compilation fails with `invalid flag: --add-exports=java.base/sun.net.util=ALL-UNNAMED`
-
-This happens if the "java11" Maven profile is active, but an older JDK version is used. Go to
-"View" → "Tool Windows" → "Maven" and uncheck the "java11" profile. Afterwards, reimport the
-project.
-
 #### Compilation fails with `package sun.misc does not exist`
 
-This happens if you are using JDK 11 and compile to Java 8 with the `--release` option. This option is currently incompatible with our build setup.
-Go to "Settings" → "Build, Execution, Deployment" → "Compiler" → "Java Compiler" and uncheck the "Use '--release' option for cross-compilation (Java 9 and later)".
+This happens if the "java8" Maven profile is active and you compile to Java 8 with the `--release` option on JDK 11 or later.
+Go to "View" → "Tool Windows" → "Maven" and uncheck the "java8" profile, or go to "Settings" → "Build, Execution, Deployment" → "Compiler" → "Java Compiler" and uncheck the "Use '--release' option for cross-compilation (Java 9 and later)".
 
 #### Examples fail with a `NoClassDefFoundError` for Fluss classes.
 
