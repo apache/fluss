@@ -95,6 +95,7 @@ gateway.cluster.default.connection.idle-timeout: 10m
 # Use trust (anonymous access), password (HTTP Basic), or a registered
 # authenticator. In trust mode, omit Authorization or send one valid Basic
 # header. The username is unverified. Other schemes return HTTP 401.
+# Separate names with commas for multiple HTTP schemes. Use trust alone.
 # Protect credentials with TLS at the ingress and secure the hop to the Gateway.
 gateway.security.authentication: trust
 

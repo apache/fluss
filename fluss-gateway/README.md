@@ -86,9 +86,11 @@ curl -i http://127.0.0.1:8080/v1/clusters
 curl -i -H 'Authorization: Bearer local-test-token' http://127.0.0.1:8080/v1/clusters
 ```
 
-Registration alone leaves the default `trust` mode in effect. Omit
-`gateway.security.users` for custom authenticators. Only the selected
-factory runs, once before the listeners bind. Load plugin settings in the
+Registration alone leaves the default `trust` mode in effect. To accept both
+Basic and Bearer, set `gateway.security.authentication` to `password,example`
+and configure `gateway.security.users`. Use `trust` alone.
+
+Each selected factory runs once before the listeners bind. Load plugin settings in the
 factory using a separate environment prefix, as the Gateway rejects unknown
 `FLUSS_GATEWAY__*` variables.
 

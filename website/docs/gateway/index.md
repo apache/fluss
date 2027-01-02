@@ -79,9 +79,14 @@ at the prompt. Missing or invalid credentials return HTTP 401 with a Basic
 challenge. Health, readiness, and the separate metrics listener remain public.
 
 Custom distributions [register an `Authenticator` and its HTTP scheme](https://github.com/apache/fluss/blob/main/fluss-gateway/README.md#custom-http-authenticators).
-Set `gateway.security.authentication` to the name declared by the plugin
-(`Authenticator::NAME`) and omit `gateway.security.users`. Registration alone
-leaves the default `trust` mode in effect.
+Set `gateway.security.authentication` to one or more comma-separated plugin
+names (`Authenticator::NAME`). For example, `password,example` enables Basic and
+the example plugin's Bearer scheme. Set `gateway.security.users` only when
+`password` is enabled. Use `trust` alone.
+
+With multiple authenticators, each HTTP scheme must be unique. The Gateway
+matches the `Authorization` scheme case-insensitively and never tries another
+authenticator on failure.
 
 At DEBUG level, Gateway access logs include the request ID, verified `caller`
 and any distinct `mapped_user`. Requests in `trust` mode and requests that fail

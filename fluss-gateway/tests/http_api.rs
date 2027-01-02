@@ -447,6 +447,137 @@ async fn registered_authenticator_is_selected_by_name() {
     gateway.shutdown().await.unwrap();
 }
 
+struct ApiKey;
+
+fn api_key(request: &HttpAuthContext<'_>) -> Result<Secret, AuthenticationError> {
+    request
+        .headers
+        .get("x-api-key")
+        .and_then(|key| key.to_str().ok())
+        .map(Secret::new)
+        .ok_or(AuthenticationError::Unauthenticated)
+}
+
+impl Authenticator for ApiKey {
+    const NAME: &'static str = "api-key";
+    type Credential = Secret;
+
+    async fn authenticate(&self, key: Secret) -> Result<GatewayPrincipal, AuthenticationError> {
+        match key.expose() {
+            "valid" => GatewayPrincipal::verified("reader"),
+            _ => Err(AuthenticationError::Unauthenticated),
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_listener_routes_by_scheme_regardless_of_configuration_order() {
+    for modes in ["password, directory, api-key", "api-key,directory"] {
+        let mut config = gateway_config();
+        config.security.authentication = modes.into();
+        let has_password = modes.contains("password");
+        config.security.users = has_password.then(|| Secret::new("alice:secret"));
+        let gateway = GatewayBuilder::new()
+            .register_authenticator(EXAMPLE, || Ok(Directory))
+            .unwrap()
+            .register_authenticator(HttpScheme::new("Key", "", api_key), || Ok(ApiKey))
+            .unwrap()
+            .start(config)
+            .await
+            .unwrap();
+        let api = Api::new(format!("http://{}", gateway.local_addr()));
+        let path = "/v1/clusters";
+        let basic = api.basic_auth("alice", "secret").get(path).await;
+        assert_eq!(basic.status(), if has_password { 200 } else { 401 });
+        let wrong = api.basic_auth("alice", "wrong").get(path).await;
+        assert_eq!(wrong.status(), 401);
+
+        // A valid X-Api-Key must not rescue a missing, failed or ambiguous scheme.
+        for (headers, expected) in [
+            (&["kEy"][..], 200),
+            (&[], 401),
+            (&["Basic"], 401),
+            (&["eXaMpLe valid"], 200),
+            (&["Example"], 401),
+            (&["Example wrong"], 401),
+            (&["Example offline"], 503),
+            (&["Bearer valid"], 401),
+            (&["Key", "Example valid"], 401),
+        ] {
+            let mut request = api
+                .request(reqwest::Method::GET, path)
+                .header("x-api-key", "valid");
+            for &value in headers {
+                request = request.header("authorization", value);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), expected, "{modes}: {headers:?}");
+        }
+
+        let document = api
+            .auth("Example", "valid")
+            .get_ok("/v1/openapi.json")
+            .await;
+        let schemes = &document["components"]["securitySchemes"];
+        assert_eq!(schemes["httpAuth_directory"]["scheme"], "example");
+        assert_eq!(schemes["httpAuth_api-key"]["scheme"], "key");
+        if has_password {
+            let response = api.get(path).await;
+            assert_eq!(response.status(), 401);
+            let challenges = response.headers().get_all("www-authenticate");
+            assert_eq!(
+                challenges.iter().collect::<Vec<_>>(),
+                [
+                    r#"Basic realm="fluss-gateway", charset="UTF-8""#,
+                    r#"Example realm="catalog""#,
+                    "Key"
+                ]
+            );
+            assert_eq!(
+                document["security"],
+                serde_json::json!([
+                    {"basicAuth": []}, {"httpAuth_directory": []}, {"httpAuth_api-key": []}
+                ])
+            );
+        }
+        gateway.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rejects_conflicting_authenticators_before_initializing_plugins() {
+    for (modes, expected) in [
+        ("trust,directory", "trust must be used alone"),
+        ("directory,trust", "trust must be used alone"),
+        ("directory,directory", "duplicate authenticator"),
+        ("directory,unknown", "not registered"),
+        ("directory,", "empty authenticator"),
+        ("directory,password", "duplicate HTTP authentication scheme"),
+        ("password,directory", "duplicate HTTP authentication scheme"),
+        ("directory,api-key", "duplicate HTTP authentication scheme"),
+    ] {
+        let mut config = gateway_config();
+        config.security.authentication = modes.into();
+        let scheme = if modes.contains("password") {
+            config.security.users = Some(Secret::new("alice:secret"));
+            HttpScheme::new("bAsIc", "", directory_token)
+        } else {
+            EXAMPLE
+        };
+        let result = GatewayBuilder::new()
+            .register_authenticator(scheme, || -> Result<Directory, _> {
+                panic!("invalid configuration ran the plugin factory")
+            })
+            .unwrap()
+            .register_authenticator(HttpScheme::new("eXaMpLe", "", api_key), || Ok(ApiKey))
+            .unwrap()
+            .start(config)
+            .await;
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains(expected), "{modes}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn invalid_registrations_and_initialization_errors_are_rejected() {
     let mut config = gateway_config();

@@ -22,7 +22,7 @@ use crate::auth::{
     AuthenticationError, Authenticator, GatewayPrincipal, MAX_AUTHORIZATION_BYTES,
     PasswordCredentials, Secret, valid_principal,
 };
-use crate::config::ConfigError;
+use crate::config::{ConfigError, TRUST_MODE};
 use crate::error::GatewayError;
 use async_trait::async_trait;
 use axum::extract::{ConnectInfo, Request, State};
@@ -131,7 +131,7 @@ type Extractor<C> = fn(&HttpAuthContext<'_>) -> Result<C, AuthenticationError>;
 
 /// Extracts credentials from HTTP request metadata.
 pub struct HttpScheme<C> {
-    /// HTTP authentication scheme used for the 401 challenge and OpenAPI.
+    /// HTTP authentication scheme used for routing, the 401 challenge and OpenAPI.
     pub name: &'static str,
     parameters: &'static str,
     extract: Extractor<C>,
@@ -179,6 +179,7 @@ impl<A: Authenticator> HttpAuthenticator for HttpAdapter<A> {
 pub(crate) struct HttpAuthState {
     authenticator: Option<Box<dyn HttpAuthenticator>>,
     challenge: HeaderValue,
+    pub(super) authenticator_name: &'static str,
     pub(super) scheme: HeaderName,
 }
 
@@ -192,19 +193,20 @@ impl<C> HttpScheme<C> {
         }
     }
 
-    pub(crate) fn bind(
+    pub(crate) fn bind<A: Authenticator<Credential = C> + 'static>(
         self,
-        authenticator: impl Authenticator<Credential = C> + 'static,
+        authenticator: A,
     ) -> Result<HttpAuthState, ConfigError> {
         let adapter = HttpAdapter {
             extract: self.extract,
             authenticator,
         };
-        self.build(Some(Box::new(adapter)))
+        self.build(A::NAME, Some(Box::new(adapter)))
     }
 
     fn build(
         &self,
+        authenticator_name: &'static str,
         authenticator: Option<Box<dyn HttpAuthenticator>>,
     ) -> Result<HttpAuthState, ConfigError> {
         let scheme = self.name;
@@ -224,6 +226,7 @@ impl<C> HttpScheme<C> {
         Ok(HttpAuthState {
             authenticator,
             challenge,
+            authenticator_name,
             scheme: name,
         })
     }
@@ -231,7 +234,20 @@ impl<C> HttpScheme<C> {
 
 impl HttpAuthState {
     pub(crate) fn trust() -> Result<Self, ConfigError> {
-        basic().build(None)
+        basic().build(TRUST_MODE, None)
+    }
+
+    fn select<'a>(schemes: &'a [Self], context: &HttpAuthContext<'_>) -> Option<&'a Self> {
+        // A standalone plugin may extract credentials from other request metadata.
+        if let [only] = schemes {
+            return Some(only);
+        }
+        // The scheme alone can select a plugin that reads credentials from another header.
+        let authorization = context.authorization?.as_bytes();
+        let name = authorization.split(|&b| b == b' ').next()?;
+        schemes
+            .iter()
+            .find(|auth| auth.scheme.as_str().as_bytes().eq_ignore_ascii_case(name))
     }
 
     pub(super) fn is_trust(&self) -> bool {
@@ -254,12 +270,15 @@ impl HttpAuthState {
 
 /// Checks credentials before the route group's concurrency limit or any body reads.
 pub(super) async fn authenticate(
-    State(auth): State<Arc<HttpAuthState>>,
+    State(auth): State<Arc<[HttpAuthState]>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let result = match HttpAuthContext::try_from(&request) {
-        Ok(context) => auth.authenticate(context).await,
+        Ok(context) => match HttpAuthState::select(&auth, &context) {
+            Some(selected) => selected.authenticate(context).await,
+            None => Err(AuthenticationError::Unauthenticated),
+        },
         Err(error) => Err(error),
     };
     let mut response = match result {
@@ -274,9 +293,11 @@ pub(super) async fn authenticate(
         Err(error) => error_response(&error.into(), &request_id(&request)),
     };
     if response.status() == StatusCode::UNAUTHORIZED {
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, auth.challenge.clone());
+        for scheme in auth.iter() {
+            response
+                .headers_mut()
+                .append(header::WWW_AUTHENTICATE, scheme.challenge.clone());
+        }
     }
     response
 }

@@ -270,7 +270,10 @@ impl RunningGateway {
     }
 }
 
-type HttpAuthenticatorFactory = Box<dyn FnOnce() -> Result<HttpAuthState, ConfigError> + Send>;
+struct HttpAuthenticatorFactory {
+    scheme: &'static str,
+    create: Box<dyn FnOnce() -> Result<HttpAuthState, ConfigError> + Send>,
+}
 
 /// Configures the HTTP authenticators available at Gateway startup.
 #[derive(Default)]
@@ -285,7 +288,7 @@ impl GatewayBuilder {
     }
 
     /// Registers a factory under [`Authenticator::NAME`] with its HTTP credential scheme.
-    /// Only the selected factory runs, once before the listeners bind.
+    /// Each selected factory runs once before the listeners bind.
     pub fn register_authenticator<A: Authenticator + 'static>(
         mut self,
         scheme: HttpScheme<A::Credential>,
@@ -293,14 +296,17 @@ impl GatewayBuilder {
     ) -> Result<Self, ConfigError> {
         let name = A::NAME;
         self.validate_authenticator_name(name)?;
-        let factory = move || {
-            // Plugin errors can contain private configuration.
-            let authenticator = create().map_err(|_| {
-                ConfigError::invalid(format!("could not initialize authenticator {name:?}"))
-            })?;
-            scheme.bind(authenticator)
+        let factory = HttpAuthenticatorFactory {
+            scheme: scheme.name,
+            create: Box::new(move || {
+                // Plugin errors can contain private configuration.
+                let authenticator = create().map_err(|_| {
+                    ConfigError::invalid(format!("could not initialize authenticator {name:?}"))
+                })?;
+                scheme.bind(authenticator)
+            }),
         };
-        self.authenticators.insert(name, Box::new(factory));
+        self.authenticators.insert(name, factory);
         Ok(self)
     }
 
@@ -317,7 +323,7 @@ impl GatewayBuilder {
         Ok(())
     }
 
-    /// Loads configuration and starts with the built-in or registered authenticator.
+    /// Loads configuration and starts with the selected authenticators.
     pub async fn start_from_sources(
         self,
         path: Option<&Path>,
@@ -327,19 +333,52 @@ impl GatewayBuilder {
         self.start(config::read(path, env, cli)?).await
     }
 
-    /// Validates a programmatic configuration and shares the selected authenticator across requests.
+    /// Validates a programmatic configuration and shares the selected authenticators across requests.
     pub async fn start(mut self, config: GatewayConfig) -> Result<RunningGateway, RunError> {
-        let factory = self
-            .authenticators
-            .remove(config.security.authentication.as_str());
-        let authentication = match config.validate_with(factory.is_some())? {
-            ResolvedAuthentication::Trust => HttpAuthState::trust(),
-            ResolvedAuthentication::Password(authenticator) => {
-                http_auth::basic().bind(authenticator)
-            }
-            ResolvedAuthentication::Registered => factory.expect("validated registration")(),
-        }?;
+        let modes = config.validate_with(|name| self.authenticators.contains_key(name))?;
+        if modes.len() > 1 {
+            self.validate_http_schemes(&modes)?;
+        }
+
+        let mut authentication = Vec::with_capacity(modes.len());
+        for mode in modes {
+            let auth = match mode {
+                ResolvedAuthentication::Trust => HttpAuthState::trust(),
+                ResolvedAuthentication::Password(authenticator) => {
+                    http_auth::basic().bind(authenticator)
+                }
+                ResolvedAuthentication::Registered(name) => {
+                    let factory = self
+                        .authenticators
+                        .remove(name)
+                        .expect("validated registration");
+                    (factory.create)()
+                }
+            }?;
+            authentication.push(auth);
+        }
         start_internal(config, authentication).await
+    }
+
+    fn validate_http_schemes(
+        &self,
+        modes: &[ResolvedAuthentication<'_>],
+    ) -> Result<(), ConfigError> {
+        let mut schemes = std::collections::HashSet::new();
+        for mode in modes {
+            let scheme = match mode {
+                ResolvedAuthentication::Registered(name) => self.authenticators[name].scheme,
+                ResolvedAuthentication::Trust | ResolvedAuthentication::Password(_) => {
+                    http_auth::basic().name
+                }
+            };
+            if !schemes.insert(scheme.to_ascii_lowercase()) {
+                return Err(ConfigError::invalid(format!(
+                    "duplicate HTTP authentication scheme: {scheme}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Runs the shared CLI until shutdown. Configuration errors exit with 2 and runtime failures with 1.
@@ -377,7 +416,7 @@ pub async fn start(config: GatewayConfig) -> Result<RunningGateway, RunError> {
 
 async fn start_internal(
     config: GatewayConfig,
-    authentication: HttpAuthState,
+    authentication: Vec<HttpAuthState>,
 ) -> Result<RunningGateway, RunError> {
     let backend = Arc::new(NativeFlussBackend::from_config(&config));
     log::debug!("effective configuration: {}", config.redacted_debug());
