@@ -19,8 +19,9 @@
 //!
 //! Connections are indexed by effective Fluss user and multiplexed by `fluss-rs`. Service identity
 //! mode shares one entry without an authorization ID.
-//! Concurrent cold requests for the same user share a dial. Failure or cancellation lets the next
-//! waiter retry.
+//! Concurrent cold requests for the same user share one in-flight dial, including a completed dial
+//! failure. A cancelled dialer drops its dial and wakes waiting requests to retry, and completed
+//! dial failures are not cached for later requests.
 //!
 //! A full cache and the periodic cleaner both reclaim idle connections. Neither can evict a dial,
 //! a waiter or a connection still held by a request. Shutdown drains request and cleaner tasks
@@ -38,9 +39,11 @@ use fluss::error::Error as FlussClientError;
 use futures_util::future::join_all;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::Duration;
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -111,26 +114,101 @@ impl Connector for NativeConnector {
     }
 }
 
+#[derive(Clone, Debug)]
+enum DialState {
+    InFlight,
+    Connected,
+    Failed(GatewayError),
+}
+
+type DialReceiver = watch::Receiver<DialState>;
+type DialSender = watch::Sender<DialState>;
+
 /// One effective user's cache entry.
 #[derive(Debug)]
 struct CachedConnection<C> {
-    /// Only successful dials initialize the cell. Eviction removes the entire entry.
-    connection: OnceCell<Arc<C>>,
+    /// Installed once for this entry and never replaced. Eviction removes the entire entry.
+    connection: OnceLock<Arc<C>>,
+    /// The single cold dial currently running for this user, without blocking dials for other users.
+    in_flight: Mutex<Option<DialReceiver>>,
     /// Milliseconds relative to [`ConnectionCache::origin`], updated whenever a request acquires the
     /// entry. `fetch_max` prevents an older concurrent reader from moving the timestamp backwards.
     last_access_ms: AtomicU64,
 }
 
+enum DialAction<C> {
+    Connected(Arc<C>),
+    Dial(DialSender),
+    Wait(DialReceiver),
+}
+
 impl<C> CachedConnection<C> {
     fn new(now_ms: u64) -> Self {
         Self {
-            connection: OnceCell::new(),
+            connection: OnceLock::new(),
+            in_flight: Mutex::new(None),
             last_access_ms: AtomicU64::new(now_ms),
         }
     }
 
     fn touch(&self, now_ms: u64) {
         self.last_access_ms.fetch_max(now_ms, Ordering::Relaxed);
+    }
+
+    fn start_or_join_dial(&self) -> DialAction<C> {
+        let mut in_flight = self.lock_in_flight();
+        if let Some(connection) = self.connection.get() {
+            return DialAction::Connected(connection.clone());
+        }
+        if let Some(receiver) = in_flight.as_ref() {
+            return DialAction::Wait(receiver.clone());
+        }
+        let (sender, receiver) = watch::channel(DialState::InFlight);
+        *in_flight = Some(receiver);
+        DialAction::Dial(sender)
+    }
+
+    fn clear_in_flight(&self) {
+        *self.lock_in_flight() = None;
+    }
+
+    fn lock_in_flight(&self) -> MutexGuard<'_, Option<DialReceiver>> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Releases an entry's in-flight dial slot if the dialing caller is cancelled or unwinds.
+struct DialGuard<'a, C> {
+    entry: &'a CachedConnection<C>,
+    sender: Option<DialSender>,
+}
+
+impl<'a, C> DialGuard<'a, C> {
+    fn new(entry: &'a CachedConnection<C>, sender: DialSender) -> Self {
+        Self {
+            entry,
+            sender: Some(sender),
+        }
+    }
+
+    fn finish(mut self, state: DialState) {
+        if let Some(sender) = self.sender.take() {
+            // Clear the slot before publishing so callers arriving after this attempt retry
+            // immediately instead of observing a completed failure.
+            self.entry.clear_in_flight();
+            let _ = sender.send_replace(state);
+        }
+    }
+}
+
+impl<C> Drop for DialGuard<'_, C> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            self.entry.clear_in_flight();
+            drop(sender);
+        }
     }
 }
 
@@ -142,12 +220,17 @@ struct CacheState<C> {
 }
 
 impl<C> CacheState<C> {
-    fn get(&self, key: &ConnectionKey) -> GatewayResult<Option<&Arc<CachedConnection<C>>>> {
+    fn ensure_open(&self) -> GatewayResult<()> {
         if self.closed {
             return Err(GatewayError::unavailable(
                 "the Fluss connection cache is closed",
             ));
         }
+        Ok(())
+    }
+
+    fn get(&self, key: &ConnectionKey) -> GatewayResult<Option<&Arc<CachedConnection<C>>>> {
+        self.ensure_open()?;
         Ok(self.entries.get(key))
     }
 }
@@ -186,6 +269,11 @@ impl<K: Connector> ConnectionCache<K> {
     }
 
     /// Returns the shared connection for the request's effective Fluss user.
+    ///
+    /// Concurrent cold requests share one in-flight dial: when that dial completes, its connection
+    /// or failure is returned to all requests waiting on it, while later requests retry immediately
+    /// without seeing a cached failure. The dial belongs to the dialing request; cancelling it drops
+    /// the dial future and wakes waiting requests to retry.
     pub(crate) async fn connection(&self, ctx: &RequestContext) -> GatewayResult<Arc<K::Conn>> {
         let key = self.key_for(ctx)?;
         let entry = {
@@ -201,21 +289,84 @@ impl<K: Connector> ConnectionCache<K> {
                 self.admit(&key)?
             }
         };
-        // TODO: Share one failed dial with its current waiters without caching it for later
-        // requests. See #4101.
-        let connection = entry
-            .connection
-            .get_or_try_init(|| async {
-                let connection = self.connector.dial(&key).await.map_err(|native| {
-                    map_fluss_error("connect to Fluss", native, &self.cluster, Some(ctx))
-                })?;
-                observability::connection_created(self.cluster.id.as_str());
-                log::info!("connected to Fluss cluster `{}`", self.cluster.id);
-                Ok::<_, GatewayError>(Arc::new(connection))
-            })
-            .await?;
+        self.dial_for(ctx, &key, &entry).await
+    }
+
+    async fn dial_for(
+        &self,
+        ctx: &RequestContext,
+        key: &ConnectionKey,
+        entry: &CachedConnection<K::Conn>,
+    ) -> GatewayResult<Arc<K::Conn>> {
+        loop {
+            match entry.start_or_join_dial() {
+                DialAction::Connected(connection) => {
+                    entry.touch(self.elapsed_ms());
+                    return Ok(connection);
+                }
+                DialAction::Dial(sender) => {
+                    // Declare the guard before the dial future so cancellation drops the dial
+                    // before releasing the slot to waiting callers.
+                    let guard = DialGuard::new(entry, sender);
+                    match self.connector.dial(key).await {
+                        Ok(connection) => {
+                            let connection = self.install(entry, connection);
+                            guard.finish(DialState::Connected);
+                            return Ok(connection);
+                        }
+                        Err(native) => {
+                            let error = map_fluss_error(
+                                "connect to Fluss",
+                                native,
+                                &self.cluster,
+                                Some(ctx),
+                            );
+                            guard.finish(DialState::Failed(error.clone()));
+                            return Err(error);
+                        }
+                    }
+                }
+                DialAction::Wait(mut receiver) => {
+                    let Ok(state) = receiver
+                        .wait_for(|state| !matches!(state, DialState::InFlight))
+                        .await
+                    else {
+                        // The dialing caller was cancelled before completing; retry or join the
+                        // next attempt if the cache is still open.
+                        self.read_state().ensure_open()?;
+                        continue;
+                    };
+                    match &*state {
+                        DialState::Connected => {
+                            let connection = entry
+                                .connection
+                                .get()
+                                .expect("connected dial must install a connection")
+                                .clone();
+                            entry.touch(self.elapsed_ms());
+                            return Ok(connection);
+                        }
+                        DialState::Failed(error) => return Err(error.clone()),
+                        DialState::InFlight => {
+                            unreachable!("wait_for only yields a terminal dial state")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn install(&self, entry: &CachedConnection<K::Conn>, connection: K::Conn) -> Arc<K::Conn> {
+        let connection = Arc::new(connection);
+        let installed = entry.connection.set(connection.clone());
+        assert!(
+            installed.is_ok(),
+            "a single in-flight dial must allow only one connection installation"
+        );
         entry.touch(self.elapsed_ms());
-        Ok(connection.clone())
+        observability::connection_created(self.cluster.id.as_str());
+        log::info!("connected to Fluss cluster `{}`", self.cluster.id);
+        connection
     }
 
     /// Each cluster drains independently of the requests that make room for new users.
@@ -389,7 +540,6 @@ mod tests {
     use crate::error::ErrorKind;
     use fluss::error::FlussError;
     use futures_util::future::join_all;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug)]
@@ -550,18 +700,260 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn concurrent_failures_are_serialized_but_not_cached() {
+    async fn concurrent_waiters_share_a_failed_dial_without_caching_it() {
         let dialer = Dialer::new(
             Outcome::Fail(FlussError::NetworkException),
-            Duration::from_millis(10),
+            Duration::from_millis(50),
         );
         let cache = service_cache(&dialer);
         let ctx = context();
-        for result in join_all((0..8).map(|_| cache.connection(&ctx))).await {
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::Unavailable);
-        }
-        assert_eq!(dialer.dialed().len(), 8);
+        let failures: Vec<_> = join_all((0..8).map(|_| cache.connection(&ctx)))
+            .await
+            .into_iter()
+            .map(Result::unwrap_err)
+            .collect();
+
+        assert_eq!(failures[0].kind(), ErrorKind::Unavailable);
+        assert!(
+            failures.windows(2).all(|pair| pair[0] == pair[1]),
+            "every waiter must receive the shared dial failure"
+        );
+        assert_eq!(dialer.dialed().len(), 1);
         assert_eq!(dialer.max_active_dials(), 1);
+        assert_eq!(cache.live_count(), 0);
+
+        // Later requests do not see a cached failure and retry immediately.
+        dialer.set(Outcome::Fail(FlussError::AuthenticateException));
+        let retry_error = cache.connection(&ctx).await.unwrap_err();
+        assert_eq!(retry_error.kind(), ErrorKind::Backend);
+        assert_eq!(dialer.dialed().len(), 2);
+
+        dialer.set(Outcome::Connect);
+        assert!(cache.connection(&ctx).await.is_ok());
+        assert_eq!(dialer.dialed().len(), 3);
+        assert_eq!(dialer.max_active_dials(), 1);
+        assert_eq!(cache.live_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_mode_shares_dial_failures_only_within_the_same_effective_user() {
+        let dialer = Dialer::new(
+            Outcome::Fail(FlussError::AuthorizationException),
+            Duration::from_millis(50),
+        );
+        let cache = cache(&dialer, user_config());
+        let alice_verified = caller("alice");
+        let alice_mapped =
+            context().with_principal(GatewayPrincipal::mapped("role/session-1", "alice").unwrap());
+        let bob_1 = caller("bob");
+        let bob_2 = caller("bob");
+
+        let failures: Vec<_> = join_all([
+            cache.connection(&alice_verified),
+            cache.connection(&alice_mapped),
+            cache.connection(&bob_1),
+            cache.connection(&bob_2),
+        ])
+        .await
+        .into_iter()
+        .map(Result::unwrap_err)
+        .collect();
+
+        assert_eq!(failures[0].kind(), ErrorKind::Unauthorized);
+        assert_eq!(failures[0], failures[1]);
+        assert_eq!(failures[2].kind(), ErrorKind::Unauthorized);
+        assert_eq!(failures[2], failures[3]);
+
+        let dialed = dialer.dialed();
+        assert_eq!(dialed.len(), 2);
+        assert!(dialed.contains(&ConnectionKey::User("alice".into())));
+        assert!(dialed.contains(&ConnectionKey::User("bob".into())));
+        assert_eq!(dialer.max_active_dials(), 2);
+        assert_eq!(cache.live_count(), 0);
+
+        dialer.set(Outcome::Connect);
+        let alice_conn = cache.connection(&alice_verified).await.unwrap();
+        let bob_conn = cache.connection(&bob_1).await.unwrap();
+        assert!(!Arc::ptr_eq(&alice_conn, &bob_conn));
+        assert_eq!(dialer.dialed().len(), 4);
+        assert_eq!(cache.live_count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_request_retries_immediately_while_earlier_waiters_receive_their_failure() {
+        let dialer = Dialer::new(
+            Outcome::Fail(FlussError::NetworkException),
+            Duration::from_millis(50),
+        );
+        let cache = service_cache(&dialer);
+        let ctx = context();
+
+        let mut leader = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert_eq!(dialer.dialed().len(), 1);
+
+        // Poll one waiter just far enough to join the active attempt, then leave it unpolled until
+        // after a subsequent request has already retried and succeeded.
+        let mut waiter = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+
+        let leader_error = leader.await.unwrap_err();
+        assert_eq!(leader_error.kind(), ErrorKind::Unavailable);
+        assert_eq!(dialer.dialed().len(), 1);
+
+        dialer.set(Outcome::Connect);
+        assert!(cache.connection(&ctx).await.is_ok());
+        assert_eq!(dialer.dialed().len(), 2);
+        assert_eq!(cache.live_count(), 1);
+
+        let waiter_error = waiter.await.unwrap_err();
+        assert_eq!(waiter_error, leader_error);
+        assert_eq!(dialer.dialed().len(), 2);
+        assert_eq!(dialer.max_active_dials(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_the_dialer_wakes_waiters_to_share_a_retry() {
+        let dialer = Dialer::new(Outcome::Hang, Duration::from_millis(50));
+        let cache = service_cache(&dialer);
+        let ctx = context();
+
+        let mut leader = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiters: Vec<_> = (0..4).map(|_| Box::pin(cache.connection(&ctx))).collect();
+        for waiter in &mut waiters {
+            assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        }
+        assert_eq!(dialer.dialed().len(), 1);
+
+        dialer.set(Outcome::Fail(FlussError::NetworkException));
+        drop(leader);
+
+        let failures: Vec<_> = join_all(waiters)
+            .await
+            .into_iter()
+            .map(Result::unwrap_err)
+            .collect();
+        assert_eq!(failures[0].kind(), ErrorKind::Unavailable);
+        assert!(failures.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(dialer.dialed().len(), 2);
+        assert_eq!(dialer.max_active_dials(), 1);
+        assert_eq!(cache.live_count(), 0);
+
+        // Repeat with recovery so woken waiters also share a newly established connection.
+        dialer.set(Outcome::Hang);
+        let mut leader = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiters: Vec<_> = (0..4).map(|_| Box::pin(cache.connection(&ctx))).collect();
+        for waiter in &mut waiters {
+            assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        }
+        assert_eq!(dialer.dialed().len(), 3);
+
+        dialer.set(Outcome::Connect);
+        drop(leader);
+
+        let connections: Vec<_> = join_all(waiters)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            connections
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
+            "woken waiters must share the recovered connection"
+        );
+        assert_eq!(dialer.dialed().len(), 4);
+        assert_eq!(dialer.max_active_dials(), 1);
+        assert_eq!(cache.live_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_reuses_a_connection_established_after_the_dialer_cancels() {
+        let dialer = Dialer::new(Outcome::Hang, Duration::ZERO);
+        let cache = service_cache(&dialer);
+        let ctx = context();
+
+        let mut leader = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiter = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(dialer.dialed().len(), 1);
+
+        drop(leader);
+
+        dialer.set(Outcome::Connect);
+        let established = cache.connection(&ctx).await.unwrap();
+        assert_eq!(dialer.dialed().len(), 2);
+        assert_eq!(cache.live_count(), 1);
+
+        let reused = waiter.await.unwrap();
+        assert!(Arc::ptr_eq(&reused, &established));
+        assert_eq!(dialer.dialed().len(), 2);
+        assert_eq!(dialer.max_active_dials(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_pins_its_slot_across_dialer_cancellation_until_retry_completes() {
+        let dialer = Dialer::new(Outcome::Hang, Duration::ZERO);
+        let cache = cache(
+            &dialer,
+            ClusterConfig {
+                connection_max: 1,
+                connection_idle_timeout: ConfigDuration::from_secs(2),
+                ..user_config()
+            },
+        );
+        let (alice, bob) = (caller("alice"), caller("bob"));
+
+        let mut leader = Box::pin(cache.connection(&alice));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiter = Box::pin(cache.connection(&alice));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(dialer.dialed().len(), 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        drop(leader);
+
+        // Even after the dialer cancels past the idle timeout, the pending waiter keeps its slot.
+        assert_eq!(
+            cache.connection(&bob).await.unwrap_err().kind(),
+            ErrorKind::ResourceExhausted
+        );
+
+        dialer.set(Outcome::Fail(FlussError::NetworkException));
+        assert_eq!(waiter.await.unwrap_err().kind(), ErrorKind::Unavailable);
+        assert_eq!(dialer.dialed().len(), 2);
+
+        dialer.set(Outcome::Connect);
+        cache.connection(&bob).await.unwrap();
+        assert_eq!(dialer.dialed().len(), 3);
+        assert_eq!(dialer.max_active_dials(), 1);
+        assert_eq!(cache.live_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_observes_cache_close_when_the_dialer_cancels() {
+        let dialer = Dialer::new(Outcome::Hang, Duration::ZERO);
+        let cache = service_cache(&dialer);
+        let ctx = context();
+
+        let mut leader = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut waiter = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(dialer.dialed().len(), 1);
+
+        drop(leader);
+
+        cache.close(Duration::from_secs(1)).await.unwrap();
+        dialer.set(Outcome::Connect);
+
+        let error = waiter.await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert_eq!(error.message(), "the Fluss connection cache is closed");
+        assert_eq!(dialer.dialed().len(), 1);
         assert_eq!(cache.live_count(), 0);
     }
 
