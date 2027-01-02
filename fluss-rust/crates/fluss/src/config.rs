@@ -166,7 +166,9 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_MAX_POLL_RECORDS)]
     pub scanner_log_max_poll_records: usize,
 
-    /// Maximum bytes per fetch response for LogScanner.
+    /// Byte budget shared by all buckets in one fetch request to a tablet server.
+    /// The first record batch in the first non-empty bucket can exceed this budget
+    /// to allow progress.
     /// Default: 16777216 (16MB)
     #[arg(long, default_value_t = DEFAULT_SCANNER_LOG_FETCH_MAX_BYTES)]
     pub scanner_log_fetch_max_bytes: i32,
@@ -186,7 +188,8 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_WRITER_BATCH_TIMEOUT_MS)]
     pub writer_batch_timeout_ms: i64,
 
-    /// Maximum bytes per fetch response **per bucket** for LogScanner.
+    /// Per-bucket byte budget for each fetch. Must be positive and at most
+    /// `scanner_log_fetch_max_bytes`.
     /// Default: 1048576 (1MB)
     #[arg(long, default_value_t = DEFAULT_SCANNER_LOG_FETCH_MAX_BYTES_FOR_BUCKET)]
     pub scanner_log_fetch_max_bytes_for_bucket: i32,

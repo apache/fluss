@@ -91,14 +91,12 @@ impl<S> FairBucketStatusMap<S> {
         }
     }
 
-    /// Moves the bucket to the end of the iteration order
-    pub fn move_to_end(&mut self, table_bucket: TableBucket)
+    /// Moves an assigned bucket to the end of the iteration order.
+    pub fn move_to_end(&mut self, table_bucket: &TableBucket)
     where
         TableBucket: Eq + Hash,
     {
-        if let Some(status) = self.map.remove(&table_bucket) {
-            self.map.insert(table_bucket, status);
-        }
+        self.map.get_refresh(table_bucket);
     }
 
     /// Updates the status and moves the bucket to the end
@@ -106,18 +104,21 @@ impl<S> FairBucketStatusMap<S> {
     where
         TableBucket: Eq + Hash,
     {
-        self.map.remove(&table_bucket);
         self.map.insert(table_bucket, Arc::new(status));
         self.update_size();
     }
 
-    /// Updates the status without changing the order
+    /// Replaces a status in place because `LinkedHashMap::insert` moves existing keys to the end.
     pub fn update(&mut self, table_bucket: TableBucket, status: Arc<S>)
     where
         TableBucket: Eq + Hash,
     {
-        self.map.insert(table_bucket, status);
-        self.update_size();
+        if let Some(existing) = self.map.get_mut(&table_bucket) {
+            *existing = status;
+        } else {
+            self.map.insert(table_bucket, status);
+            self.update_size();
+        }
     }
 
     /// Removes a bucket
@@ -232,26 +233,55 @@ mod tests {
     fn fair_bucket_status_map_tracks_order_and_size() {
         let bucket0 = TableBucket::new(1, 0);
         let bucket1 = TableBucket::new(1, 1);
+        let bucket2 = TableBucket::new(1, 2);
 
         let mut map = FairBucketStatusMap::new();
         map.update_and_move_to_end(bucket0.clone(), 10);
         map.update_and_move_to_end(bucket1.clone(), 20);
-        assert_eq!(map.size(), 2);
+        map.update(bucket2.clone(), Arc::new(30));
+        assert_eq!(map.size(), 3);
 
         let values: Vec<i32> = map
             .bucket_status_values()
             .into_iter()
             .map(|value| **value)
             .collect();
-        assert_eq!(values, vec![10, 20]);
+        assert_eq!(values, vec![10, 20, 30]);
 
-        map.move_to_end(bucket0.clone());
+        map.update(bucket0.clone(), Arc::new(11));
+        let ordered: Vec<(TableBucket, i32)> = map
+            .bucket_status_map()
+            .iter()
+            .map(|(tb, status)| (tb.clone(), **status))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (bucket0.clone(), 11),
+                (bucket1.clone(), 20),
+                (bucket2.clone(), 30),
+            ]
+        );
+        assert_eq!(map.size(), 3);
+
+        map.move_to_end(&bucket0);
+        map.move_to_end(&TableBucket::new(1, 99));
+        assert_eq!(map.size(), 3);
         let values: Vec<i32> = map
             .bucket_status_values()
             .into_iter()
             .map(|value| **value)
             .collect();
-        assert_eq!(values, vec![20, 10]);
+        assert_eq!(values, vec![20, 30, 11]);
+
+        map.update_and_move_to_end(bucket1.clone(), 21);
+        let ordered: Vec<(TableBucket, i32)> = map
+            .bucket_status_map()
+            .iter()
+            .map(|(tb, status)| (tb.clone(), **status))
+            .collect();
+        assert_eq!(ordered, vec![(bucket2, 30), (bucket0, 11), (bucket1, 21)]);
+        assert_eq!(map.size(), 3);
     }
 
     #[test]

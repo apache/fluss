@@ -32,10 +32,10 @@ Complete API reference for the Fluss Rust client.
 | `scanner_remote_log_read_concurrency` | `usize`         | `4`                | Streaming read concurrency within a remote log file                                  |
 | `scanner_io_tmp_dir`                  | `Option<String>` | `None`            | Parent for remote log downloads; `None` uses the OS temporary directory plus `/fluss`              |
 | `scanner_log_max_poll_records`        | `usize`         | `500`              | Maximum number of records returned in a single poll()                                |
-| `scanner_log_fetch_max_bytes`         | `i32`           | `16777216` (16 MB) | Maximum bytes per fetch response for LogScanner                                      |
+| `scanner_log_fetch_max_bytes`         | `i32`           | `16777216` (16 MB) | Byte budget shared by all buckets in one fetch request to a tablet server. The first record batch in the first non-empty bucket can exceed this budget to allow progress. |
 | `scanner_log_fetch_min_bytes`         | `i32`           | `1`                | Minimum bytes the server must accumulate before returning a fetch response           |
 | `scanner_log_fetch_wait_max_time_ms`  | `i32`           | `500`              | Maximum time (ms) the server may wait to satisfy min-bytes                           |
-| `scanner_log_fetch_max_bytes_for_bucket`| `i32`         | `1048576` (1 MB)   | Maximum bytes per fetch response per bucket for LogScanner                           |
+| `scanner_log_fetch_max_bytes_for_bucket`| `i32`         | `1048576` (1 MB)   | Per-bucket byte budget for each fetch. Must be positive and at most `scanner_log_fetch_max_bytes`. |
 | `scanner_log_check_crc`               | `bool`          | `true`             | Check the CRC of fetched log batches, so a corrupted batch fails the scan. Batches the server projected are not checked |
 | `lookup_queue_size`                   | `usize`         | `25600`            | Send queue capacity; new lookups wait when it is full. Each bucket also holds up to this many lookups while waiting for a leader; additional lookups for that bucket fail immediately with a buffer exhaustion error |
 | `lookup_max_batch_size`               | `usize`         | `128`              | Maximum number of lookups merged into one request                                    |
@@ -224,6 +224,18 @@ a VARIANT value. Read duplicate output names by position. Arrow batch and
 limit scans select whole columns only.
 
 ## `LogScanner`
+
+For both `LogScanner` and `RecordBatchLogScanner`, `scanner_log_fetch_max_bytes` applies
+to all buckets in one request to a tablet server. If you lower this limit below the
+default per-bucket budget of 1 MB, lower `scanner_log_fetch_max_bytes_for_bucket` too.
+The first record batch in the first non-empty bucket may exceed either limit so the scan
+can make progress.
+
+After the scanner finishes reading a bucket's response, it moves that bucket to the back
+of the queue if its offset advanced, even when filtering removed all rows. This gives
+buckets skipped by the byte limit priority on the next fetch. Fairness requires a server
+that [processes buckets in request order](https://github.com/apache/fluss/pull/4785).
+Records are ordered by offset within each bucket. There is no global order across buckets.
 
 Single-consumer: do not call `poll` concurrently on the same scanner (e.g. from `tokio::join!` or two tasks sharing an `Arc`). Mirrors Java's `LogScannerImpl.acquire()` guard. Debug builds surface overlapping calls via a `debug_assert!`; release builds skip the check for performance and produce skewed poll-timing metrics (`fluss.client.scanner.time_between_poll_ms`, `fluss.client.scanner.poll_idle_ratio`) if the contract is violated.
 
