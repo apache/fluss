@@ -737,27 +737,9 @@ License: Apache License, Version 2.0 - http://www.apache.org/licenses/LICENSE-2.
 
 ------------------------------------------------------------------------------------
 
-This product bundles LanceDB Lance.
-Project URL: https://github.com/lance-format/lance
-License: Apache License, Version 2.0 - http://www.apache.org/licenses/LICENSE-2.0.txt
-
-------------------------------------------------------------------------------------
-
-This product bundles Apache Arrow.
-Project URL: https://arrow.apache.org
-License: Apache License, Version 2.0 - http://www.apache.org/licenses/LICENSE-2.0.txt
-
-------------------------------------------------------------------------------------
-
 This product bundles Google Flatbuffers.
 Project URL: https://flatbuffers.dev/
 License: Apache License, Version 2.0 - http://www.apache.org/licenses/LICENSE-2.0.txt
-
-------------------------------------------------------------------------------------
-
-This product bundles Eclipse Collections.
-Project URL: https://eclipse.dev/collections/
-License: EDL 1.0 - http://www.eclipse.org/org/documents/edl-v10.php
 
 ------------------------------------------------------------------------------------
 

@@ -325,6 +325,15 @@
 
         <profile>
             <id>test-lake</id>
+            <dependencies>
+                <!-- Order fluss-lake-lance before coverage aggregation now that fluss-dist no longer depends on it. -->
+                <dependency>
+                    <groupId>org.apache.fluss</groupId>
+                    <artifactId>fluss-lake-lance</artifactId>
+                    <version>${project.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+            </dependencies>
             <build>
                 <plugins>
                     <!-- required by jacoco for the goal: check to work -->

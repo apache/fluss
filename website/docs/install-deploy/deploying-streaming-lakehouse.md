@@ -154,7 +154,13 @@ Add JARs to `${FLUSS_HOME}/plugins/<format>/` based on your configuration:
 </TabItem>
 <TabItem value="lance" label="Lance">
 
-Lance support is built into the Fluss distribution. Cloud storage credentials are configured via storage-options.
+Lance is not included in the default Fluss binary distribution. Put the following JAR into `${FLUSS_HOME}/plugins/lance/`:
+
+| Scenario | Required JAR |
+|----------|--------------|
+| Lance lake connector | [fluss-lake-lance-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-lance/$FLUSS_VERSION$/fluss-lake-lance-$FLUSS_VERSION$.jar) |
+
+Cloud storage credentials are configured via storage-options.
 
 </TabItem>
 </Tabs>
