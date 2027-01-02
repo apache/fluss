@@ -41,6 +41,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryRow.BinaryRowFormat;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.serializer.RowSerializer;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
@@ -351,6 +352,43 @@ class BulkLoadBucketWriterITCase {
             restartTabletAndWait(new TableBucket(context.getHandle().getTableId(), 0));
         }
         assertImportedRow(path, 11, imported);
+    }
+
+    @Test
+    void testRejectNullMapKey() throws Exception {
+        TablePath path = TablePath.of(BUILTIN_DATABASE, "bulkload_null_map_key");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("m", DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))
+                        .primaryKey("id")
+                        .build();
+        try (Connection conn = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = conn.getAdmin()) {
+            await(
+                    admin.createTable(
+                            path,
+                            TableDescriptor.builder().schema(schema).distributedBy(1).build(),
+                            false));
+            CLUSTER.waitUntilTableReady(path);
+            try (Table table = conn.getTable(path)) {
+                BulkLoad bulkLoad = table.newBulkLoad();
+                BulkLoadBuildContext context =
+                        await(
+                                bulkLoad.begin(
+                                        UUID.randomUUID().toString(), Collections.emptyList()));
+                try (BulkLoadBucketWriter writer =
+                        bulkLoad.tryOpenBucketWriter(
+                                        context.getTarget(PhysicalTablePath.of(path)), 0)
+                                .get()) {
+                    InternalRow invalid = row(1, new GenericMap(Collections.singletonMap(null, 1)));
+                    assertThatThrownBy(() -> writer.write(invalid))
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessageContaining("MAP keys cannot be null");
+                }
+                await(bulkLoad.abort(context.getHandle(), "test finished"));
+            }
+        }
     }
 
     @Test

@@ -97,6 +97,7 @@ final class BulkLoadBucketWriterImpl implements BulkLoadBucketWriter {
     private final KeyEncoder keyEncoder;
     private final RowSerializer rowSerializer;
     private final int fieldCount;
+    private final NullMapKeyChecker nullMapKeyChecker;
     private final short schemaId;
     private final boolean countRows;
 
@@ -139,6 +140,7 @@ final class BulkLoadBucketWriterImpl implements BulkLoadBucketWriter {
                         tableConfig,
                         table.isDefaultBucketKey());
         this.fieldCount = rowType.getFieldCount();
+        this.nullMapKeyChecker = new NullMapKeyChecker(rowType, null /*targetColumns*/);
         BinaryRowFormat rowFormat =
                 tableConfig.getKvFormat() == KvFormat.COMPACTED
                         ? BinaryRowFormat.COMPACTED
@@ -227,6 +229,7 @@ final class BulkLoadBucketWriterImpl implements BulkLoadBucketWriter {
                 "BulkLoad input row has %s fields but the table schema has %s.",
                 row.getFieldCount(),
                 fieldCount);
+        nullMapKeyChecker.check(row);
         byte[] key = keyEncoder.encodeKey(row);
         byte[] value = ValueEncoder.encodeValue(schemaId, rowSerializer.toBinaryRow(row));
         try {

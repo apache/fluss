@@ -370,7 +370,7 @@ public class FieldToStringTest {
                                 DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()),
                                 GenericRow.of(new GenericMap(javaMap))))
                 .isEqualTo("{\"k\":null}");
-        // a null key (the declared non-nullability is not enforced by writers) is rendered as
+        // a null key (stored rows can break the declared non-nullability) is rendered as
         // the string "null" instead of crashing the rendering path
         Map<Object, Object> nullKeyMap = new LinkedHashMap<>();
         nullKeyMap.put(null, 1);

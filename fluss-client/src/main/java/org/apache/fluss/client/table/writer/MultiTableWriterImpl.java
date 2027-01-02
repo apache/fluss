@@ -302,6 +302,7 @@ class MultiTableWriterImpl implements MultiTableWriter {
         final int fieldCount;
         @Nullable final PartitionGetter partitionGetter;
         final FieldGetter[] fieldGetters;
+        final NullMapKeyChecker nullMapKeyChecker;
 
         TableWriteState(TablePath tablePath, TableInfo tableInfo) {
             this.tablePath = tablePath;
@@ -313,6 +314,7 @@ class MultiTableWriterImpl implements MultiTableWriter {
                             ? new PartitionGetter(rowType, tableInfo.getPartitionKeys())
                             : null;
             this.fieldGetters = InternalRow.createFieldGetters(rowType);
+            this.nullMapKeyChecker = new NullMapKeyChecker(rowType, null /*targetColumns*/);
         }
 
         /** Factory: pick the right shape based on whether the table has a primary key. */
@@ -400,6 +402,7 @@ class MultiTableWriterImpl implements MultiTableWriter {
         }
 
         WriteRecord buildAppendRecord(InternalRow row) {
+            nullMapKeyChecker.check(row);
             PhysicalTablePath physicalPath = getPhysicalPath(row);
             byte[] bucketKey =
                     logBucketKeyEncoder != null ? logBucketKeyEncoder.encodeKey(row) : null;
@@ -481,6 +484,7 @@ class MultiTableWriterImpl implements MultiTableWriter {
         }
 
         WriteRecord buildUpsertRecord(InternalRow row) {
+            nullMapKeyChecker.check(row);
             byte[] key = primaryKeyEncoder.encodeKey(row);
             if (emitMutationType) {
                 return WriteRecord.forMutation(

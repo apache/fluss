@@ -46,6 +46,7 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     private final @Nullable IndexedRowEncoder indexedRowEncoder;
     private final @Nullable CompactedRowEncoder compactedRowEncoder;
     private final FieldGetter[] fieldGetters;
+    private final NullMapKeyChecker nullMapKeyChecker;
     private final TableInfo tableInfo;
 
     AppendWriterImpl(TablePath tablePath, TableInfo tableInfo, WriterClient writerClient) {
@@ -64,6 +65,8 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
         this.compactedRowEncoder =
                 logFormat == LogFormat.COMPACTED ? new CompactedRowEncoder(fieldDataTypes) : null;
         this.fieldGetters = InternalRow.createFieldGetters(tableInfo.getRowType());
+        this.nullMapKeyChecker =
+                new NullMapKeyChecker(tableInfo.getRowType(), null /*targetColumns*/);
         this.tableInfo = tableInfo;
     }
 
@@ -75,6 +78,7 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
      */
     public CompletableFuture<AppendResult> append(InternalRow row) {
         checkFieldCount(row);
+        nullMapKeyChecker.check(row);
 
         PhysicalTablePath physicalPath = getPhysicalPath(row);
         byte[] bucketKey = bucketCalculator != null ? bucketCalculator.encodeKey(row) : null;
