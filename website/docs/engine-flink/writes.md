@@ -111,6 +111,7 @@ DELETE FROM pk_table WHERE total_amount > 100;
 If the table has no sequence groups and the `WHERE` clause consists only of equality predicates on every primary key column, the row is deleted directly by primary key. Otherwise, Fluss scans the table (pruned by any partition column predicates) and processes all matching rows.
 
 For tables with [Sequence Groups](/table-design/table-types/pk-table.md#sequence-groups), `DELETE FROM` clears protected columns and retains the row and its sequence values unless a group that accepts the delete has `sequence-group.<name>.remove-record-on-delete` enabled.
+Even without `remove-record-on-delete`, you can use [`MergeMode.OVERWRITE` in the Java API](/table-design/table-types/pk-table.md#correcting-values-with-the-java-api) to lower an erroneous sequence or, when `table.delete.behavior` is `allow`, delete a row unconditionally.
 
 :::note
 `DELETE FROM` respects the table's `table.delete.behavior` option: `disable` rejects the statement, and `ignore` succeeds without deleting any rows.

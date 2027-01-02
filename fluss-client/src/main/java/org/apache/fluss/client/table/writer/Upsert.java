@@ -41,10 +41,11 @@ public interface Upsert {
      * <p>For upsert operations, only the specified columns will be updated and other columns will
      * remain unchanged if the row exists or set to null if the row doesn't exist.
      *
-     * <p>When targeting sequence groups, {@link UpsertWriter#delete} compares the input sequences
-     * and clears accepted groups while retaining their sequences, or removes the row if configured.
-     * Otherwise, deletes unconditionally clear the specified non-key columns and remove the row if
-     * all non-key columns are then null.
+     * <p>When targeting sequence groups in {@link MergeMode#DEFAULT}, {@link UpsertWriter#delete}
+     * compares the input sequences and clears accepted groups while retaining their sequences, or
+     * removes the row if configured. Otherwise, subject to {@code table.delete.behavior}, deletes
+     * unconditionally clear the specified non-key columns and remove the row if all non-key columns
+     * are then null.
      *
      * <p>Note: The specified columns must contain all columns of primary key, and all columns
      * except primary key should be nullable.
@@ -62,20 +63,24 @@ public interface Upsert {
     /**
      * Specify merge mode for the UpsertWriter and returns a new Upsert instance.
      *
-     * <p>This method controls how the created UpsertWriter handles data merging for tables with
-     * merge engines:
+     * <p>This method controls how the created UpsertWriter handles data merging for tables with a
+     * configured merge engine or sequence groups:
      *
      * <ul>
      *   <li>{@link MergeMode#DEFAULT} (default): Data is merged through the server-side merge
      *       engine. The behavior depends on the configured merge engine type:
      *       <ul>
+     *         <li>For the default merge engine with sequence groups: compares sequences on upserts
+     *             and conditional deletes.
      *         <li>For aggregation merge engine: applies aggregation functions (e.g., SUM, MAX,
      *             MIN).
      *         <li>For first-row merge engine: retains the first observed row.
      *         <li>For versioned merge engine: keeps the row with the highest version.
      *       </ul>
      *   <li>{@link MergeMode#OVERWRITE}: Data directly overwrites values, bypassing the merge
-     *       engine. This is useful for undo/recovery operations to restore exact historical values.
+     *       engine. On default merge engine tables with sequence groups, it bypasses sequence
+     *       comparisons and makes deletes unconditional, subject to {@code table.delete.behavior}.
+     *       It cannot be used with {@code table.upsert.skip-unchanged} enabled.
      * </ul>
      *
      * <p>Example usage:

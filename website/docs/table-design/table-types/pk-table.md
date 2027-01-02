@@ -202,7 +202,7 @@ CREATE TABLE T (
 - NULL orders before every value, so a stored NULL is the oldest sequence.
 - A sequence column is arbitrated by the very group it orders, keeping its value in step with the columns it
   protects.
-- In WAL mode, a full-row write with sequence groups still reads the previous value to compare sequences.
+- In WAL mode, a `DEFAULT` full-row write with sequence groups still reads the previous value to compare sequences.
   The first accepted write for a new key emits an INSERT.
 - `ALTER TABLE ADD COLUMN` is supported. Newly added columns do not belong to a sequence group.
   A full-row upsert from a writer using an older schema sets newly added columns to `NULL`, even if
@@ -289,11 +289,34 @@ shipping details, reuse `pay_time = 200`.
 INSERT INTO orders (order_id, pay_status, pay_time) VALUES (1, 'paid', 200);
 ```
 
-To lower an erroneously high sequence, you must first remove the stored sequence. By default, `DELETE`
+To lower an erroneously high sequence in Flink SQL, first remove the stored sequence. By default, `DELETE`
 retains it. If the table allows deletes and a group that accepts the delete was defined with
 `'sequence-group.<name>.remove-record-on-delete' = 'true'`, the delete removes the
 entire row. Save the full row before deleting it, then reinsert all columns with the corrected sequence.
 Coordinate with other writers because the delete and insert are separate operations.
+
+### Correcting Values with the Java API
+
+`MergeMode.OVERWRITE` bypasses sequence comparisons and `remove-record-on-delete`. You can lower
+a sequence in place even when `table.delete.behavior` is `ignore` or `disable`.
+`table.delete.behavior` governs both full-row and partial-column `OVERWRITE` deletes.
+With `allow`, a full-row delete removes the row and a partial-column delete clears the targeted
+non-key columns, removing the row if all non-key columns are then null. `ignore` leaves the row
+unchanged, and `disable` rejects the delete.
+
+For example, with `table.delete.behavior` set to `allow`, correct order 1 and remove order 2:
+
+```java
+UpsertWriter writer = table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
+writer.upsert(GenericRow.of(1L, BinaryString.fromString("paid"), 100L, null, null)).get();
+writer.delete(GenericRow.of(2L, null, null, null, null)).get();
+```
+
+The full-row upsert replaces all values, including shipping details. To preserve other columns,
+use `partialUpdate` to target just the columns to overwrite or clear, even within a group.
+Partial updates require all non-primary-key columns to be nullable.
+Flush the current writer or wait for its writes to complete before switching between `DEFAULT`
+and `OVERWRITE` on the same connection. `OVERWRITE` is incompatible with `table.upsert.skip-unchanged = true`.
 
 ### Limitations
 
@@ -303,7 +326,7 @@ partial-column writes. Fluss rejects sequence groups on Log Tables and on Primar
 
 In the Java API, Fluss rejects raw `sequence-group.<name>.*`
 custom properties. Sequence groups cannot be added, changed, or removed with `ALTER TABLE SET` or
-`ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. A partial update
+`ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. In `DEFAULT` mode, a partial update
 must target all sequence and protected columns of each group or none of them.
 
 Fluss ignores a delete for a missing key and stores neither a tombstone nor a sequence value.
@@ -394,8 +417,8 @@ bytes differ from the current value still updates the row.
 
 The option is supported only for primary key tables with no `table.merge-engine` setting and
 `'table.changelog.image' = 'FULL'` (the default). It cannot be combined with `table.kv.ttl`.
-Like other tables without a merge engine, it does not support `MergeMode.OVERWRITE` writes;
-the server rejects them while this option is enabled. Set the option when creating the table;
+Tables with this option enabled do not support `MergeMode.OVERWRITE` writes, even with sequence groups.
+Set the option when creating the table;
 it cannot be changed with `ALTER TABLE`. Both processing-time and event-time row-level TTL are
 rejected. With processing-time TTL, skipping a write would prevent the row expiration time from
 refreshing. `WAL` image mode is rejected because finding unchanged values requires a stored-row

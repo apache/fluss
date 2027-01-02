@@ -75,7 +75,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             MergeMode mergeMode) {
         super(tablePath, tableInfo, writerClient);
         RowType rowType = tableInfo.getRowType();
-        sanityCheck(tableInfo.getSchema(), partialUpdateColumns);
+        sanityCheck(tableInfo.getSchema(), partialUpdateColumns, mergeMode);
 
         this.targetColumns = partialUpdateColumns;
         // encode primary key using physical primary key
@@ -107,7 +107,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         .isPresent();
     }
 
-    private static void sanityCheck(Schema schema, @Nullable int[] targetColumns) {
+    private static void sanityCheck(
+            Schema schema, @Nullable int[] targetColumns, MergeMode mergeMode) {
         RowType rowType = schema.getRowType();
         List<String> primaryKeys = schema.getPrimaryKeyColumnNames();
         List<String> autoIncrementColumnNames = schema.getAutoIncrementColumnNames();
@@ -141,13 +142,15 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             pkColumnSet.set(pkIndex);
         }
 
-        Schema.SequenceGroup incomplete =
-                SchemaUtil.findIncompleteSequenceGroup(schema, targetColumnsSet);
-        if (incomplete != null) {
-            throw new IllegalArgumentException(
-                    String.format(
-                            "The target write columns must cover the sequence group '%s' (ordered by %s) entirely or not at all.",
-                            incomplete.getName(), incomplete.getSequenceColumnNames()));
+        if (mergeMode == MergeMode.DEFAULT) {
+            Schema.SequenceGroup incomplete =
+                    SchemaUtil.findIncompleteSequenceGroup(schema, targetColumnsSet);
+            if (incomplete != null) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "The target write columns must cover the sequence group '%s' (ordered by %s) entirely or not at all.",
+                                incomplete.getName(), incomplete.getSequenceColumnNames()));
+            }
         }
 
         BitSet autoIncrementColumnSet = new BitSet();

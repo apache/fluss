@@ -111,8 +111,7 @@ public final class KvWriteProcessor {
     private final KvFormat kvFormat;
     // defines how to merge rows on the same primary key
     private final RowMerger rowMerger;
-    // Pre-created DefaultRowMerger for OVERWRITE mode (undo recovery scenarios)
-    // This avoids creating a new instance on every putAsLeader call
+    // Reuse the OVERWRITE merger across putAsLeader calls.
     private final RowMerger overwriteRowMerger;
     private final ArrowCompressionInfo arrowCompressionInfo;
     private final SchemaGetter schemaGetter;
@@ -162,9 +161,14 @@ public final class KvWriteProcessor {
         this.logFormat = logTablet.getLogFormat();
         this.kvFormat = kvFormat;
         this.rowMerger = rowMerger;
-        // Pre-create DefaultRowMerger for OVERWRITE mode to avoid creating new instances
-        // on every putAsLeader call. Used for undo recovery scenarios.
-        this.overwriteRowMerger = DefaultRowMerger.forOverwrite(kvFormat);
+        // Preserve the default merger's delete policy to honor FlinkTableSource's changelog
+        // contract.
+        // Explicit merge engines need ALLOW for undo recovery.
+        DeleteBehavior overwriteDeleteBehavior =
+                rowMerger instanceof DefaultRowMerger
+                        ? rowMerger.deleteBehavior()
+                        : DeleteBehavior.ALLOW;
+        this.overwriteRowMerger = DefaultRowMerger.forOverwrite(kvFormat, overwriteDeleteBehavior);
         this.arrowCompressionInfo = arrowCompressionInfo;
         this.schemaGetter = schemaGetter;
         this.changelogImage = changelogImage;
@@ -364,7 +368,7 @@ public final class KvWriteProcessor {
                 autoIncrementManager.getUpdaterForSchema(kvFormat, latestSchemaId);
         autoIncrementUpdater.validateTargetColumns(targetColumns);
 
-        // OVERWRITE bypasses the configured merge engine for undo recovery.
+        // OVERWRITE bypasses the configured merge engine and sequence-group comparisons.
         RowMerger configuredRowMerger =
                 (mergeMode == MergeMode.OVERWRITE)
                         ? overwriteRowMerger.configureTargetColumns(

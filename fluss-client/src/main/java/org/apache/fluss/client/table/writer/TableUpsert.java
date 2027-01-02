@@ -18,15 +18,12 @@
 package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.client.write.WriterClient;
-import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
-
-import java.util.Optional;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -105,16 +102,18 @@ public class TableUpsert implements Upsert {
 
     @Override
     public UpsertWriter createWriter() {
-        // Check that OVERWRITE mode is only used with tables that have a merge engine
         if (mergeMode == MergeMode.OVERWRITE) {
-            Optional<MergeEngineType> mergeEngineType =
-                    tableInfo.getTableConfig().getMergeEngineType();
-            if (!mergeEngineType.isPresent()) {
+            if (!tableInfo.getTableConfig().getMergeEngineType().isPresent()
+                    && tableInfo.getSchema().getSequenceGroups().isEmpty()) {
                 throw new IllegalArgumentException(
                         String.format(
-                                "MergeMode %s is only supported for tables with a merge engine, "
-                                        + "but table %s does not have a merge engine configured.",
+                                "MergeMode %s is only supported for tables with a merge engine or sequence groups, "
+                                        + "but table %s has neither configured.",
                                 mergeMode, tablePath));
+            }
+            if (tableInfo.getTableConfig().isUpsertSkipUnchanged()) {
+                throw new IllegalArgumentException(
+                        "MergeMode.OVERWRITE cannot be used with table.upsert.skip-unchanged enabled.");
             }
         }
         return new UpsertWriterImpl(tablePath, tableInfo, targetColumns, writerClient, mergeMode);

@@ -30,8 +30,8 @@ import javax.annotation.Nullable;
 /**
  * Replaces the stored row on a full write, including an explicit update of every column. Partial
  * writes and full writes with sequence groups use {@link PartialUpdater} to merge individual
- * columns. {@link #forOverwrite} bypasses sequence group arbitration for {@link
- * org.apache.fluss.rpc.protocol.MergeMode#OVERWRITE}.
+ * columns. {@link #forOverwrite(KvFormat, DeleteBehavior)} bypasses sequence group arbitration for
+ * {@link org.apache.fluss.rpc.protocol.MergeMode#OVERWRITE}.
  */
 public class DefaultRowMerger implements RowMerger {
 
@@ -60,8 +60,8 @@ public class DefaultRowMerger implements RowMerger {
      * Creates a merger for {@link org.apache.fluss.rpc.protocol.MergeMode#OVERWRITE} that directly
      * replaces target columns without sequence-group arbitration.
      */
-    public static DefaultRowMerger forOverwrite(KvFormat kvFormat) {
-        return new DefaultRowMerger(kvFormat, DeleteBehavior.ALLOW, false);
+    public static DefaultRowMerger forOverwrite(KvFormat kvFormat, DeleteBehavior deleteBehavior) {
+        return new DefaultRowMerger(kvFormat, deleteBehavior, false);
     }
 
     @Nullable

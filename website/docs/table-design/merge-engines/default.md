@@ -87,5 +87,7 @@ For both full-row and partial-column writes, the default merge engine compares e
 A group with an older incoming sequence keeps its stored values while other groups can still advance.
 On delete, each accepted group clears its protected columns and retains the incoming sequence by default, or
 removes the entire row when `sequence-group.<name>.remove-record-on-delete` is set to `true`.
+Use [`MergeMode.OVERWRITE` in the Java API](../table-types/pk-table.md#correcting-values-with-the-java-api)
+to lower an erroneous sequence or, when `table.delete.behavior` is `allow`, delete a row unconditionally.
 See [Sequence Groups](../table-types/pk-table.md#sequence-groups) and
 [Delete Behavior](../table-types/pk-table.md#delete-behavior) for syntax, options, and validation rules.
