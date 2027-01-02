@@ -161,6 +161,7 @@ CALL sys.list_acl(
 ## Cluster Configuration Procedures
 
 Fluss provides procedures to dynamically manage cluster configurations without requiring a server restart.
+These procedures accept a variable number of arguments, so pass configuration keys and values as positional strings.
 
 ### get_cluster_configs
 
@@ -169,8 +170,8 @@ Retrieve cluster configuration values.
 **Syntax:**
 
 ```sql
--- Get multiple configurations
-CALL [catalog_name.]sys.get_cluster_configs(config_keys => 'key1' [, 'key2', ...])
+-- Get one or more configurations
+CALL [catalog_name.]sys.get_cluster_configs('key1' [, 'key2', ...])
 
 -- Get all cluster configurations
 CALL [catalog_name.]sys.get_cluster_configs()
@@ -178,7 +179,7 @@ CALL [catalog_name.]sys.get_cluster_configs()
 
 **Parameters:**
 
-- `config_keys` (optional): The configuration keys to retrieve. If omitted, returns all cluster configurations.
+- Pass the configuration keys as strings. With no arguments, the procedure returns all cluster configurations.
 
 **Returns:** A table with columns:
 - `config_key`: The configuration key name
@@ -193,12 +194,12 @@ USE fluss_catalog;
 
 -- Get a specific configuration
 CALL sys.get_cluster_configs(
-  config_keys => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec'
 );
 
--- Get multiple configuration
+-- Get multiple configurations
 CALL sys.get_cluster_configs(
-  config_keys => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec', 'datalake.format'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec', 'datalake.format'
 );
 
 -- Get all cluster configurations
@@ -214,13 +215,13 @@ Set cluster configurations dynamically.
 ```sql
 -- Set configuration values
 CALL [catalog_name.]sys.set_cluster_configs(
-  config_pairs => 'key1', 'value1' [, 'key2', 'value2' ...]
+  'key1', 'value1' [, 'key2', 'value2', ...]
 )
 ```
 
 **Parameters:**
 
-- `config_pairs`(required): For key-value pairs in configuration items, the number of parameters must be even.
+- Pass one or more key-value pairs as strings, with each key immediately followed by its value.
 
 **Important Notes:**
 
@@ -237,12 +238,13 @@ USE fluss_catalog;
 
 -- Set RocksDB rate limiter
 CALL sys.set_cluster_configs(
-  config_pairs => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec', '200MB'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec', '200MB'
 );
 
 -- Set RocksDB rate limiter and datalake format
 CALL sys.set_cluster_configs(
-  config_pairs => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec', '200MB', 'datalake.format','paimon'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec', '200MB',
+  'datalake.format', 'paimon'
 );
 ```
 
@@ -255,13 +257,13 @@ Append values to list-type or map-type cluster configurations dynamically.
 ```sql
 -- Append collection configuration values
 CALL [catalog_name.]sys.append_cluster_configs(
-  config_pairs => 'key1', 'value1' [, 'key2', 'value2' ...]
+  'key1', 'value1' [, 'key2', 'value2', ...]
 )
 ```
 
 **Parameters:**
 
-- `config_pairs`(required): For key-value pairs in configuration items, the number of parameters must be even.
+- Pass one or more key-value pairs as strings, with each key immediately followed by its value.
 
 **Important Notes:**
 
@@ -277,7 +279,7 @@ USE fluss_catalog;
 
 -- Add a SASL Plain credential
 CALL sys.append_cluster_configs(
-  config_pairs => 'security.sasl.plain.credentials', 'bob:bob-secret'
+  'security.sasl.plain.credentials', 'bob:bob-secret'
 );
 ```
 
@@ -290,13 +292,13 @@ Subtract values from list-type or map-type cluster configurations dynamically.
 ```sql
 -- Subtract collection configuration values
 CALL [catalog_name.]sys.subtract_cluster_configs(
-  config_pairs => 'key1', 'value1' [, 'key2', 'value2' ...]
+  'key1', 'value1' [, 'key2', 'value2', ...]
 )
 ```
 
 **Parameters:**
 
-- `config_pairs`(required): For key-value pairs in configuration items, the number of parameters must be even.
+- Pass one or more key-value pairs as strings, with each key immediately followed by its value.
 
 **Important Notes:**
 
@@ -314,24 +316,24 @@ USE fluss_catalog;
 -- Remove user "bob" from the SASL Plain credentials map.
 -- This removes the "bob" entry even if the stored secret is different.
 CALL sys.subtract_cluster_configs(
-  config_pairs => 'security.sasl.plain.credentials', 'bob:any-secret'
+  'security.sasl.plain.credentials', 'bob:any-secret'
 );
 ```
 
 ### reset_cluster_configs
 
-reset cluster configurations dynamically.
+Reset cluster configurations dynamically.
 
 **Syntax:**
 
 ```sql
--- reset configuration values
-CALL [catalog_name.]sys.reset_cluster_configs(config_keys => 'key1' [, 'key2', ...])
+-- Reset configuration values
+CALL [catalog_name.]sys.reset_cluster_configs('key1' [, 'key2', ...])
 ```
 
 **Parameters:**
 
-- `config_keys`(required): The configuration keys to reset.
+- Pass one or more configuration keys as strings.
 
 
 **Example:**
@@ -342,12 +344,12 @@ USE fluss_catalog;
 
 -- Reset a specific configuration
 CALL sys.reset_cluster_configs(
-  config_keys => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec'
 );
 
 -- Reset RocksDB rate limiter and datalake format
 CALL sys.reset_cluster_configs(
-  config_keys => 'kv.rocksdb.shared-rate-limiter.bytes-per-sec', 'datalake.format'
+  'kv.rocksdb.shared-rate-limiter.bytes-per-sec', 'datalake.format'
 );
 ```
 

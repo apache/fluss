@@ -113,7 +113,7 @@ complete, enable the option with a dynamic cluster configuration update:
 
 ```sql
 CALL sys.set_cluster_configs(
-  config_pairs => 'log.retention.roll-active-segment.enabled', 'true'
+  'log.retention.roll-active-segment.enabled', 'true'
 );
 ```
 
