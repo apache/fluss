@@ -4563,6 +4563,16 @@ impl MapWriterInner {
         Ok(())
     }
     fn mw_value_map(&mut self, map: &mut MapWriterInner) -> Result<(), String> {
+        let expected = match &self.value_type {
+            DataType::Map(mt) => mt,
+            _ => {
+                return Err(format!(
+                    "MapWriter type mismatch: expected MAP value, got {}",
+                    self.value_type
+                ));
+            }
+        };
+        check_nested_map(expected, map)?;
         map.complete_if_needed()?;
         let completed = map
             .completed
@@ -4572,6 +4582,16 @@ impl MapWriterInner {
         Ok(())
     }
     fn mw_value_array(&mut self, array: &mut ArrayWriterInner) -> Result<(), String> {
+        let expected = match &self.value_type {
+            DataType::Array(at) => at.get_element_type(),
+            _ => {
+                return Err(format!(
+                    "MapWriter type mismatch: expected ARRAY value, got {}",
+                    self.value_type
+                ));
+            }
+        };
+        check_nested_array(expected, array)?;
         array.complete_if_needed()?;
         let completed = array
             .completed
@@ -4888,12 +4908,7 @@ impl ArrayWriterInner {
                 ));
             }
         };
-        if !structurally_compatible(expected_inner, &nested.element_type) {
-            return Err(format!(
-                "Nested ArrayWriter type mismatch: expected nested element type {}, got {}",
-                expected_inner, nested.element_type
-            ));
-        }
+        check_nested_array(expected_inner, nested)?;
         nested.complete_if_needed()?;
         let arr = nested.completed.as_ref().ok_or_else(|| {
             "ArrayWriter invariant violation: nested completed array missing after finalize"
@@ -4918,12 +4933,16 @@ impl ArrayWriterInner {
 
     fn aw_set_map(&mut self, idx: usize, map: &mut MapWriterInner) -> Result<(), String> {
         self.ensure_writable(idx)?;
-        if !matches!(self.element_type, fcore::metadata::DataType::Map(_)) {
-            return Err(format!(
-                "ArrayWriter type mismatch: expected MAP element, got {}",
-                self.element_type
-            ));
-        }
+        let expected = match &self.element_type {
+            fcore::metadata::DataType::Map(mt) => mt,
+            _ => {
+                return Err(format!(
+                    "ArrayWriter type mismatch: expected MAP element, got {}",
+                    self.element_type
+                ));
+            }
+        };
+        check_nested_map(expected, map)?;
         map.complete_if_needed()?;
         let completed = map.completed.as_ref().ok_or_else(|| {
             "ArrayWriter invariant violation: nested completed map missing after finalize"
@@ -4934,11 +4953,47 @@ impl ArrayWriterInner {
     }
 }
 
+/// A finished array carries no type information, so a wrong element type has to
+/// be caught before the array is written into its parent.
+fn check_nested_array(expected: &DataType, nested: &ArrayWriterInner) -> Result<(), String> {
+    if structurally_compatible(expected, &nested.element_type) {
+        return Ok(());
+    }
+    Err(format!(
+        "Nested ArrayWriter type mismatch: expected nested element type {}, got {}",
+        expected, nested.element_type
+    ))
+}
+
+/// Like `check_nested_array`, for the key and value types of a map.
+fn check_nested_map(
+    expected: &fcore::metadata::MapType,
+    nested: &MapWriterInner,
+) -> Result<(), String> {
+    if structurally_compatible(expected.key_type(), &nested.key_type)
+        && structurally_compatible(expected.value_type(), &nested.value_type)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Nested MapWriter type mismatch: expected key type {} and value type {}, got {} and {}",
+        expected.key_type(),
+        expected.value_type(),
+        nested.key_type,
+        nested.value_type
+    ))
+}
+
 /// Structural type equivalence that ignores nullability flags but preserves
-/// variant and precision/scale semantics. Used to compare ArrayWriter element
-/// types on the binding boundary. Nullability is ignored in structural comparison
-/// because the Rust-side element type is always reconstructed as nullable
-/// (encoding doesn't depend on it).
+/// variant and precision/scale semantics. Used to compare the types of nested
+/// ArrayWriters and MapWriters on the binding boundary. Nullability is ignored
+/// in structural comparison because the Rust-side element type is always
+/// reconstructed as nullable (encoding doesn't depend on it). ROW fields are
+/// matched by position, so their names are ignored too.
+///
+/// C++ passes types that contain a MAP or ROW through Arrow, which turns CHAR
+/// into STRING and rounds timestamp precisions up to 0, 3, 6 or 9. Scalar types
+/// don't take that route, so both forms of the same type must be compatible.
 fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::DataType) -> bool {
     match (a, b) {
         (DataType::Boolean(_), DataType::Boolean(_))
@@ -4949,11 +5004,18 @@ fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::D
         | (DataType::Float(_), DataType::Float(_))
         | (DataType::Double(_), DataType::Double(_))
         | (DataType::String(_), DataType::String(_))
+        | (DataType::String(_), DataType::Char(_))
+        | (DataType::Char(_), DataType::String(_))
         | (DataType::Bytes(_), DataType::Bytes(_))
+        | (DataType::Variant(_), DataType::Variant(_))
         | (DataType::Date(_), DataType::Date(_))
         | (DataType::Time(_), DataType::Time(_)) => true,
-        (DataType::Timestamp(x), DataType::Timestamp(y)) => x.precision() == y.precision(),
-        (DataType::TimestampLTz(x), DataType::TimestampLTz(y)) => x.precision() == y.precision(),
+        (DataType::Timestamp(x), DataType::Timestamp(y)) => {
+            x.precision().div_ceil(3) == y.precision().div_ceil(3)
+        }
+        (DataType::TimestampLTz(x), DataType::TimestampLTz(y)) => {
+            x.precision().div_ceil(3) == y.precision().div_ceil(3)
+        }
         (DataType::Char(x), DataType::Char(y)) => x.length() == y.length(),
         (DataType::Binary(x), DataType::Binary(y)) => x.length() == y.length(),
         (DataType::Decimal(x), DataType::Decimal(y)) => {
@@ -4961,6 +5023,17 @@ fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::D
         }
         (DataType::Array(x), DataType::Array(y)) => {
             structurally_compatible(x.get_element_type(), y.get_element_type())
+        }
+        (DataType::Map(x), DataType::Map(y)) => {
+            structurally_compatible(x.key_type(), y.key_type())
+                && structurally_compatible(x.value_type(), y.value_type())
+        }
+        (DataType::Row(x), DataType::Row(y)) => {
+            x.fields().len() == y.fields().len()
+                && x.fields()
+                    .iter()
+                    .zip(y.fields())
+                    .all(|(x, y)| structurally_compatible(x.data_type(), y.data_type()))
         }
         _ => false,
     }

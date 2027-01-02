@@ -356,3 +356,37 @@ TEST(FfiConverterTest, RejectsRowMissingField) {
     col.type_nodes.push_back(Node(static_cast<int32_t>(TypeId::Int), 0, true, 0, 0, "x"));
     EXPECT_THROW((void)fluss::utils::from_ffi_column(col), std::runtime_error);
 }
+
+TEST(NestedWriterTest, AcceptsMatchingTypes) {
+    auto row = DataType::Row({{"a", DataType::Int()}});
+    fluss::ArrayWriter rows(1, DataType::Array(row));
+    EXPECT_NO_THROW(rows.SetArray(0, fluss::ArrayWriter(1, row)));
+
+    auto map = DataType::Map(DataType::String(), DataType::Int());
+    fluss::ArrayWriter maps(1, DataType::Array(map));
+    EXPECT_NO_THROW(maps.SetArray(0, fluss::ArrayWriter(1, map)));
+
+    // The outer type goes through Arrow, the inner one doesn't.
+    for (const auto& type : {DataType::Char(5), DataType::Timestamp(4), DataType::TimestampLtz(1),
+                             DataType::Binary(4), DataType::Int().NotNull()}) {
+        fluss::MapWriter outer(1, DataType::String(), DataType::Map(DataType::String(), type));
+        EXPECT_NO_THROW(outer.SetValueMap(fluss::MapWriter(1, DataType::String(), type)));
+    }
+}
+
+TEST(NestedWriterTest, RejectsOtherTypes) {
+    fluss::ArrayWriter ints(2, DataType::Int());
+    ints.SetInt32(0, 1);
+    ints.SetInt32(1, 2);
+    fluss::MapWriter arrays(1, DataType::String(), DataType::Array(DataType::BigInt()));
+    EXPECT_THROW(arrays.SetValueArray(std::move(ints)), std::exception);
+
+    auto map = DataType::Map(DataType::String(), DataType::BigInt());
+    fluss::ArrayWriter array_of_maps(1, map);
+    EXPECT_THROW(array_of_maps.SetMap(0, fluss::MapWriter(1, DataType::String(), DataType::Int())),
+                 std::exception);
+    fluss::MapWriter map_of_maps(1, DataType::String(), map);
+    EXPECT_THROW(
+        map_of_maps.SetValueMap(fluss::MapWriter(1, DataType::String(), DataType::Int())),
+        std::exception);
+}
