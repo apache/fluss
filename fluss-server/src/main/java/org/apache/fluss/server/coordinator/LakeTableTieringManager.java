@@ -18,6 +18,8 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -107,7 +109,7 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inWriteLock;
  *        └─────────────────────────────────────────────────────┘
  * }</pre>
  */
-public class LakeTableTieringManager implements AutoCloseable {
+public class LakeTableTieringManager implements AutoCloseable, ServerReconfigurable {
 
     private static final Logger LOG = LoggerFactory.getLogger(LakeTableTieringManager.class);
 
@@ -154,6 +156,8 @@ public class LakeTableTieringManager implements AutoCloseable {
     private final ReadWriteLock lock = new ReentrantReadWriteLock(true);
 
     private final LakeTieringMetricGroup tieringMetricGroup;
+
+    private boolean clusterDataLakeEnabled = true;
 
     public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
         this(
@@ -239,12 +243,66 @@ public class LakeTableTieringManager implements AutoCloseable {
         lastTieringResult.put(tableId, LastTieringResult.initial(lastTieredTime));
         tableTierEpoch.put(tableId, 0L);
 
-        // register table-level metrics
-        registerTableMetrics(tableId, tableInfo.getTablePath());
+        if (clusterDataLakeEnabled) {
+            registerTableMetrics(tableId, tableInfo.getTablePath());
+        }
+    }
+
+    @Override
+    public void validate(Configuration newConfig) {}
+
+    @Override
+    public void reconfigure(Configuration newConfig) {
+        setClusterDataLakeEnabled(
+                LakeCatalogDynamicLoader.LakeCatalogContainer.isClusterDataLakeTableEnabled(
+                        newConfig));
+    }
+
+    @VisibleForTesting
+    void setClusterDataLakeEnabled(boolean enabled) {
+        inWriteLock(
+                lock,
+                () -> {
+                    if (clusterDataLakeEnabled == enabled) {
+                        return;
+                    }
+
+                    clusterDataLakeEnabled = enabled;
+                    if (!enabled) {
+                        pendingTieringTables.clear();
+                        delayedTieringByTableId.values().forEach(DelayedTiering::cancel);
+                        delayedTieringByTableId.clear();
+                        tablePaths
+                                .keySet()
+                                .forEach(tieringMetricGroup::removeTableLakeTieringMetricGroup);
+                        tableFailureCounters.clear();
+                        LOG.info(
+                                "Lakehouse tiering is disabled at the cluster level; "
+                                        + "new assignments are paused.");
+                        return;
+                    }
+
+                    tablePaths.forEach(this::registerTableMetrics);
+                    for (Map.Entry<Long, TieringState> entry : tieringStates.entrySet()) {
+                        if (entry.getValue() == TieringState.Pending) {
+                            if (!pendingTieringTables.contains(entry.getKey())) {
+                                pendingTieringTables.add(entry.getKey());
+                            }
+                        } else if (entry.getValue() == TieringState.Scheduled) {
+                            scheduleTableTiering(entry.getKey());
+                        }
+                    }
+                    LOG.info(
+                            "Lakehouse tiering is enabled at the cluster level; "
+                                    + "registered tables are rescheduled.");
+                });
     }
 
     @GuardedBy("lock")
     private void scheduleTableTiering(long tableId) {
+        if (!clusterDataLakeEnabled) {
+            return;
+        }
         Long freshnessInterval = tableLakeFreshness.get(tableId);
         LastTieringResult lastResult = lastTieringResult.get(tableId);
         if (freshnessInterval == null || lastResult == null) {
@@ -425,6 +483,9 @@ public class LakeTableTieringManager implements AutoCloseable {
         return inWriteLock(
                 lock,
                 () -> {
+                    if (!clusterDataLakeEnabled) {
+                        return null;
+                    }
                     Long tableId = pendingTieringTables.poll();
                     // now no any pending table, return directly
                     if (tableId == null) {
@@ -612,7 +673,9 @@ public class LakeTableTieringManager implements AutoCloseable {
             case Pending:
                 // increase tiering epoch and initialize the heartbeat of the tiering table
                 tableTierEpoch.computeIfPresent(tableId, (t, v) -> v + 1);
-                pendingTieringTables.add(tableId);
+                if (clusterDataLakeEnabled && !pendingTieringTables.contains(tableId)) {
+                    pendingTieringTables.add(tableId);
+                }
                 pendingEnterTime.put(tableId, clock.milliseconds());
                 break;
             case Tiering:
@@ -695,6 +758,10 @@ public class LakeTableTieringManager implements AutoCloseable {
             inWriteLock(
                     lock,
                     () -> {
+                        if (!clusterDataLakeEnabled) {
+                            delayedTieringByTableId.remove(tableId);
+                            return;
+                        }
                         // to pending state
                         doHandleStateChange(tableId, TieringState.Pending);
                         // Remove from map after execution

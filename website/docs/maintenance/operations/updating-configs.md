@@ -36,6 +36,7 @@ Currently, the supported dynamically updatable server configurations include:
   Keep the same first entry in `server.yaml` when restarting servers because legacy tables
   and partitions without an explicit directory use it to locate their data.
 
+Disabling `datalake.enabled` pauses tiering for tables that opted in with `table.datalake.enabled=true` and unregisters their lake-tiering metrics. The table settings and committed tiering progress are retained; enabling lakehouse storage again resumes tiering. Logs that have not yet been tiered remain protected from remote-log retention.
 
 You can update the configuration of a cluster with [Java client](#using-java-client) or [Flink SQL](#using-flink-sql).
 
