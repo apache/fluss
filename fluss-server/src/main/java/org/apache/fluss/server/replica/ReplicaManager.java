@@ -212,6 +212,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     private final TabletServerMetadataCache metadataCache;
     private final ExecutorService ioExecutor;
+    private final FollowerRecoveryExecutor followerRecoveryExecutor;
     private final ProjectionPushdownCache projectionsCache = new ProjectionPushdownCache();
     private final Lock replicaStateChangeLock = new ReentrantLock();
 
@@ -401,6 +402,10 @@ public class ReplicaManager implements ServerReconfigurable {
                         fatalErrorHandler);
         serverMetricGroup.registerIndexReplicationGauges(
                 indexReplicationManager::bufferUsageRatio, this::maxSyncIndexLagOffsets);
+        this.followerRecoveryExecutor =
+                new FollowerRecoveryExecutor(
+                        conf.get(ConfigOptions.LOG_REPLICA_FOLLOWER_RECOVERY_ENABLED),
+                        conf.get(ConfigOptions.LOG_REPLICA_FOLLOWER_RECOVERY_THREADS_PER_DATA_DIR));
         registerMetrics();
     }
 
@@ -614,19 +619,32 @@ public class ReplicaManager implements ServerReconfigurable {
         return remoteLogManager.getRemoteLogSize();
     }
 
-    /**
-     * Receive a request to make these replicas to become leader or follower, if the replica doesn't
-     * exist, we will create it.
-     */
+    /** Creates missing replicas and applies the requested leader and follower transitions. */
     public void becomeLeaderOrFollower(
             int requestCoordinatorEpoch,
             List<NotifyLeaderAndIsrData> notifyLeaderAndIsrDataList,
             Consumer<List<NotifyLeaderAndIsrResultForBucket>> responseCallback) {
+        AtomicBoolean interrupted = new AtomicBoolean();
+        try {
+            responseCallback.accept(
+                    applyLeaderAndIsrChanges(
+                            requestCoordinatorEpoch, notifyLeaderAndIsrDataList, interrupted));
+        } finally {
+            // Fetcher registration uses lockInterruptibly. Restore only after the callback.
+            if (interrupted.get()) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private List<NotifyLeaderAndIsrResultForBucket> applyLeaderAndIsrChanges(
+            int requestCoordinatorEpoch,
+            List<NotifyLeaderAndIsrData> notifyLeaderAndIsrDataList,
+            AtomicBoolean interrupted) {
         Map<TableBucket, NotifyLeaderAndIsrResultForBucket> result = new HashMap<>();
         inLock(
                 replicaStateChangeLock,
                 () -> {
-                    // check or apply coordinator epoch.
                     validateAndApplyCoordinatorEpoch(requestCoordinatorEpoch, "notifyLeaderAndIsr");
 
                     List<NotifyLeaderAndIsrData> replicasToBeLeader = new ArrayList<>();
@@ -659,16 +677,14 @@ public class ReplicaManager implements ServerReconfigurable {
                     }
 
                     makeLeaders(replicasToBeLeader, result);
-                    makeFollowers(replicasToBeFollower, result);
+                    makeFollowers(replicasToBeFollower, result, interrupted);
 
-                    // We initialize highWatermark thread after the first LeaderAndIsr request. This
-                    // ensures that all the replicas have been completely populated before starting
-                    // the checkpointing there by avoiding weird race conditions
+                    // Start checkpointing only after the first request has populated all replicas.
                     startHighWatermarkCheckPointThread();
                     replicaFetcherManager.shutdownIdleFetcherThreads();
                 });
 
-        responseCallback.accept(new ArrayList<>(result.values()));
+        return new ArrayList<>(result.values());
     }
 
     public void maybeUpdateMetadataCache(int coordinatorEpoch, ClusterMetadata clusterMetadata) {
@@ -1686,19 +1702,13 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     /**
-     * Make the current server to become follower for a given set of replicas by:
-     *
-     * <pre>
-     *      1. Mark the replicas as followers so that no more data can be added from the producer clients.
-     *      2. Stop fetchers for these replicas so that no more data can be added by the replica fetcher threads.
-     *      3. Truncate the log and checkpoint offsets for these replicas.
-     *      4. Clear the delayed produce in the purgatory.
-     *      5. If the server is not shutting down,add the fetcher to the new leaders.
-     * </pre>
+     * Stop old fetchers before truncation so they cannot append during recovery. Register new
+     * fetchers at the recovered log end offsets only after the entire batch succeeds.
      */
     private void makeFollowers(
             List<NotifyLeaderAndIsrData> replicasToBeFollower,
-            Map<TableBucket, NotifyLeaderAndIsrResultForBucket> result) {
+            Map<TableBucket, NotifyLeaderAndIsrResultForBucket> result,
+            AtomicBoolean interrupted) {
         if (replicasToBeFollower.isEmpty()) {
             return;
         }
@@ -1711,7 +1721,6 @@ public class ReplicaManager implements ServerReconfigurable {
                     replicasBecomeFollower.add(replica);
                     scannerManager.closeScannersForBucket(tb);
                 }
-                // stop the remote log tiering tasks for followers
                 remoteLogManager.stopLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
             } catch (Exception e) {
@@ -1721,8 +1730,6 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
 
-        // Stopping the fetchers must be done first in order to initialize the fetch position
-        // correctly.
         replicaFetcherManager.removeFetcherForBuckets(
                 replicasBecomeFollower.stream()
                         .map(Replica::getTableBucket)
@@ -1735,13 +1742,11 @@ public class ReplicaManager implements ServerReconfigurable {
                 "Stopped fetchers as part of become follower request for {} replicas",
                 replicasToBeFollower.size());
 
-        // Truncate the follower replicas LEO to highWatermark.
-        // TODO this logic need to be removed after we introduce leader epoch cache, and fetcher
-        // manager support truncating while fetching. Trace by
-        // https://github.com/apache/fluss/issues/673
-        truncateToHighWatermark(replicasBecomeFollower);
+        // TODO: Move truncation into fetchers once they support the leader epoch cache (#673).
+        interrupted.set(
+                followerRecoveryExecutor.recover(
+                        replicasBecomeFollower, this::truncateToHighWatermark));
 
-        // add fetcher for those follower replicas.
         addFetcherForReplicas(replicasBecomeFollower, result);
     }
 
@@ -2644,17 +2649,16 @@ public class ReplicaManager implements ServerReconfigurable {
         LOG.info("Swept orphan tablet directories for bucket {}", tb);
     }
 
-    private void truncateToHighWatermark(List<Replica> replicas) {
-        for (Replica replica : replicas) {
-            long highWatermark = replica.getLogTablet().getHighWatermark();
-            LOG.info(
-                    "Truncating the logEndOffset for replica id {} of table bucket {} to local "
-                            + "highWatermark {} as it becomes the follower",
-                    serverId,
-                    replica.getTableBucket(),
-                    highWatermark);
-            replica.truncateTo(highWatermark);
-        }
+    @VisibleForTesting
+    void truncateToHighWatermark(Replica replica) {
+        long highWatermark = replica.getLogTablet().getHighWatermark();
+        LOG.info(
+                "Truncating the logEndOffset for replica id {} of table bucket {} to local "
+                        + "highWatermark {} as it becomes the follower",
+                serverId,
+                replica.getTableBucket(),
+                highWatermark);
+        replica.truncateTo(highWatermark);
     }
 
     private void validateAndApplyCoordinatorEpoch(int requestCoordinatorEpoch, String requestName) {

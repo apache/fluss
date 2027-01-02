@@ -201,6 +201,16 @@ class FlussConfigUtilsTest {
                 .isInstanceOf(IllegalConfigurationException.class)
                 .hasMessageContaining(ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM.key())
                 .hasMessageContaining("it must be greater than or equal 1");
+
+        conf.set(ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM, 1);
+        ConfigOption<Integer> threads =
+                ConfigOptions.LOG_REPLICA_FOLLOWER_RECOVERY_THREADS_PER_DATA_DIR;
+        for (int invalid : new int[] {0, -1}) {
+            conf.set(threads, invalid);
+            assertThatThrownBy(() -> validateTabletConfigs(conf))
+                    .isInstanceOf(IllegalConfigurationException.class)
+                    .hasMessageContaining(threads.key());
+        }
     }
 
     @Test

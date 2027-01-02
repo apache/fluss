@@ -29,13 +29,33 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.utils.FlussPaths.LOG_TABLET_DIR_PREFIX;
 import static org.apache.fluss.utils.FlussPaths.WRITER_SNAPSHOT_FILE_SUFFIX;
+import static org.apache.fluss.utils.function.ThrowingConsumer.unchecked;
+import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test utils for log. */
 public class LogTestUtils {
+    /** Pauses each directory after sampling its recovery points until the handle is closed. */
+    public static AutoCloseable blockRecoveryCheckpoints(
+            LogManager manager, CountDownLatch checkpointsStarted) {
+        CountDownLatch release = new CountDownLatch(1);
+        manager.beforeRecoveryCheckpointWrite =
+                unchecked(
+                        offsets -> {
+                            checkpointsStarted.countDown();
+                            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                        });
+        return () -> {
+            manager.beforeRecoveryCheckpointWrite = null;
+            release.countDown();
+        };
+    }
+
     public static LogSegment createSegment(long offset, File dataDir, int indexIntervalBytes)
             throws IOException {
         FileLogRecords fileLogRecords = FileLogRecords.open(FlussPaths.logFile(dataDir, offset));

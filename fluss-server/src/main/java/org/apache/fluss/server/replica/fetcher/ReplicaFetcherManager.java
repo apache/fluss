@@ -244,6 +244,16 @@ public class ReplicaFetcherManager {
         }
     }
 
+    /** Returns the number of buckets currently assigned to fetchers. */
+    @VisibleForTesting
+    public int getBucketCount() {
+        synchronized (lock) {
+            return fetcherThreadMap.values().stream()
+                    .mapToInt(ReplicaFetcherThread::getBucketCount)
+                    .sum();
+        }
+    }
+
     @GuardedBy("lock")
     @VisibleForTesting
     Map<ServerIdAndFetcherId, ReplicaFetcherThread> getFetcherThreadMap() {

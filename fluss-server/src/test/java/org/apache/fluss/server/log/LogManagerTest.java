@@ -52,6 +52,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -65,6 +66,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutorService;
@@ -720,6 +722,91 @@ final class LogManagerTest extends LogTestBase {
         assertThat(logManager.getLog(tableBucket2)).isPresent();
         assertThat(logManager.getLog(tableBucket2).get().getDataDir())
                 .isEqualTo(dataDir2.getAbsoluteFile());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCheckpointSnapshotCannotOverwriteNewerTruncation(boolean periodic) throws Exception {
+        initTableBuckets(null);
+        LogTablet first = getOrCreateLog(tablePath1, null, tableBucket1);
+        LogTablet second = getOrCreateLog(tablePath2, null, tableBucket2);
+        for (LogTablet log : Arrays.asList(first, second)) {
+            for (int i = 0; i < 3; i++) {
+                log.appendAsLeader(genMemoryLogRecordsByObject(DATA1));
+            }
+            log.flush(true);
+            assertThat(log.getRecoveryPoint()).isEqualTo(30);
+        }
+        CountDownLatch snapshotCaptured = new CountDownLatch(1);
+        CountDownLatch releaseSnapshot = new CountDownLatch(1);
+        CompletableFuture<Void> olderResult = new CompletableFuture<>();
+        CompletableFuture<Void> newerResult = new CompletableFuture<>();
+        Thread older =
+                checkpointThread(
+                        olderResult,
+                        () -> {
+                            if (periodic) {
+                                logManager.checkpointRecoveryOffsets();
+                            } else {
+                                logManager.truncateTo(tableBucket1, 10);
+                            }
+                        });
+        Thread newer = checkpointThread(newerResult, () -> logManager.truncateTo(tableBucket2, 10));
+        logManager.beforeRecoveryCheckpointWrite =
+                offsets -> {
+                    if (Thread.currentThread() == older) {
+                        assertThat(offsets).containsEntry(tableBucket2, 30L);
+                        snapshotCaptured.countDown();
+                        awaitCheckpointLatch(releaseSnapshot);
+                    }
+                };
+        try {
+            older.start();
+            assertThat(snapshotCaptured.await(10, TimeUnit.SECONDS)).isTrue();
+            newer.start();
+            waitUntil(
+                    () -> second.getRecoveryPoint() == 10,
+                    Duration.ofSeconds(10),
+                    "Newer truncation did not change the real recovery point");
+            waitUntil(
+                    () -> newerResult.isDone() || newer.getState() == Thread.State.BLOCKED,
+                    Duration.ofSeconds(10),
+                    "Newer checkpoint neither finished nor waited on the directory lock");
+        } finally {
+            releaseSnapshot.countDown();
+            older.join(10000);
+            newer.join(10000);
+            logManager.beforeRecoveryCheckpointWrite = null;
+        }
+        olderResult.get(10, TimeUnit.SECONDS);
+        newerResult.get(10, TimeUnit.SECONDS);
+        assertThat(
+                        new OffsetCheckpointFile(
+                                        new File(tempDir, "recovery-point-offset-checkpoint"))
+                                .read())
+                .containsEntry(tableBucket1, periodic ? 30L : 10L)
+                .containsEntry(tableBucket2, 10L);
+    }
+
+    private static Thread checkpointThread(CompletableFuture<Void> result, Runnable action) {
+        return new Thread(
+                () -> {
+                    try {
+                        action.run();
+                        result.complete(null);
+                    } catch (Throwable failure) {
+                        result.completeExceptionally(failure);
+                    }
+                });
+    }
+
+    private static void awaitCheckpointLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     private LogTablet getOrCreateLog(
