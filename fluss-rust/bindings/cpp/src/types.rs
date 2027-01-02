@@ -106,14 +106,17 @@ fn nodes_to_data_type(nodes: &[ffi::FfiTypeNode], cursor: &mut usize) -> Result<
         DATA_TYPE_ROW => {
             let mut fields = Vec::with_capacity(node.child_count as usize);
             for _ in 0..node.child_count {
-                let field_name = nodes
+                let field = nodes
                     .get(*cursor)
-                    .ok_or_else(|| anyhow!("ROW field missing from type tree"))?
-                    .field_name
-                    .clone();
+                    .ok_or_else(|| anyhow!("ROW field missing from type tree"))?;
                 let field_type = nodes_to_data_type(nodes, cursor)?;
-                // C++ ROW columns carry no per-field description.
-                fields.push(DataField::new(field_name, field_type, None));
+                let description =
+                    (!field.description.is_empty()).then(|| field.description.clone());
+                fields.push(DataField::new(
+                    field.field_name.clone(),
+                    field_type,
+                    description,
+                ));
             }
             DataType::Row(RowType::with_nullable(node.nullable, fields))
         }
@@ -165,8 +168,14 @@ fn scalar_to_core(data_type: i32, precision: u32, scale: u32, nullable: bool) ->
 }
 
 /// Serialize a type tree to a preorder node arena. Mirrors the C++
-/// `nodes_to_data_type` decoder; `field_name` is set only for ROW fields.
-fn core_data_type_to_nodes(dt: &DataType, field_name: &str, out: &mut Vec<ffi::FfiTypeNode>) {
+/// `nodes_to_data_type` decoder; `field_name` and `description` are set only for
+/// ROW fields.
+fn core_data_type_to_nodes(
+    dt: &DataType,
+    field_name: &str,
+    description: &str,
+    out: &mut Vec<ffi::FfiTypeNode>,
+) {
     let (precision, scale) = type_precision_scale(dt);
     let child_count = match dt {
         DataType::Array(_) => 1,
@@ -180,17 +189,19 @@ fn core_data_type_to_nodes(dt: &DataType, field_name: &str, out: &mut Vec<ffi::F
         precision,
         scale,
         field_name: field_name.to_string(),
+        description: description.to_string(),
         child_count,
     });
     match dt {
-        DataType::Array(at) => core_data_type_to_nodes(at.get_element_type(), "", out),
+        DataType::Array(at) => core_data_type_to_nodes(at.get_element_type(), "", "", out),
         DataType::Map(mt) => {
-            core_data_type_to_nodes(mt.key_type(), "", out);
-            core_data_type_to_nodes(mt.value_type(), "", out);
+            core_data_type_to_nodes(mt.key_type(), "", "", out);
+            core_data_type_to_nodes(mt.value_type(), "", "", out);
         }
         DataType::Row(rt) => {
             for field in rt.fields() {
-                core_data_type_to_nodes(field.data_type(), field.name(), out);
+                let description = field.description.as_deref().unwrap_or("");
+                core_data_type_to_nodes(field.data_type(), field.name(), description, out);
             }
         }
         _ => {}
@@ -243,7 +254,7 @@ pub fn core_data_type_to_ffi(dt: &DataType) -> i32 {
 
 fn core_column_to_ffi(col: &Column) -> ffi::FfiColumn {
     let mut type_nodes = Vec::new();
-    core_data_type_to_nodes(col.data_type(), "", &mut type_nodes);
+    core_data_type_to_nodes(col.data_type(), "", "", &mut type_nodes);
     ffi::FfiColumn {
         name: col.name().to_string(),
         comment: col.comment().unwrap_or("").to_string(),
@@ -901,6 +912,30 @@ mod tests {
             let ffi_batch = &converted.batches[0];
             crate::free_arrow_ffi_structures(ffi_batch.array_ptr, ffi_batch.schema_ptr);
         }
+    }
+
+    #[test]
+    fn type_nodes_preserve_row_field_descriptions() {
+        let described_row = DataTypes::row(vec![
+            DataTypes::field_with_description("seq", DataTypes::int(), "sequence".to_string()),
+            DataTypes::field("label", DataTypes::string()),
+        ]);
+        let data_type = DataTypes::row(vec![
+            DataTypes::field_with_description(
+                "events",
+                DataTypes::array(described_row.clone()),
+                "event list".to_string(),
+            ),
+            DataTypes::field("attrs", DataTypes::map(DataTypes::string(), described_row)),
+        ]);
+
+        let mut nodes = Vec::new();
+        super::core_data_type_to_nodes(&data_type, "", "", &mut nodes);
+        let mut cursor = 0;
+        let restored = super::nodes_to_data_type(&nodes, &mut cursor).unwrap();
+
+        assert_eq!(cursor, nodes.len());
+        assert_eq!(restored, data_type);
     }
 
     /// Asserts that STRING/BYTES values were resolved without copying: either

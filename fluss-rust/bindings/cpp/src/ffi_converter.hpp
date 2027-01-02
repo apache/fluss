@@ -71,15 +71,17 @@ inline FlattenedArrayType flatten_array_type(const DataType& data_type) {
 
 /// Serialize a type tree into a preorder node arena (see `FfiTypeNode`): the
 /// node itself, then ARRAY's element / MAP's key+value / ROW's field subtrees.
-/// `field_name` is set only for ROW field nodes. Inverse of `nodes_to_data_type`.
+/// `field_name` and `description` are set only for ROW field nodes. Inverse of
+/// `nodes_to_data_type`.
 inline void data_type_to_nodes(const DataType& dt, const std::string& field_name,
-                               rust::Vec<ffi::FfiTypeNode>& out) {
+                               const std::string& description, rust::Vec<ffi::FfiTypeNode>& out) {
     ffi::FfiTypeNode node;
     node.type_id = static_cast<int32_t>(dt.id());
     node.nullable = dt.nullable();
     node.precision = dt.precision();
     node.scale = dt.scale();
     node.field_name = rust::String(field_name);
+    node.description = rust::String(description);
     switch (dt.id()) {
         case TypeId::Array:
             node.child_count = 1;
@@ -98,15 +100,16 @@ inline void data_type_to_nodes(const DataType& dt, const std::string& field_name
 
     switch (dt.id()) {
         case TypeId::Array:
-            data_type_to_nodes(*dt.element_type(), "", out);
+            data_type_to_nodes(*dt.element_type(), "", "", out);
             break;
         case TypeId::Map:
-            data_type_to_nodes(*dt.key_type(), "", out);
-            data_type_to_nodes(*dt.value_type(), "", out);
+            data_type_to_nodes(*dt.key_type(), "", "", out);
+            data_type_to_nodes(*dt.value_type(), "", "", out);
             break;
         case TypeId::Row:
             for (size_t i = 0; i < dt.field_count(); ++i) {
-                data_type_to_nodes(*dt.field_type(i), dt.field_name(i), out);
+                data_type_to_nodes(*dt.field_type(i), dt.field_name(i), dt.field_description(i),
+                                   out);
             }
             break;
         default:
@@ -176,15 +179,16 @@ inline DataType nodes_to_data_type(const rust::Vec<ffi::FfiTypeNode>& nodes, siz
                 return DataType::Map(std::move(key), std::move(value));
             }
             case TypeId::Row: {
-                std::vector<std::pair<std::string, DataType>> fields;
+                std::vector<RowField> fields;
                 fields.reserve(node.child_count);
                 for (uint32_t i = 0; i < node.child_count; ++i) {
                     if (cursor >= nodes.size()) {
                         throw std::runtime_error("ROW field missing from type tree");
                     }
-                    std::string fname(nodes[cursor].field_name);
+                    const ffi::FfiTypeNode& field = nodes[cursor];
                     DataType ftype = nodes_to_data_type(nodes, cursor);
-                    fields.emplace_back(std::move(fname), std::move(ftype));
+                    fields.push_back({std::string(field.field_name), std::move(ftype),
+                                      std::string(field.description)});
                 }
                 return DataType::Row(std::move(fields));
             }
@@ -278,7 +282,7 @@ inline ffi::FfiColumn to_ffi_column(const Column& col) {
     ffi::FfiColumn ffi_col;
     ffi_col.name = rust::String(col.name);
     ffi_col.comment = rust::String(col.comment);
-    data_type_to_nodes(col.data_type, "", ffi_col.type_nodes);
+    data_type_to_nodes(col.data_type, "", "", ffi_col.type_nodes);
     return ffi_col;
 }
 

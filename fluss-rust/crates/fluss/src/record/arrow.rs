@@ -1016,6 +1016,9 @@ pub(crate) fn write_batch_header_fields(
 
 pub(super) const VARIANT_EXTENSION: &str = "arrow.parquet.variant";
 
+/// Arrow field metadata key that carries a field's description.
+pub(super) const COMMENT_KEY: &str = "comment";
+
 fn to_arrow_field(name: &str, ty: &DataType) -> Result<Field> {
     let field = Field::new(name, to_arrow_type(ty)?, ty.is_nullable());
     if matches!(ty, DataType::Variant(_)) {
@@ -1030,7 +1033,15 @@ fn to_arrow_field(name: &str, ty: &DataType) -> Result<Field> {
 fn arrow_fields(row: &RowType) -> Result<Vec<Field>> {
     row.fields()
         .iter()
-        .map(|f| to_arrow_field(f.name(), f.data_type()))
+        .map(|f| {
+            let mut field = to_arrow_field(f.name(), f.data_type())?;
+            if let Some(description) = &f.description {
+                field
+                    .metadata_mut()
+                    .insert(COMMENT_KEY.to_string(), description.clone());
+            }
+            Ok(field)
+        })
         .collect()
 }
 
@@ -1272,7 +1283,10 @@ pub(crate) fn from_arrow_type(arrow_type: &ArrowDataType) -> Result<DataType> {
         ArrowDataType::Struct(fields) => {
             let row_fields: Result<Vec<DataField>> = fields
                 .iter()
-                .map(|f| Ok(DataField::new(f.name(), from_arrow_field(f)?, None)))
+                .map(|f| {
+                    let description = f.metadata().get(COMMENT_KEY).cloned();
+                    Ok(DataField::new(f.name(), from_arrow_field(f)?, description))
+                })
                 .collect();
             DataTypes::row(row_fields?)
         }
@@ -3238,6 +3252,68 @@ mod tests {
     }
 
     #[test]
+    fn field_descriptions_round_trip_through_arrow() -> Result<()> {
+        let described_row = DataTypes::row(vec![
+            DataTypes::field_with_description("seq", DataTypes::int(), "sequence".to_string()),
+            DataTypes::field("label", DataTypes::string()),
+            DataTypes::field_with_description("payload", DataTypes::variant(), "raw".to_string()),
+        ]);
+        for data_type in [
+            described_row.clone(),
+            DataTypes::array(described_row.clone()),
+            DataTypes::map(DataTypes::string(), described_row.clone()),
+            DataTypes::row(vec![DataTypes::field_with_description(
+                "inner",
+                described_row,
+                "nested".to_string(),
+            )]),
+        ] {
+            let row_type = RowType::new(vec![DataField::new(
+                "c",
+                data_type.clone(),
+                Some("top level".to_string()),
+            )]);
+            let schema = to_arrow_schema(&row_type)?;
+            assert_eq!(
+                schema.field(0).metadata().get("comment").unwrap(),
+                "top level"
+            );
+            let restored = from_arrow_field(schema.field(0))?;
+            assert_eq!(restored, data_type);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn append_ignores_field_descriptions() -> Result<()> {
+        let row_type = |description: Option<String>| {
+            RowType::new(vec![DataField::new(
+                "r",
+                DataTypes::row(vec![DataField::new("s", DataTypes::string(), description)]),
+                None,
+            )])
+        };
+        let plain = row_type(None);
+        let described = row_type(Some("text".to_string()));
+        // LargeUtf8 is cast to the table's type, which rebuilds the struct.
+        let large = Field::new("s", ArrowDataType::LargeUtf8, true);
+        let large = arrow_schema::Schema::new(vec![Field::new(
+            "r",
+            ArrowDataType::Struct(vec![large].into()),
+            true,
+        )]);
+        for (batch_schema, table_type) in [
+            (to_arrow_schema(&plain)?, &described),
+            (to_arrow_schema(&described)?, &plain),
+            (Arc::new(large), &described),
+        ] {
+            let batch = RecordBatch::new_empty(batch_schema);
+            prepare_append_record_batch(&batch, table_type)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_from_arrow_type_accepts_unsigned_large_and_date64() {
         assert!(matches!(
             from_arrow_type(&ArrowDataType::UInt8).unwrap(),
@@ -3340,6 +3416,53 @@ mod tests {
         let mut out = StreamWriter::try_new(Vec::new(), batch.schema_ref())?;
         out.write(&batch)?;
         Ok((row, Bytes::copy_from_slice(out.get_ref())))
+    }
+
+    #[test]
+    fn embedded_schema_may_omit_field_descriptions() -> Result<()> {
+        let described = DataTypes::row(vec![
+            DataTypes::field_with_description(
+                "ts",
+                DataTypes::timestamp_ltz_with_precision(3),
+                "event time".to_string(),
+            ),
+            DataTypes::field_with_description("raw", DataTypes::variant(), "payload".to_string()),
+        ]);
+        // Java embeds neither descriptions nor the zone of TIMESTAMP_LTZ.
+        let ts = ArrowDataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None);
+        let row = ArrowDataType::Struct(
+            vec![
+                Field::new("ts", ts, true),
+                to_arrow_field("raw", &DataTypes::variant())?,
+            ]
+            .into(),
+        );
+        let list = ArrowDataType::List(Arc::new(Field::new("element", row.clone(), true)));
+        let entries = ArrowDataType::Struct(
+            vec![
+                Field::new("key", ArrowDataType::Utf8, false),
+                Field::new("value", row.clone(), true),
+            ]
+            .into(),
+        );
+        let map = ArrowDataType::Map(Arc::new(Field::new("entries", entries, false)), false);
+        for (data_type, embedded) in [
+            (described.clone(), row),
+            (DataTypes::array(described.clone()), list),
+            (DataTypes::map(DataTypes::string(), described), map),
+        ] {
+            let logical =
+                to_arrow_schema(&RowType::new(vec![DataField::new("c", data_type, None)]))?;
+            let embedded = arrow_schema::Schema::new(vec![Field::new("c", embedded, true)]);
+            let ipc = StreamWriter::try_new(Vec::new(), &embedded)?;
+            let message = root_as_message(&ipc.get_ref()[8..]).unwrap();
+            let schema = super::super::variant::physical_schema(
+                message.header_as_schema().unwrap(),
+                &logical,
+            )?;
+            assert_eq!(schema, logical);
+        }
+        Ok(())
     }
 
     #[test]

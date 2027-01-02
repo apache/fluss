@@ -49,6 +49,26 @@ fluss_schema = fluss.Schema(schema)
 fluss_schema.get_column_types()  # ["array<string NOT NULL>"]
 ```
 
+## Comments
+
+Set the `comment` key in the metadata of a `pa.field()` to comment a column or a
+field nested in a `pa.struct()`. `table.arrow_schema` returns the comments under the
+same key; PyArrow returns metadata as bytes:
+
+```python
+schema = pa.schema([
+    pa.field(
+        "profile",
+        pa.struct([pa.field("age", pa.int32(), metadata={"comment": "Age in years"})]),
+        metadata={"comment": "User profile"},
+    ),
+])
+fluss_schema = fluss.Schema(schema)
+
+# After creating a table with this schema:
+table.arrow_schema.field("profile").metadata  # {b"comment": b"User profile"}
+```
+
 ## Writing Data
 
 Rows can be dicts, lists, or tuples:

@@ -1039,7 +1039,9 @@ to the table schema it was created with. It returns `ArrowRecordBatch::NO_SCHEMA
 | `DataType::Decimal(int precision, int scale)` | Decimal with precision and scale   |
 | `DataType::Array(DataType element)`           | Array of the given element type    |
 | `DataType::Map(DataType key, DataType value)` | Map of key/value types (either may be complex) |
-| `DataType::Row(std::vector<std::pair<std::string, DataType>> fields)` | Row of named fields (types may be complex) |
+| `DataType::Row(std::vector<RowField> fields)` | Row of `{name, type}` or `{name, type, description}` fields (types may be complex) |
+
+`RowField` is a struct with the members `name`, `type` and `description`. The description is empty by default.
 
 `MAP` / `ROW` (and arrays nesting them) compose to any depth; the binding lowers them to Arrow internally when the table is created or a writer is built.
 
@@ -1056,6 +1058,7 @@ to the table schema it was created with. It returns `ArrowRecordBatch::NO_SCHEMA
 | `field_count() -> size_t`          | ROW field count (0 otherwise)               |
 | `field_name(size_t i) -> const std::string&` | ROW field name at `i`             |
 | `field_type(size_t i) -> const DataType*` | ROW field type at `i`                  |
+| `field_description(size_t i) -> const std::string&` | ROW field description at `i` (empty if none) |
 | `NotNull() -> DataType`            | Returns a copy of this type with nullable set to `false` |
 
 ## `ArrayWriter`

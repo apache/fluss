@@ -461,6 +461,8 @@ enum class TypeId {
     Variant = 20,
 };
 
+struct RowField;
+
 class DataType {
    public:
     explicit DataType(TypeId id, int32_t p = 0, int32_t s = 0, bool nullable = true)
@@ -500,8 +502,13 @@ class DataType {
     }
     /// Constructs a `MAP<key, value>` type. Either side may itself be complex.
     static DataType Map(DataType key, DataType value);
-    /// Constructs a `ROW<name: type, ...>` type from `{name, type}` fields.
-    static DataType Row(std::vector<std::pair<std::string, DataType>> fields);
+    /// Constructs a `ROW<name: type, ...>` type from `{name, type}` or
+    /// `{name, type, description}` fields.
+    static DataType Row(std::vector<RowField> fields);
+    /// Accepts a vector of `(name, type)` pairs. A template, so that braced field
+    /// lists always select the `RowField` overload instead of being ambiguous.
+    template <typename Name>
+    static DataType Row(std::vector<std::pair<Name, DataType>> fields);
 
     TypeId id() const { return id_; }
     int32_t precision() const { return precision_; }
@@ -518,6 +525,8 @@ class DataType {
     size_t field_count() const { return row_field_types_.size(); }
     const std::string& field_name(size_t i) const { return row_field_names_.at(i); }
     const DataType* field_type(size_t i) const { return row_field_types_.at(i).get(); }
+    /// Description of a ROW field; empty if it has none.
+    const std::string& field_description(size_t i) const { return row_field_descriptions_.at(i); }
 
     /// Returns a copy of this DataType with nullable set to false.
     DataType NotNull() const {
@@ -527,6 +536,7 @@ class DataType {
         dt.value_type_ = value_type_;
         dt.row_field_names_ = row_field_names_;
         dt.row_field_types_ = row_field_types_;
+        dt.row_field_descriptions_ = row_field_descriptions_;
         return dt;
     }
 
@@ -540,6 +550,14 @@ class DataType {
     std::shared_ptr<DataType> value_type_;
     std::vector<std::string> row_field_names_;
     std::vector<std::shared_ptr<DataType>> row_field_types_;
+    std::vector<std::string> row_field_descriptions_;
+};
+
+/// A field of a `ROW` type.
+struct RowField {
+    std::string name;
+    DataType type;
+    std::string description{};
 };
 
 inline DataType DataType::Map(DataType key, DataType value) {
@@ -549,15 +567,27 @@ inline DataType DataType::Map(DataType key, DataType value) {
     return dt;
 }
 
-inline DataType DataType::Row(std::vector<std::pair<std::string, DataType>> fields) {
+inline DataType DataType::Row(std::vector<RowField> fields) {
     DataType dt(TypeId::Row, 0, 0);
     dt.row_field_names_.reserve(fields.size());
     dt.row_field_types_.reserve(fields.size());
+    dt.row_field_descriptions_.reserve(fields.size());
     for (auto& f : fields) {
-        dt.row_field_names_.push_back(std::move(f.first));
-        dt.row_field_types_.push_back(std::make_shared<DataType>(std::move(f.second)));
+        dt.row_field_names_.push_back(std::move(f.name));
+        dt.row_field_types_.push_back(std::make_shared<DataType>(std::move(f.type)));
+        dt.row_field_descriptions_.push_back(std::move(f.description));
     }
     return dt;
+}
+
+template <typename Name>
+DataType DataType::Row(std::vector<std::pair<Name, DataType>> fields) {
+    std::vector<RowField> row_fields;
+    row_fields.reserve(fields.size());
+    for (auto& f : fields) {
+        row_fields.push_back({std::move(f.first), std::move(f.second)});
+    }
+    return Row(std::move(row_fields));
 }
 
 constexpr int64_t EARLIEST_OFFSET = -2;
